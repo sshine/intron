@@ -4,20 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Process supervision, images and rollout for intron"
+description = "Process supervision for intron"
 
 [lints]
 workspace = true
 
 [dependencies]
 intron-core.workspace = true
-intron-protocol.workspace = true
-async-trait.workspace = true
-chrono.workspace = true
-libc.workspace = true
-nix.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uuid.workspace = true

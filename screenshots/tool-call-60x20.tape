@@ -27,6 +27,8 @@ Type "./target/debug/intron --provider mock --log-level error --script screensho
 Enter
 Sleep 3s
 Type "read the readme"
-Sleep 1s
+Sleep 2s
+Enter
+Sleep 500ms
 Enter
 Sleep 5s

@@ -27,6 +27,8 @@ Type "./target/debug/intron --provider mock --log-level error"
 Enter
 Sleep 3s
 Type "hello from the tape"
-Sleep 1s
+Sleep 2s
+Enter
+Sleep 500ms
 Enter
 Sleep 4s

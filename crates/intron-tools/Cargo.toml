@@ -12,10 +12,5 @@ workspace = true
 [dependencies]
 intron-core.workspace = true
 async-trait.workspace = true
-regex.workspace = true
 serde_json.workspace = true
-similar.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-unicode-width.workspace = true

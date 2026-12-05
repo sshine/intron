@@ -1,3 +1,5 @@
+#![allow(unreachable_code)] // the bridge macro emits a tail unreachable for single-value returns
+
 use std::sync::Arc;
 use std::time::Duration;
 
