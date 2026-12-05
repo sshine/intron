@@ -25,3 +25,19 @@
   "intron"
   60
   "This session is running inside intron. The comma REPL and the eval tool share the live Scheme image.")
+
+;; Ergonomic forms. A quoted alist would quote the procedure, so these macros
+;; build the alist with the procedure evaluated.
+(define-syntax define-tool
+  (syntax-rules ()
+    ((_ name (key value) ...)
+     (register-tool! name (list (cons 'key value) ...)))))
+
+(define-syntax define-hook
+  (syntax-rules ()
+    ((_ name proc) (set-hook! name proc))))
+
+(define-syntax define-command
+  (syntax-rules ()
+    ((_ name summary body ...)
+     (register-command! name summary (lambda (args) body ...)))))

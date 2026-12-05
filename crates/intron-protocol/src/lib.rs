@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use intron_core::error::{Error, Result};
@@ -11,7 +11,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// A line is one JSON object. The protocol stays JSON-shaped so a Scheme
 /// extension and a shell client can both speak it.
-pub async fn read_value(reader: &mut BufReader<UnixStream>) -> Result<Option<Value>> {
+pub async fn read_value<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<Value>> {
     let mut line = String::new();
     let read = reader.read_line(&mut line).await?;
     if read == 0 {
@@ -23,7 +23,7 @@ pub async fn read_value(reader: &mut BufReader<UnixStream>) -> Result<Option<Val
     Ok(Some(serde_json::from_str(&line)?))
 }
 
-pub async fn write_value(stream: &mut UnixStream, value: &Value) -> Result<()> {
+pub async fn write_value<W: AsyncWrite + Unpin>(stream: &mut W, value: &Value) -> Result<()> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;

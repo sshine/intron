@@ -2,6 +2,8 @@
 //!
 //! The Unix socket server and the TUI are both thin clients over this type.
 
+pub mod serve;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

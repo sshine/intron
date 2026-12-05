@@ -54,6 +54,7 @@ impl App {
         let theme = Theme::default();
         let mut input = TextField::new(theme);
         input.set_padding(promptui_core::widgets::padding::Padding::uniform(1));
+        input.set_min_height(1);
         input.set_max_height(8);
         let session_id = worker.session_id();
         let model = worker.model();
@@ -399,6 +400,8 @@ impl App {
             }
             AgentEvent::TurnStart { .. } => {
                 self.activity = "thinking".to_string();
+                self.assistant_index = None;
+                self.assistant_text.clear();
             }
             AgentEvent::MessageStart { message } => {
                 if message.role == intron_core::message::Role::Assistant {
@@ -424,13 +427,19 @@ impl App {
                 arguments,
             } => {
                 let text = format!("{name} {}", compact_json(&arguments));
-                let block = TruncatedBlock::new(self.theme, Text::from(text.clone())).max_lines(6);
-                self.messages.push_block(ContentBlock::ToolCall {
-                    name: name.clone(),
-                    content: block,
-                });
-                let index = self.messages.len().saturating_sub(1);
-                self.tool_indices.insert(tool_call_id.clone(), index);
+                if let Some(index) = self.tool_indices.get(&tool_call_id).copied() {
+                    if let Some(ContentBlock::ToolCall { content, .. }) = self.messages.block_mut(index) {
+                        content.set_content(Text::from(text.clone()));
+                    }
+                } else {
+                    let block = TruncatedBlock::new(self.theme, Text::from(text.clone())).max_lines(6);
+                    self.messages.push_block(ContentBlock::ToolCall {
+                        name: name.clone(),
+                        content: block,
+                    });
+                    let index = self.messages.len().saturating_sub(1);
+                    self.tool_indices.insert(tool_call_id.clone(), index);
+                }
                 self.tool_args.insert(tool_call_id, text);
                 self.activity = format!("running {name}");
                 self.scroll.scroll_to_bottom();

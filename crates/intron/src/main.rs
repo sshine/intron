@@ -11,7 +11,13 @@ use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_provider::OpenCodeProvider;
 use intron_core::provider::Provider;
+use intron_server::serve::{serve_stdio, serve_unix};
 use intron_server::{Worker, WorkerOptions};
+use intron_protocol::{read_value, write_value};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::AsyncBufReadExt;
+use tokio::net::{UnixListener, UnixStream};
 
 #[derive(Parser, Debug)]
 #[command(name = "intron", version, about = "A scriptable coding harness in Rust and Scheme")]
@@ -77,6 +83,8 @@ enum Command {
     },
     /// List provider models.
     Models,
+    /// Attach to a running session socket and speak JSONL.
+    Attach { session: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -128,9 +136,18 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
         return run_command(command, &cli).await;
     }
     if cli.rpc {
-        return Err(intron_core::Error::message(
-            "--rpc is not wired yet; the worker has the protocol types, the socket mode lands in the next milestone",
-        ));
+        let worker = Worker::new(WorkerOptions {
+            cwd: Some(std::env::current_dir()?),
+            session_id: cli.session.clone(),
+            model: cli.model.clone(),
+            provider: cli.provider.clone(),
+            mock_script: cli.script.clone(),
+            no_init: cli.no_init || cli.safe_mode,
+            no_skills: cli.no_skills || cli.safe_mode,
+        })
+        .await?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        return serve_stdio(worker, shutdown).await;
     }
 
     let mut options = WorkerOptions {
@@ -154,9 +171,23 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
     }
     options.cwd = Some(std::env::current_dir()?);
     let worker = Worker::new(options).await?;
-    intron_ui::run(worker)
-        .await
-        .map_err(intron_core::Error::from)
+    config::ensure_dir(&config::runtime_dir())?;
+    let path = config::socket_path_for(&worker.session_id());
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    let listener = UnixListener::bind(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    tokio::spawn(serve_unix(listener, worker.clone(), shutdown.clone(), path.clone()));
+    let outcome = intron_ui::run(worker).await;
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = std::fs::remove_file(&path);
+    outcome.map_err(intron_core::Error::from)
 }
 
 async fn run_print_text(worker: Worker, prompt: String) -> intron_core::Result<String> {
@@ -211,6 +242,7 @@ async fn run_command(command: Command, cli: &Cli) -> intron_core::Result<()> {
     match command {
         Command::Auth { command } => run_auth(command, cli).await,
         Command::Session { command } => run_session(command).await,
+        Command::Attach { session } => run_attach(session, cli).await,
         Command::Models => {
             let provider = cli.provider.clone().unwrap_or_else(|| "opencode-go".to_string());
             if provider == "mock" {
@@ -323,4 +355,70 @@ async fn run_session(command: SessionCommand) -> intron_core::Result<()> {
             Ok(())
         }
     }
+}
+
+async fn run_attach(session: Option<String>, _cli: &Cli) -> intron_core::Result<()> {
+    let path = match session {
+        Some(id) => config::socket_path_for(&id),
+        None => newest_socket()?,
+    };
+    let stream = UnixStream::connect(&path).await.map_err(|error| {
+        intron_core::Error::message(format!("cannot connect to {}: {error}", path.display()))
+    })?;
+    let (read, mut write) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read);
+    for kind in ["get_state", "get_messages"] {
+        let command = json!({"id": intron_core::util::new_id(), "type": kind});
+        write_value(&mut write, &command).await?;
+    }
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        tokio::select! {
+            line = stdin.next_line() => {
+                match line? {
+                    Some(line) => {
+                        let line = line.trim();
+                        if line.is_empty() { continue; }
+                        if line == "/quit" || line == "/exit" { break; }
+                        let kind = if line.starts_with('/') { "steer" } else { "prompt" };
+                        let command = json!({
+                            "id": intron_core::util::new_id(),
+                            "type": kind,
+                            "message": line,
+                        });
+                        write_value(&mut write, &command).await?;
+                    }
+                    None => break,
+                }
+            }
+            value = read_value(&mut reader) => {
+                match value? {
+                    Some(value) => println!("{}", serde_json::to_string(&value)?),
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn newest_socket() -> intron_core::Result<PathBuf> {
+    let dir = config::runtime_dir();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "sock") {
+                let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+                Some((modified, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort();
+    candidates
+        .pop()
+        .map(|(_, path)| path)
+        .ok_or_else(|| intron_core::Error::message(format!("no session socket in {}", dir.display())))
 }

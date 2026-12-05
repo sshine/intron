@@ -15,6 +15,22 @@ use crate::value::{json_to_value, value_to_json, values_to_json};
 
 pub const DEFAULT_INIT: &str = include_str!("../../../assets/init.scm");
 
+/* Ergonomic forms live in the kernel, not only in the default init file, so
+an older init.scm still gets them. */
+pub const PRELUDE: &str = r#"
+(define-syntax define-tool
+  (syntax-rules ()
+    ((_ name (key value) ...)
+     (register-tool! name (list (cons (quote key) value) ...)))))
+(define-syntax define-hook
+  (syntax-rules ()
+    ((_ name proc) (set-hook! name proc))))
+(define-syntax define-command
+  (syntax-rules ()
+    ((_ name summary body ...)
+     (register-command! name summary (lambda (args) body ...)))))
+"#;
+
 #[derive(Debug, Clone)]
 pub struct ReplResult {
     pub ok: bool,
@@ -72,6 +88,7 @@ impl SchemeKernel {
         tracing::info!("scheme: importing (rnrs) (intron host)");
         self.eval("(import (rnrs) (intron host))").await?;
         tracing::info!("scheme: import done");
+        self.eval(PRELUDE).await?;
         if !load_init {
             return Ok(());
         }

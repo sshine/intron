@@ -61,10 +61,10 @@ nix run .
 ## Scripting
 
 ```scheme
-(register-tool! "now"
-  '((description . "the current time")
-    (group . "clock")
-    (execute . (lambda (args call-id) (host/now)))))
+(define-tool "now"
+  (description "the current time")
+  (group "clock")
+  (execute (lambda (args call-id) (host/now))))
 
 (set-hook! "before-tool-call"
   (lambda (name args) #f))
