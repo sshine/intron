@@ -31,27 +31,27 @@ struct Cli {
     output: String,
 
     /// Model id, e.g. opencode-go/glm-5.3.
-    #[arg(short = 'm', long = "model")]
+    #[arg(short = 'm', long = "model", global = true)]
     model: Option<String>,
 
     /// Provider: opencode-go or mock.
-    #[arg(long = "provider")]
+    #[arg(long = "provider", global = true)]
     provider: Option<String>,
 
     /// Resume a session id.
-    #[arg(long = "session")]
+    #[arg(long = "session", global = true)]
     session: Option<String>,
 
     /// JSON mock script.
-    #[arg(long = "script")]
+    #[arg(long = "script", global = true)]
     script: Option<PathBuf>,
 
     /// Skip init.scm.
-    #[arg(long = "no-init")]
+    #[arg(long = "no-init", global = true)]
     no_init: bool,
 
     /// Skip skills.
-    #[arg(long = "no-skills")]
+    #[arg(long = "no-skills", global = true)]
     no_skills: bool,
 
     /// Serve JSONL on stdin/stdout instead of drawing the TUI.
@@ -59,10 +59,10 @@ struct Cli {
     rpc: bool,
 
     /// Skip project overlays and skills.
-    #[arg(long = "safe-mode")]
+    #[arg(long = "safe-mode", global = true)]
     safe_mode: bool,
 
-    #[arg(long = "log-level", default_value = "warn")]
+    #[arg(long = "log-level", default_value = "warn", global = true)]
     log_level: String,
 
     #[command(subcommand)]
@@ -85,6 +85,10 @@ enum Command {
     Models,
     /// Attach to a running session socket and speak JSONL.
     Attach { session: Option<String> },
+    /// Serve one session on its Unix socket.
+    Serve { #[arg(long)] session: Option<String> },
+    /// Supervise `intron serve` and restart it on the same session.
+    Supervise { #[arg(long)] session: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -243,6 +247,8 @@ async fn run_command(command: Command, cli: &Cli) -> intron_core::Result<()> {
         Command::Auth { command } => run_auth(command, cli).await,
         Command::Session { command } => run_session(command).await,
         Command::Attach { session } => run_attach(session, cli).await,
+        Command::Serve { session } => run_serve(session, cli).await,
+        Command::Supervise { session } => run_supervise(session, cli).await,
         Command::Models => {
             let provider = cli.provider.clone().unwrap_or_else(|| "opencode-go".to_string());
             if provider == "mock" {
@@ -421,4 +427,60 @@ fn newest_socket() -> intron_core::Result<PathBuf> {
         .pop()
         .map(|(_, path)| path)
         .ok_or_else(|| intron_core::Error::message(format!("no session socket in {}", dir.display())))
+}
+
+async fn run_serve(session: Option<String>, cli: &Cli) -> intron_core::Result<()> {
+    let worker = Worker::new(WorkerOptions {
+        cwd: Some(std::env::current_dir()?),
+        session_id: session,
+        model: cli.model.clone(),
+        provider: cli.provider.clone(),
+        mock_script: cli.script.clone(),
+        no_init: cli.no_init || cli.safe_mode,
+        no_skills: cli.no_skills || cli.safe_mode,
+    })
+    .await?;
+    config::ensure_dir(&config::runtime_dir())?;
+    let path = config::socket_path_for(&worker.session_id());
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    let listener = UnixListener::bind(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    eprintln!("intron serve: session {} on {}", worker.session_id(), path.display());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server = tokio::spawn(serve_unix(
+        listener,
+        worker,
+        shutdown.clone(),
+        path.clone(),
+    ));
+    let _ = tokio::signal::ctrl_c().await;
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = server.await;
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+async fn run_supervise(session: Option<String>, cli: &Cli) -> intron_core::Result<()> {
+    let session = session.unwrap_or_else(intron_core::util::new_id);
+    let binary = std::env::current_exe()?;
+    let mut options = intron_supervisor::SuperviseOptions::new(binary, session);
+    if let Some(provider) = &cli.provider {
+        options.base_args.push("--provider".to_string());
+        options.base_args.push(provider.clone());
+    }
+    if let Some(model) = &cli.model {
+        options.base_args.push("--model".to_string());
+        options.base_args.push(model.clone());
+    }
+    if let Some(script) = &cli.script {
+        options.base_args.push("--script".to_string());
+        options.base_args.push(script.display().to_string());
+    }
+    intron_supervisor::supervise(options).await
 }

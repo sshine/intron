@@ -47,6 +47,10 @@ async fn eval_and_register_a_tool_in_the_live_image() {
 
     kernel.eval(r#"(define-tool "later" (description "later") (execute (lambda (args id) "ok")))"#).await.expect("define-tool");
     assert!(tools.names().iter().any(|name| name == "later"));
+    let tool = tools.get("later").expect("later tool");
+    let ctx = intron_core::tool::ToolContext::new(dir.path(), "s1");
+    let result = tool.execute(&ctx, "call-1", serde_json::json!({})).await;
+    assert_eq!(result.content, "ok");
     let help = kernel.run_comma(",help").await;
     assert!(help.ok);
     assert!(help.repr.contains(",tools"));

@@ -168,36 +168,35 @@ impl Agent {
         let provider = self.provider.clone();
         let stream = async move { provider.stream(request, tx).await };
         let mut stream = Box::pin(stream);
-        let mut message_id = intron_core::util::new_id();
-        let mut started = false;
+        let mut message_id: Option<String> = None;
         loop {
             tokio::select! {
                 result = &mut stream => {
                     let message = result?;
-                    if !started {
+                    if message_id.is_none() {
+                        message_id = Some(intron_core::util::new_id());
                         let _ = self.events.send(AgentEvent::MessageStart {
-                            message: message.clone(),
+                            message: Message::new(Role::Assistant, Vec::new()),
                         });
+                    }
+                    let id = message_id.as_deref().unwrap_or_default();
+                    while let Ok(update) = rx.try_recv() {
+                        self.forward_update(id, update);
                     }
                     let _ = self.events.send(AgentEvent::MessageEnd {
                         message: message.clone(),
                     });
-                    // Drain updates already queued by the provider.
-                    while let Ok(update) = rx.try_recv() {
-                        self.forward_update(&message_id, update);
-                    }
                     return Ok(message);
                 }
                 Some(update) = rx.recv() => {
-                    if !started {
-                        started = true;
-                        let placeholder = Message::new(Role::Assistant, Vec::new());
-                        message_id = intron_core::util::new_id();
+                    if message_id.is_none() {
+                        message_id = Some(intron_core::util::new_id());
                         let _ = self.events.send(AgentEvent::MessageStart {
-                            message: placeholder,
+                            message: Message::new(Role::Assistant, Vec::new()),
                         });
                     }
-                    self.forward_update(&message_id, update);
+                    let id = message_id.as_deref().unwrap_or_default();
+                    self.forward_update(id, update);
                 }
             }
         }
