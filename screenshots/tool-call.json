@@ -1,0 +1,18 @@
+{
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "name": "read",
+          "arguments": {
+            "path": "README.md"
+          }
+        }
+      ],
+      "stop": "tool_calls"
+    },
+    {
+      "text": "I read the README. It describes intron-rs."
+    }
+  ]
+}

@@ -106,7 +106,7 @@ pub fn host_set_setting(name: Value, value: Value) -> Result<Vec<Value>, Excepti
         .map_err(|_| Exception::error("settings poisoned"))?;
     settings
         .set(&name, value.clone())
-        .map_err(|source| Exception::error(source))?;
+        .map_err(Exception::error)?;
     if name == "model"
         && let Ok(mut model) = host.model.write()
     {
@@ -126,7 +126,7 @@ pub fn host_read_file(path: Value, offset: f64, limit: f64) -> Result<Vec<Value>
     } else {
         host.cwd().join(path)
     };
-    let contents = std::fs::read_to_string(&path).map_err(|source| Exception::error(source))?;
+    let contents = std::fs::read_to_string(&path).map_err(Exception::error)?;
     let offset = offset.max(1.0) as usize;
     let limit = limit.max(1.0) as usize;
     let selected: Vec<&str> = contents.lines().skip(offset - 1).take(limit).collect();
@@ -154,9 +154,9 @@ pub fn host_write_file(path: Value, content: Value) -> Result<Vec<Value>, Except
         host.cwd().join(path)
     };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| Exception::error(source))?;
+        std::fs::create_dir_all(parent).map_err(Exception::error)?;
     }
-    std::fs::write(&path, &content).map_err(|source| Exception::error(source))?;
+    std::fs::write(&path, &content).map_err(Exception::error)?;
     Ok(text(format!(
         "wrote {} bytes to {}",
         content.len(),
@@ -183,7 +183,7 @@ pub async fn host_bash(command: Value) -> Result<Vec<Value>, Exception> {
     let output = tokio::time::timeout(Duration::from_millis(timeout_ms), future)
         .await
         .map_err(|_| Exception::error(format!("command timed out after {timeout_ms} ms")))?
-        .map_err(|source| Exception::error(source))?;
+        .map_err(Exception::error)?;
     let mut out = String::from_utf8_lossy(&output.stdout).into_owned();
     out.push_str(&String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {
@@ -214,15 +214,14 @@ pub fn host_log(level: Value, message: Value) -> Result<Vec<Value>, Exception> {
 #[bridge(name = "host/json-parse", lib = "(intron host)")]
 pub fn host_json_parse(text: Value) -> Result<Vec<Value>, Exception> {
     let text = value_to_string(&text)?;
-    let json: Json = serde_json::from_str(&text).map_err(|source| Exception::error(source))?;
+    let json: Json = serde_json::from_str(&text).map_err(Exception::error)?;
     Ok(vec![json_to_value(&json)])
 }
 
 #[bridge(name = "host/json-string", lib = "(intron host)")]
 pub fn host_json_string(value: Value) -> Result<Vec<Value>, Exception> {
     Ok(text(
-        serde_json::to_string(&value_to_json(&value))
-            .map_err(|source| Exception::error(source))?,
+        serde_json::to_string(&value_to_json(&value)).map_err(Exception::error)?,
     ))
 }
 

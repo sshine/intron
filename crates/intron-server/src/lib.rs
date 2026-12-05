@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use intron_agent::{Agent, RunOutcome};
-use intron_core::auth::AuthStore;
 use intron_core::agent::RunEndReason;
+use intron_core::auth::AuthStore;
 use intron_core::config;
 use intron_core::error::{Error, Result};
 use intron_core::event::AgentEvent;
@@ -47,7 +47,7 @@ pub struct WorkerOptions {
 #[derive(Debug, Clone)]
 pub enum PromptResult {
     Queued,
-    Ran(RunOutcome),
+    Ran(Box<RunOutcome>),
 }
 
 pub struct Worker {
@@ -275,7 +275,7 @@ impl Worker {
         self.inner.abort.store(false, Ordering::Relaxed);
         let outcome = self.run(text).await;
         self.inner.busy.store(false, Ordering::Relaxed);
-        outcome.map(PromptResult::Ran)
+        outcome.map(|outcome| PromptResult::Ran(Box::new(outcome)))
     }
 
     async fn run(&self, text: String) -> Result<RunOutcome> {

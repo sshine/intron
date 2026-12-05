@@ -29,26 +29,26 @@ impl RecapFacts {
                 }
             }
             for block in &message.content {
-                match block {
-                    crate::message::ContentBlock::ToolCall { name, arguments, .. } => {
-                        facts.tool_calls += 1;
-                        match facts.tool_counts.iter_mut().find(|(tool, _)| tool == name) {
-                            Some((_, count)) => *count += 1,
-                            None => facts.tool_counts.push((name.clone(), 1)),
-                        }
-                        if let Some(path) = arguments.get("path").and_then(|value| value.as_str())
-                            && (name == "write" || name == "edit")
-                        {
-                            facts.files.push(path.to_string());
-                        }
-                        if name == "bash"
-                            && let Some(command) =
-                                arguments.get("command").and_then(|value| value.as_str())
-                        {
-                            facts.commands.push(command.to_string());
-                        }
+                if let crate::message::ContentBlock::ToolCall {
+                    name, arguments, ..
+                } = block
+                {
+                    facts.tool_calls += 1;
+                    match facts.tool_counts.iter_mut().find(|(tool, _)| tool == name) {
+                        Some((_, count)) => *count += 1,
+                        None => facts.tool_counts.push((name.clone(), 1)),
                     }
-                    _ => {}
+                    if let Some(path) = arguments.get("path").and_then(|value| value.as_str())
+                        && (name == "write" || name == "edit")
+                    {
+                        facts.files.push(path.to_string());
+                    }
+                    if name == "bash"
+                        && let Some(command) =
+                            arguments.get("command").and_then(|value| value.as_str())
+                    {
+                        facts.commands.push(command.to_string());
+                    }
                 }
             }
         }

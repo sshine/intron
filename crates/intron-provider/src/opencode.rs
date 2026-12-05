@@ -55,7 +55,9 @@ impl Provider for OpenCodeProvider {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::message(format!("HTTP {status} from the provider: {body}")));
+            return Err(Error::message(format!(
+                "HTTP {status} from the provider: {body}"
+            )));
         }
         let value: Value = response.json().await.map_err(http_error)?;
         let mut models = Vec::new();
@@ -69,7 +71,11 @@ impl Provider for OpenCodeProvider {
         Ok(models)
     }
 
-    async fn stream(&self, request: ProviderRequest, tx: UnboundedSender<ProviderEvent>) -> Result<Message> {
+    async fn stream(
+        &self,
+        request: ProviderRequest,
+        tx: UnboundedSender<ProviderEvent>,
+    ) -> Result<Message> {
         let key = self.key()?;
         let model = request
             .model
@@ -84,7 +90,8 @@ impl Provider for OpenCodeProvider {
         if !request.tools.is_empty() {
             body["tools"] = Value::Array(request.tools.clone());
         } else {
-            body.as_object_mut().map(|object| object.remove("parallel_tool_calls"));
+            body.as_object_mut()
+                .map(|object| object.remove("parallel_tool_calls"));
         }
         if let Some(temperature) = request.temperature {
             body["temperature"] = json!(temperature);
@@ -401,7 +408,11 @@ fn decode_usage(value: &Value) -> Usage {
     let cost = value
         .get("cost")
         .and_then(|value| value.as_f64())
-        .or_else(|| value.pointer("/opencode/list_cost").and_then(|value| value.as_f64()));
+        .or_else(|| {
+            value
+                .pointer("/opencode/list_cost")
+                .and_then(|value| value.as_f64())
+        });
     Usage {
         input: get(&["prompt_tokens"]),
         output: get(&["completion_tokens"]),
@@ -420,10 +431,7 @@ impl SseBuffer {
     fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buffer.push_str(&String::from_utf8_lossy(chunk));
         let mut frames = Vec::new();
-        loop {
-            let Some(end) = self.buffer.find("\n\n") else {
-                break;
-            };
+        while let Some(end) = self.buffer.find("\n\n") {
             let frame = self.buffer[..end].replace('\r', "");
             self.buffer.drain(..end + 2);
             let mut data = Vec::new();

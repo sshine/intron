@@ -1,6 +1,9 @@
 { inputs, ... }:
 {
-  imports = [ inputs.devshell.flakeModule ];
+  imports = [
+    inputs.devshell.flakeModule
+    ./tui-capture.nix
+  ];
   perSystem =
     { config, pkgs, ... }:
     let
@@ -18,16 +21,13 @@
           pkgs.jq
           pkgs.stdenv.cc
           pkgs.just
-          pkgs.vhs
-          pkgs.tmux
-          pkgs.ffmpeg
-          pkgs.imagemagick
-          pkgs.fontconfig
-          pkgs.nerd-fonts.jetbrains-mono
         ];
 
         env = [
-          { name = "RUST_BACKTRACE"; value = "1"; }
+          {
+            name = "RUST_BACKTRACE";
+            value = "1";
+          }
         ];
 
         devshell.motd = "";

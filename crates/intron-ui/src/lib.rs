@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use futures::StreamExt;
 use ratatui::buffer::Buffer;
@@ -53,7 +55,7 @@ impl App {
     pub fn new(worker: Worker) -> Self {
         let theme = Theme::default();
         let mut input = TextField::new(theme);
-        input.set_padding(promptui_core::widgets::padding::Padding::uniform(1));
+        input.set_padding(promptui_core::widgets::padding::Padding::uniform(0));
         input.set_min_height(1);
         input.set_max_height(8);
         let session_id = worker.session_id();
@@ -144,7 +146,7 @@ impl App {
     fn draw(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         terminal.draw(|frame| {
             let area = frame.area();
-            let input_height = self.input.required_height(area.width).max(3);
+            let input_height = self.input.required_height(area.width).max(2);
             let chunks = Layout::vertical([
                 Constraint::Min(3),
                 Constraint::Length(2),
@@ -173,21 +175,24 @@ impl App {
         }
         let theme = self.theme;
         let path = shorten_home(&self.cwd);
-        let left = Line::from(vec![
-            Span::styled(
-                format!(" {path}"),
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ·  ", Style::default().fg(theme.border)),
-            Span::styled(
-                self.session_id.clone(),
-                Style::default().fg(theme.text_muted),
-            ),
-        ]);
-        let right = Line::from(vec![Span::styled(
-            format!("{} ", self.model),
+        let right_text = format!("{} ", self.model);
+        let right_width = display_width(&right_text);
+        let mut left_text = format!(" {path}  ·  {}", self.session_id);
+        if display_width(&left_text) + right_width >= area.width as usize {
+            left_text = format!(" {path}");
+        }
+        let max_left = (area.width as usize).saturating_sub(right_width + 1);
+        left_text = truncate_width(&left_text, max_left);
+        let left = Line::from(Span::styled(
+            left_text,
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let right = Line::from(Span::styled(
+            right_text,
             Style::default().fg(theme.secondary),
-        )]);
+        ));
         let row1 = Rect { height: 1, ..area };
         Paragraph::new(left)
             .alignment(Alignment::Left)
@@ -203,21 +208,23 @@ impl App {
         } else {
             format!("· {}", self.activity)
         };
-        let left2 = Line::from(vec![
-            Span::styled(
-                format!(" {activity}"),
-                Style::default().fg(if self.busy { theme.warning } else { theme.success }),
-            ),
-            Span::styled("  ·  ", Style::default().fg(theme.border)),
-            Span::styled(
-                format!("{} tokens", self.usage),
-                Style::default().fg(theme.text_muted),
-            ),
-        ]);
-        let right2 = Line::from(vec![Span::styled(
-            "intron ",
+        let right2_text = "intron ";
+        let right2_width = display_width(right2_text);
+        let mut left2_text = format!(" {activity}  ·  {} tokens", self.usage);
+        let max_left2 = (area.width as usize).saturating_sub(right2_width + 1);
+        left2_text = truncate_width(&left2_text, max_left2);
+        let left2 = Line::from(Span::styled(
+            left2_text,
+            Style::default().fg(if self.busy {
+                theme.warning
+            } else {
+                theme.success
+            }),
+        ));
+        let right2 = Line::from(Span::styled(
+            right2_text,
             Style::default().fg(theme.text_muted),
-        )]);
+        ));
         let row2 = Rect {
             y: area.y + 1,
             height: 1,
@@ -294,7 +301,8 @@ impl App {
             self.eval_scheme(text);
             return;
         }
-        self.messages.push(UiMessage::plain(Role::User, text.clone()));
+        self.messages
+            .push(UiMessage::plain(Role::User, text.clone()));
         self.scroll.scroll_to_bottom();
         self.busy = true;
         self.activity = "thinking".to_string();
@@ -388,7 +396,8 @@ impl App {
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.messages.push(UiMessage::plain(Role::System, text.into()));
+        self.messages
+            .push(UiMessage::plain(Role::System, text.into()));
         self.scroll.scroll_to_bottom();
     }
 
@@ -403,11 +412,7 @@ impl App {
                 self.assistant_index = None;
                 self.assistant_text.clear();
             }
-            AgentEvent::MessageStart { message } => {
-                if message.role == intron_core::message::Role::Assistant {
-                    self.start_assistant();
-                }
-            }
+            AgentEvent::MessageStart { .. } => {}
             AgentEvent::MessageUpdate { update, .. } => self.on_update(update),
             AgentEvent::MessageEnd { message } => {
                 if message.role == intron_core::message::Role::Assistant {
@@ -428,11 +433,14 @@ impl App {
             } => {
                 let text = format!("{name} {}", compact_json(&arguments));
                 if let Some(index) = self.tool_indices.get(&tool_call_id).copied() {
-                    if let Some(ContentBlock::ToolCall { content, .. }) = self.messages.block_mut(index) {
+                    if let Some(ContentBlock::ToolCall { content, .. }) =
+                        self.messages.block_mut(index)
+                    {
                         content.set_content(Text::from(text.clone()));
                     }
                 } else {
-                    let block = TruncatedBlock::new(self.theme, Text::from(text.clone())).max_lines(6);
+                    let block =
+                        TruncatedBlock::new(self.theme, Text::from(text.clone())).max_lines(6);
                     self.messages.push_block(ContentBlock::ToolCall {
                         name: name.clone(),
                         content: block,
@@ -503,7 +511,8 @@ impl App {
             MessageUpdate::ThinkingDelta { .. } => {}
             MessageUpdate::ToolCallStart { id, name } => {
                 if !self.tool_indices.contains_key(&id) {
-                    let block = TruncatedBlock::new(self.theme, Text::from(name.clone())).max_lines(6);
+                    let block =
+                        TruncatedBlock::new(self.theme, Text::from(name.clone())).max_lines(6);
                     self.messages.push_block(ContentBlock::ToolCall {
                         name: name.clone(),
                         content: block,
@@ -515,7 +524,10 @@ impl App {
                 self.activity = format!("calling {name}");
             }
             MessageUpdate::ToolCallDelta { id, chunk, .. } => {
-                self.tool_args.entry(id.clone()).or_default().push_str(&chunk);
+                self.tool_args
+                    .entry(id.clone())
+                    .or_default()
+                    .push_str(&chunk);
                 if let Some(index) = self.tool_indices.get(&id).copied()
                     && let Some(ContentBlock::ToolCall { content, .. }) =
                         self.messages.block_mut(index)
@@ -548,8 +560,7 @@ impl App {
             self.start_assistant();
         }
         if let Some(index) = self.assistant_index
-            && let Some(ContentBlock::Message { content, .. }) =
-                self.messages.block_mut(index)
+            && let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index)
         {
             *content = Text::from(text.to_string());
         }
@@ -588,4 +599,30 @@ fn shorten_home(path: &str) -> String {
 /// Run the terminal interface until the user quits.
 pub async fn run(worker: Worker) -> std::io::Result<()> {
     App::new(worker).run().await
+}
+
+fn display_width(text: &str) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    text.width()
+}
+
+fn truncate_width(text: &str, max: usize) -> String {
+    if display_width(text) <= max {
+        return text.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + ch_width + 1 > max {
+            break;
+        }
+        out.push(ch);
+        width += ch_width;
+    }
+    out.push('…');
+    out
 }
