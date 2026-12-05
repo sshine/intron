@@ -1,0 +1,47 @@
+# Working on intron-rs
+
+## The split
+
+Rust owns async I/O, the event loop, the TUI and the agent loop. Scheme owns the
+registries and hooks. A capability should arrive by being registered, not by
+editing a dispatcher.
+
+- `intron-core` is the contract hub. Do not make it depend on a provider, the
+  UI, or scheme-rs.
+- A tool implements `ToolExecutor`; a Scheme tool wraps a `Procedure` in
+  `intron-scheme::registry::SchemeTool`. The agent sees one registry.
+- An agent hook implements `AgentHooks`. `SchemeHooks` runs the Scheme
+  procedure; `WorkerHooks` adds steering, follow-up and abort policy.
+- Session writes are append-only. Forking moves the leaf; it does not copy the
+  file.
+
+## scheme-rs rules
+
+- The interpreter is one per process. `SchemeRuntime` serializes `eval` with a
+  Tokio mutex; bridge functions reach the process-wide `HostState`.
+- Scheme strings are `Embedded<String>`, not `UnpackedValue::String`. Use
+  `value_to_string`.
+- Bridge functions take `Value` arguments and convert explicitly. Typed
+  `String` arguments do not implement `TryFrom<Value>` in this scheme-rs.
+- scheme-rs has no evaluator interrupt or fuel. A tight loop can pin the
+  worker; the supervisor restart is the backstop. Document, do not pretend.
+- The git pin exists because crates.io 0.2.0 does not compile on rustc 1.99
+  (`pin!` changed). Keep the pin exact until upstream fixes it.
+
+## TUI rules
+
+- promptui is a widget kit, not an app framework. The event loop lives in
+  `intron-ui`.
+- Use `TextField` for editing, `ScrollBox` + `MessageList` for the transcript,
+  `TruncatedBlock` for tool output, and the promptui theme. Do not hand-draw
+  cell-by-cell text: wide glyphs break.
+- Streaming updates mutate the block by index; do not call
+  `set_last_content` unless the block really is last.
+- The status rows are drawn from the same theme as the widgets.
+- Capture screenshots with the `agentic-tui-capture-nix` skill and open them.
+  A behavior test can pass while the screen is broken.
+
+## Commits
+
+Conventional commits, one logical change, body bullets. `just ci` before the
+last commit. Do not use `.unwrap()`; use `expect` with a reason or propagate.

@@ -1,0 +1,505 @@
+//! The worker: one session, one provider, one agent, and the extension image.
+//!
+//! The Unix socket server and the TUI are both thin clients over this type.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use intron_agent::{Agent, RunOutcome};
+use intron_core::auth::AuthStore;
+use intron_core::agent::RunEndReason;
+use intron_core::config;
+use intron_core::error::{Error, Result};
+use intron_core::event::AgentEvent;
+use intron_core::hooks::{AgentHooks, FinishTurn};
+use intron_core::message::Message;
+use intron_core::project::ProjectRegistry;
+use intron_core::prompt::PromptSections;
+use intron_core::provider::{Provider, ProviderRequest};
+use intron_core::session::Session;
+use intron_core::session_index::SessionIndex;
+use intron_core::settings::Settings;
+use intron_core::skill::SkillSet;
+use intron_core::tool::{ToolContext, ToolRegistry, ToolResult};
+use intron_provider::{MockProvider, OpenCodeProvider, ProviderRegistry};
+use intron_scheme::hooks::SchemeHooks;
+use intron_scheme::kernel::{ReplResult, SchemeKernel};
+use intron_scheme::tool::register_eval;
+use intron_tools::SkillTools;
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkerOptions {
+    pub cwd: Option<PathBuf>,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub mock_script: Option<PathBuf>,
+    pub no_init: bool,
+    pub no_skills: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PromptResult {
+    Queued,
+    Ran(RunOutcome),
+}
+
+pub struct Worker {
+    inner: Arc<Inner>,
+}
+
+impl Clone for Worker {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+struct Inner {
+    session: Arc<Mutex<Session>>,
+    session_index: Arc<Mutex<SessionIndex>>,
+    project_id: String,
+    cwd: PathBuf,
+    settings: Mutex<Settings>,
+    provider: Arc<dyn Provider>,
+    provider_registry: ProviderRegistry,
+    tools: ToolRegistry,
+    scheme: Arc<SchemeKernel>,
+    skills: SkillTools,
+    prompt: PromptSections,
+    events: broadcast::Sender<AgentEvent>,
+    busy: AtomicBool,
+    abort: Arc<AtomicBool>,
+    steering: Arc<Mutex<Vec<Message>>>,
+    follow_up: Arc<Mutex<Vec<Message>>>,
+    reads: Arc<Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>>,
+}
+
+impl Worker {
+    pub async fn new(options: WorkerOptions) -> Result<Self> {
+        tracing::info!("worker: ensure layout");
+        config::ensure_layout()?;
+        let cwd = options
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        tracing::info!("worker: load projects");
+        let projects = ProjectRegistry::load()?;
+        let project_id = projects
+            .discover(&cwd)
+            .map(|project| project.id.clone())
+            .unwrap_or_else(|| "scratchpad".to_string());
+        let mut session_index = SessionIndex::load()?;
+        let session_id = options
+            .session_id
+            .clone()
+            .unwrap_or_else(|| session_index.create(project_id.clone(), cwd.clone()).id);
+        let path = SessionIndex::path_for(&session_id);
+        let session = if path.is_file() {
+            Session::open(&path)?
+        } else {
+            Session::create(&path, session_id.clone(), cwd.display().to_string())?
+        };
+        let _ = session_index.save();
+
+        let mut settings = Settings::default();
+        if let Some(model) = &options.model {
+            settings.model = model.clone();
+        }
+        if let Some(provider) = &options.provider {
+            settings.provider = provider.clone();
+        }
+        if options.model.is_none() && settings.provider == "mock" {
+            settings.model = "mock/scripted".to_string();
+        }
+
+        let tools = ToolRegistry::new();
+        let skills = intron_tools::register_defaults(&tools, &cwd);
+
+        tracing::info!("worker: boot scheme");
+        let scheme = SchemeKernel::boot(
+            "worker",
+            cwd.clone(),
+            session_id.clone(),
+            project_id.clone(),
+            settings.clone(),
+            tools.clone(),
+        )?;
+        tracing::info!("worker: initialize scheme");
+        if options.no_init {
+            scheme.initialize_bare().await?;
+        } else {
+            scheme.initialize().await?;
+        }
+        tracing::info!("worker: register eval");
+        register_eval(&tools, scheme.clone());
+
+        tracing::info!("worker: provider");
+        let provider_registry = ProviderRegistry::new();
+        let provider: Arc<dyn Provider> = match settings.provider.as_str() {
+            "mock" => {
+                let turns = match &options.mock_script {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(path)?;
+                        MockProvider::from_json(&text)?
+                    }
+                    None => default_mock(),
+                };
+                Arc::new(turns)
+            }
+            name => {
+                let key = AuthStore::new().resolve_key(name, None);
+                let opencode = Arc::new(OpenCodeProvider::new(key));
+                provider_registry.register(opencode.clone());
+                opencode
+            }
+        };
+
+        tracing::info!("worker: prompt");
+        let mut prompt = PromptSections::default_sections();
+        if !options.no_skills {
+            let skill_prompt = skills
+                .skills
+                .read()
+                .map(|skills| skills.prompt_text())
+                .unwrap_or_default();
+            if !skill_prompt.is_empty() {
+                prompt.set("skills", 70, skill_prompt);
+            }
+        }
+        if let Ok(sections) = scheme.host.prompt_sections.read() {
+            for section in sections.iter() {
+                prompt.set(section.name.clone(), section.order, section.body.clone());
+            }
+        }
+        prompt.set(
+            "project_context",
+            80,
+            format!(
+                "project: {project_id}\nroot: {}\nsession: {session_id}",
+                cwd.display()
+            ),
+        );
+        prompt.set("cwd", 90, cwd.display().to_string());
+
+        tracing::info!("worker: broadcast");
+        let (events, _) = broadcast::channel(512);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                session: Arc::new(Mutex::new(session)),
+                session_index: Arc::new(Mutex::new(session_index)),
+                project_id,
+                cwd,
+                settings: Mutex::new(settings),
+                provider,
+                provider_registry,
+                tools,
+                scheme,
+                skills,
+                prompt,
+                events,
+                busy: AtomicBool::new(false),
+                abort: Arc::new(AtomicBool::new(false)),
+                steering: Arc::new(Mutex::new(Vec::new())),
+                follow_up: Arc::new(Mutex::new(Vec::new())),
+                reads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            }),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn session_id(&self) -> String {
+        self.inner
+            .session
+            .lock()
+            .map(|session| session.header.id.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn session_file(&self) -> Option<PathBuf> {
+        self.inner
+            .session
+            .lock()
+            .ok()
+            .and_then(|session| session.file().map(PathBuf::from))
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.inner.busy.load(Ordering::Relaxed)
+    }
+
+    pub fn abort(&self) {
+        self.inner.abort.store(true, Ordering::Relaxed);
+    }
+
+    pub fn steer(&self, text: String) -> PromptResult {
+        if self.is_busy() {
+            if let Ok(mut queue) = self.inner.steering.lock() {
+                queue.push(Message::user(text));
+            }
+            PromptResult::Queued
+        } else {
+            PromptResult::Queued
+        }
+    }
+
+    pub fn follow_up(&self, text: String) -> PromptResult {
+        if let Ok(mut queue) = self.inner.follow_up.lock() {
+            queue.push(Message::user(text));
+        }
+        PromptResult::Queued
+    }
+
+    pub async fn prompt(&self, text: String) -> Result<PromptResult> {
+        if self
+            .inner
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if let Ok(mut queue) = self.inner.steering.lock() {
+                queue.push(Message::user(text));
+            }
+            return Ok(PromptResult::Queued);
+        }
+        self.inner.abort.store(false, Ordering::Relaxed);
+        let outcome = self.run(text).await;
+        self.inner.busy.store(false, Ordering::Relaxed);
+        outcome.map(PromptResult::Ran)
+    }
+
+    async fn run(&self, text: String) -> Result<RunOutcome> {
+        tracing::info!("worker: run start");
+        let user = Message::user(text.clone());
+        {
+            let mut session = self
+                .inner
+                .session
+                .lock()
+                .map_err(|_| Error::message("session poisoned"))?;
+            session.append_message(user.clone())?;
+        }
+        {
+            let mut index = self
+                .inner
+                .session_index
+                .lock()
+                .map_err(|_| Error::message("session index poisoned"))?;
+            index.touch(&self.session_id(), Some(&text));
+            let _ = index.save();
+        }
+
+        let messages = self
+            .inner
+            .session
+            .lock()
+            .map_err(|_| Error::message("session poisoned"))?
+            .context_messages();
+        let settings = self
+            .inner
+            .settings
+            .lock()
+            .map_err(|_| Error::message("settings poisoned"))?
+            .clone();
+        let tool_context = ToolContext {
+            cwd: self.inner.cwd.clone(),
+            session_id: self.session_id(),
+            project_id: self.inner.project_id.clone(),
+            abort: self.inner.abort.clone(),
+            reads: self.inner.reads.clone(),
+        };
+        let hooks = Arc::new(WorkerHooks {
+            scheme: SchemeHooks::new(self.inner.scheme.host.clone()),
+            steering: self.inner.steering.clone(),
+            follow_up: self.inner.follow_up.clone(),
+            abort: self.inner.abort.clone(),
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = self.inner.events.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let _ = events.send(event);
+            }
+        });
+
+        let session = self.inner.session.clone();
+        let session_index = self.inner.session_index.clone();
+        let id = self.session_id();
+        let on_message: Arc<dyn Fn(&Message) + Send + Sync> = Arc::new(move |message: &Message| {
+            if let Ok(mut session) = session.lock() {
+                let _ = session.append_message(message.clone());
+            }
+            if let Ok(mut index) = session_index.lock() {
+                index.touch(&id, None);
+            }
+        });
+        let session = self.inner.session.clone();
+        let on_run_end: Arc<dyn Fn(RunEndReason, u32) + Send + Sync> =
+            Arc::new(move |reason: RunEndReason, turns: u32| {
+                if let Ok(mut session) = session.lock() {
+                    let _ = session.append_run_end(reason.as_str(), turns);
+                }
+            });
+
+        let mut agent = Agent {
+            provider: self.inner.provider.clone(),
+            tools: self.inner.tools.clone(),
+            hooks,
+            settings,
+            session_id: self.session_id(),
+            model: self.model(),
+            messages,
+            prompt: self.inner.prompt.clone(),
+            tool_context,
+            abort: self.inner.abort.clone(),
+            events: tx,
+            on_message,
+            on_run_end,
+        };
+        tracing::info!("worker: agent run");
+        let outcome = agent.run().await;
+        tracing::info!("worker: agent done");
+        drop(agent);
+        let _ = forwarder.await;
+        Ok(outcome)
+    }
+
+    pub fn model(&self) -> String {
+        self.inner
+            .settings
+            .lock()
+            .map(|settings| settings.model.clone())
+            .unwrap_or_else(|_| "unknown".to_string())
+    }
+
+    pub fn set_model(&self, model: String) {
+        if let Ok(mut settings) = self.inner.settings.lock() {
+            settings.model = model.clone();
+        }
+        if let Ok(mut current) = self.inner.scheme.host.model.write() {
+            *current = model;
+        }
+    }
+
+    pub fn messages(&self) -> Vec<Message> {
+        self.inner
+            .session
+            .lock()
+            .map(|session| session.context_messages())
+            .unwrap_or_default()
+    }
+
+    pub fn entries_json(&self) -> Value {
+        self.inner
+            .session
+            .lock()
+            .map(|session| serde_json::to_value(session.path_entries()).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null)
+    }
+
+    pub fn state_json(&self) -> Value {
+        json!({
+            "model": self.model(),
+            "provider": self.inner.provider.name(),
+            "busy": self.is_busy(),
+            "sessionId": self.session_id(),
+            "sessionFile": self.session_file().map(|path| path.display().to_string()),
+            "cwd": self.inner.cwd.display().to_string(),
+            "projectId": self.inner.project_id,
+            "tools": self.inner.tools.names(),
+            "toolsGeneration": self.inner.tools.generation(),
+            "schemeGeneration": self.inner.scheme.host.generation(),
+            "providers": self.inner.provider_registry.names(),
+            "settings": self.inner.settings.lock().map(|settings| settings.as_json()).unwrap_or(Value::Null),
+        })
+    }
+
+    pub async fn eval(&self, source: &str) -> ReplResult {
+        self.inner.scheme.run_comma(source).await
+    }
+
+    pub fn scheme(&self) -> Arc<SchemeKernel> {
+        self.inner.scheme.clone()
+    }
+
+    pub fn tools(&self) -> ToolRegistry {
+        self.inner.tools.clone()
+    }
+
+    pub fn skills(&self) -> SkillSet {
+        self.inner
+            .skills
+            .skills
+            .read()
+            .map(|skills| skills.clone())
+            .unwrap_or_default()
+    }
+}
+
+struct WorkerHooks {
+    scheme: SchemeHooks,
+    steering: Arc<Mutex<Vec<Message>>>,
+    follow_up: Arc<Mutex<Vec<Message>>>,
+    abort: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl AgentHooks for WorkerHooks {
+    async fn prepare_request(&self, request: &mut ProviderRequest) {
+        self.scheme.prepare_request(request).await;
+    }
+
+    async fn finish_turn(&self, message: &Message) -> FinishTurn {
+        if self.abort.load(Ordering::Relaxed) {
+            return FinishTurn::Stop("aborted".to_string());
+        }
+        self.scheme.finish_turn(message).await
+    }
+
+    async fn before_tool_call(&self, name: &str, arguments: &Value) -> Option<(bool, String)> {
+        self.scheme.before_tool_call(name, arguments).await
+    }
+
+    async fn after_tool_call(&self, name: &str, arguments: &Value, result: &mut ToolResult) {
+        self.scheme.after_tool_call(name, arguments, result).await;
+    }
+
+    async fn steering_messages(&self) -> Vec<Message> {
+        let mut messages = self
+            .steering
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        messages.extend(self.scheme.steering_messages().await);
+        messages
+    }
+
+    async fn follow_up_messages(&self) -> Vec<Message> {
+        let mut messages = self
+            .follow_up
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        messages.extend(self.scheme.follow_up_messages().await);
+        messages
+    }
+}
+
+fn default_mock() -> MockProvider {
+    let mut turns = Vec::new();
+    for index in 0..256 {
+        turns.push(MockProvider::say(format!(
+            "mock provider ({index}): this is a scripted reply. Use /model or --provider opencode-go for a real model."
+        )));
+    }
+    MockProvider::new(turns)
+}

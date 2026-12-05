@@ -1,0 +1,78 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::error::Result;
+use crate::message::{Message, Usage};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderRequest {
+    pub model: String,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(rename = "maxTokens", default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Not part of the wire request. The agent sets this so a provider can stop
+    /// at a frame boundary and keep partial text.
+    #[serde(skip)]
+    pub abort: Option<Arc<AtomicBool>>,
+}
+
+impl ProviderRequest {
+    pub fn new(model: impl Into<String>, session_id: impl Into<String>, messages: Vec<Message>) -> Self {
+        Self {
+            model: model.into(),
+            session_id: session_id.into(),
+            messages,
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            abort: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProviderEvent {
+    Delta { text: String },
+    ReasoningDelta { text: String },
+    ToolCallStart { id: String, name: String, index: u32 },
+    ToolCallDelta { id: String, chunk: String, index: u32 },
+    ToolCallEnd { id: String },
+    Usage { usage: Usage },
+    Stop { reason: String },
+    Error { message: String },
+    Retry { attempt: u32, after_ms: u64 },
+}
+
+#[async_trait]
+pub trait Provider: Send + Sync {
+    fn name(&self) -> &str;
+    async fn list_models(&self) -> Result<Vec<String>>;
+    /// Stream one assistant message. Events go to `tx`; the final message is
+    /// also returned so the caller does not have to reconstruct it.
+    async fn stream(&self, request: ProviderRequest, tx: UnboundedSender<ProviderEvent>) -> Result<Message>;
+}
+
+/// A provider declared by `register-provider!` in Scheme. The provider crate
+/// turns this into an OpenAI-compatible client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSpec {
+    pub name: String,
+    #[serde(rename = "baseUrl")]
+    pub base_url: String,
+    #[serde(rename = "keyEnv", default)]
+    pub key_env: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+}

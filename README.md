@@ -1,0 +1,104 @@
+# intron-rs
+
+A scriptable coding harness in Rust and Scheme. Rust is the fast, distributable
+kernel: Tokio I/O, the agent loop, tools, sessions and the promptui terminal.
+Scheme is the live extension layer: tools, hooks, commands, keys, status
+segments, panes and prompt sections are registered in an embedded scheme-rs
+image and take effect on the next turn or the next frame.
+
+This is a rewrite of the Guile harness at `../intron`, with the same XDG paths,
+session files and OpenCode Zen provider. The Guile image is retired; the Scheme
+dialect here is R6RS as implemented by scheme-rs.
+
+## Run it
+
+```sh
+nix develop          # or `direnv allow`
+just run             # the TUI, mock provider, no credential
+just say "hello"     # one prompt, mock provider
+```
+
+With a real key:
+
+```sh
+nix run . -- auth login
+nix run . -- models
+nix run . -- -p "say hi" -o json
+nix run .
+```
+
+## What works
+
+- Streaming OpenCode Zen chat: `x-opencode-session`, SSE tool calls, usage,
+  stop reasons and errors.
+- Agent loop with the two safety rules: a `length` stop runs no tool calls, and
+  a batch ends the run only if every call asked to terminate.
+- `read`, `write`, `edit`, `bash`, `eval`, `skill_load`, `skill_list`,
+  `skill_reload`; read-before-write; project-relative paths.
+- JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
+  and `recap` entries.
+- promptui TUI: transcript, user/assistant/tool blocks, streaming text, status
+  rows, multi-line input, spinner, `/` commands and `,` Scheme.
+- scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
+  panes, prompt sections and a persisted `init.scm`.
+- Mock provider for offline tests and screenshots.
+
+## Layout
+
+| Crate | What it is |
+|---|---|
+| `intron-core` | config, messages, sessions, projects, auth, skills, tools, traits |
+| `intron-provider` | OpenCode SSE and mock providers |
+| `intron-scheme` | scheme-rs runtime, bridges, registries, comma REPL |
+| `intron-tools` | filesystem, process and skill tools |
+| `intron-agent` | the loop, hooks, tool dispatch, run ends |
+| `intron-protocol` | JSONL framing and command/response types |
+| `intron-server` | the worker: session + agent + tools + provider |
+| `intron-supervisor` | process supervision, images and rollout |
+| `intron-ui` | the promptui terminal interface |
+| `intron` | CLI and modes |
+
+## Scripting
+
+```scheme
+(register-tool! "now"
+  '((description . "the current time")
+    (group . "clock")
+    (execute . (lambda (args call-id) (host/now)))))
+
+(set-hook! "before-tool-call"
+  (lambda (name args) #f))
+
+(register-command! "clear" "clear the transcript" (lambda (args) #f))
+(register-key! "C-x" (lambda () #f))
+(register-status! "mode" 2 "left" (lambda () (host/mode)))
+(register-pane! "todo" (lambda () '("todo: 0/0")))
+(register-prompt-section! "project" 80 "project facts here")
+```
+
+A comma line in the TUI evaluates in the live image. A form that changes a
+registry is appended to `~/.config/intron/init.scm` and replayed at startup.
+`,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
+
+## Security
+
+There is no sandbox. `eval` is more dangerous than `bash`: it runs in the
+process holding credentials and the terminal, and can redefine the harness.
+Run intron in a container if that matters.
+
+## Development
+
+```sh
+just fmt
+just lint
+just test
+just ci
+just shot            # VHS screenshot from screenshots/chat.tape
+just capture         # tmux text capture
+```
+
+`AGENTS.md` has the extension contracts and the known scheme-rs deviations.
+
+## License
+
+MIT

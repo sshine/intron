@@ -1,0 +1,32 @@
+[package]
+name = "intron-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The promptui terminal interface for intron"
+
+[lints]
+workspace = true
+
+[dependencies]
+intron-core.workspace = true
+intron-protocol.workspace = true
+intron-server.workspace = true
+intron-scheme.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+promptui-code.workspace = true
+promptui-core.workspace = true
+promptui-keymap.workspace = true
+promptui-markdown.workspace = true
+promptui-terminal.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+uuid.workspace = true

@@ -1,0 +1,301 @@
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+use crate::message::{Message, now_iso8601};
+
+/// The first line of a session file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHeader {
+    #[serde(rename = "type", default = "session_kind")]
+    pub kind: String,
+    pub version: u32,
+    pub id: String,
+    pub timestamp: String,
+    pub cwd: String,
+    #[serde(rename = "providerSessionId")]
+    pub provider_session_id: String,
+}
+
+fn session_kind() -> String {
+    "session".to_string()
+}
+
+impl SessionHeader {
+    pub fn new(id: impl Into<String>, cwd: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            kind: session_kind(),
+            version: 1,
+            timestamp: now_iso8601(),
+            provider_session_id: id.clone(),
+            id,
+            cwd: cwd.into(),
+        }
+    }
+}
+
+/// One line after the header. Unknown fields and unknown entry types are kept
+/// as `Value` so a future entry kind does not make an old reader lose the line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Message>,
+    #[serde(
+        rename = "stopReason",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+impl Entry {
+    pub fn message(id: impl Into<String>, parent_id: Option<String>, message: Message) -> Self {
+        Self {
+            id: id.into(),
+            parent_id,
+            timestamp: now_iso8601(),
+            kind: "message".to_string(),
+            message: Some(message),
+            stop_reason: None,
+            turns: None,
+            detail: None,
+            key: None,
+            summary: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn run_end(id: impl Into<String>, parent_id: Option<String>, reason: impl Into<String>, turns: u32) -> Self {
+        Self {
+            id: id.into(),
+            parent_id,
+            timestamp: now_iso8601(),
+            kind: "run_end".to_string(),
+            message: None,
+            stop_reason: Some(reason.into()),
+            turns: Some(turns),
+            detail: None,
+            key: None,
+            summary: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn recap(id: impl Into<String>, parent_id: Option<String>, key: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            parent_id,
+            timestamp: now_iso8601(),
+            kind: "recap".to_string(),
+            message: None,
+            stop_reason: None,
+            turns: None,
+            detail: None,
+            key: Some(key.into()),
+            summary: Some(summary.into()),
+            extra: HashMap::new(),
+        }
+    }
+}
+
+/// An append-only conversation tree. A fork is a move of the leaf; the next
+/// append branches there and nothing is copied.
+pub struct Session {
+    pub header: SessionHeader,
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+    leaf: Option<String>,
+    writer: Option<File>,
+    path: Option<PathBuf>,
+}
+
+impl Session {
+    pub fn new(id: impl Into<String>, cwd: impl Into<String>) -> Self {
+        Self {
+            header: SessionHeader::new(id, cwd),
+            entries: Vec::new(),
+            index: HashMap::new(),
+            leaf: None,
+            writer: None,
+            path: None,
+        }
+    }
+
+    pub fn create(path: impl Into<PathBuf>, id: impl Into<String>, cwd: impl Into<String>) -> Result<Self> {
+        let path = path.into();
+        if path.exists() {
+            return Err(Error::message(format!("session file already exists: {}", path.display())));
+        }
+        if let Some(parent) = path.parent() {
+            crate::config::ensure_dir(parent)?;
+        }
+        let mut session = Self::new(id, cwd);
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+        writeln!(file, "{}", serde_json::to_string(&session.header)?)?;
+        file.flush()?;
+        session.writer = Some(file);
+        session.path = Some(path);
+        Ok(session)
+    }
+
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let file = File::open(&path)?;
+        let reader = BufReader::new(file);
+        let mut lines = reader.lines();
+        let header_line = lines
+            .next()
+            .ok_or_else(|| Error::message(format!("empty session file: {}", path.display())))??;
+        let header: SessionHeader = serde_json::from_str(&header_line)?;
+        if header.kind != "session" {
+            return Err(Error::message("first line is not a session header"));
+        }
+        let mut session = Self {
+            header,
+            entries: Vec::new(),
+            index: HashMap::new(),
+            leaf: None,
+            writer: None,
+            path: Some(path.clone()),
+        };
+        for line in lines {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Entry>(&line) {
+                Ok(entry) => session.insert(entry),
+                Err(error) => tracing::warn!(%error, "skipping malformed session entry"),
+            }
+        }
+        session.leaf = session.entries.last().map(|entry| entry.id.clone());
+        let writer = OpenOptions::new().append(true).open(path)?;
+        session.writer = Some(writer);
+        Ok(session)
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        let id = entry.id.clone();
+        let position = self.entries.len();
+        self.entries.push(entry);
+        self.index.insert(id, position);
+    }
+
+    pub fn append_message(&mut self, message: Message) -> Result<Entry> {
+        let id = crate::util::new_id();
+        let entry = Entry::message(id, self.leaf.clone(), message);
+        self.append(entry)
+    }
+
+    pub fn append_run_end(&mut self, reason: impl Into<String>, turns: u32) -> Result<Entry> {
+        let id = crate::util::new_id();
+        let entry = Entry::run_end(id, self.leaf.clone(), reason, turns);
+        self.append(entry)
+    }
+
+    pub fn append_recap(&mut self, key: impl Into<String>, summary: impl Into<String>) -> Result<Entry> {
+        let id = crate::util::new_id();
+        let entry = Entry::recap(id, self.leaf.clone(), key, summary);
+        self.append(entry)
+    }
+
+    pub fn append(&mut self, entry: Entry) -> Result<Entry> {
+        if let Some(writer) = self.writer.as_mut() {
+            let line = serde_json::to_string(&entry)?;
+            writeln!(writer, "{line}")?;
+            writer.flush()?;
+        }
+        self.leaf = Some(entry.id.clone());
+        self.insert(entry.clone());
+        Ok(entry)
+    }
+
+    pub fn fork(&mut self, entry_id: &str) -> Result<()> {
+        if !self.index.contains_key(entry_id) {
+            return Err(Error::message(format!("unknown entry: {entry_id}")));
+        }
+        self.leaf = Some(entry_id.to_string());
+        Ok(())
+    }
+
+    pub fn leaf(&self) -> Option<&str> {
+        self.leaf.as_deref()
+    }
+
+    pub fn set_leaf(&mut self, leaf: Option<String>) {
+        self.leaf = leaf;
+    }
+
+    pub fn path(&self) -> Vec<&Entry> {
+        let mut out = Vec::new();
+        let mut current = self.leaf.clone();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                tracing::warn!("session path contains a cycle at {id}");
+                break;
+            }
+            let Some(position) = self.index.get(&id).copied() else {
+                break;
+            };
+            let entry = &self.entries[position];
+            out.push(entry);
+            current = entry.parent_id.clone();
+        }
+        out.reverse();
+        out
+    }
+
+    pub fn context_messages(&self) -> Vec<Message> {
+        self.path()
+            .into_iter()
+            .filter(|entry| entry.kind == "message")
+            .filter_map(|entry| entry.message.clone())
+            .collect()
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn path_entries(&self) -> Vec<Entry> {
+        self.path().into_iter().cloned().collect()
+    }
+
+    pub fn path_has(&self, id: &str) -> bool {
+        self.path().iter().any(|entry| entry.id == id)
+    }
+
+    pub fn file(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn last_recap(&self) -> Option<&Entry> {
+        self.path()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "recap")
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "intron-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The intron worker: sessions, agent, tools and the Unix socket"
+
+[lints]
+workspace = true
+
+[dependencies]
+intron-core.workspace = true
+intron-provider.workspace = true
+intron-scheme.workspace = true
+intron-tools.workspace = true
+intron-agent.workspace = true
+intron-protocol.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

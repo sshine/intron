@@ -1,0 +1,21 @@
+[package]
+name = "intron-scheme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded scheme-rs extension kernel for intron"
+
+[lints]
+workspace = true
+
+[dependencies]
+intron-core.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+scheme-rs.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

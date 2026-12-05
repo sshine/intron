@@ -1,0 +1,33 @@
+[package]
+name = "intron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A scriptable coding harness in Rust and Scheme"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "intron"
+path = "src/main.rs"
+
+[dependencies]
+intron-core.workspace = true
+intron-provider.workspace = true
+intron-scheme.workspace = true
+intron-tools.workspace = true
+intron-agent.workspace = true
+intron-protocol.workspace = true
+intron-server.workspace = true
+intron-supervisor.workspace = true
+intron-ui.workspace = true
+clap.workspace = true
+directories.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

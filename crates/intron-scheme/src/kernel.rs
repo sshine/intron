@@ -1,0 +1,479 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use scheme_rs::value::Value;
+use serde_json::Value as Json;
+
+use intron_core::config;
+use intron_core::error::{Error, Result};
+use intron_core::settings::Settings;
+use intron_core::tool::ToolRegistry;
+
+use crate::host::{HostState, install};
+use crate::runtime::SchemeRuntime;
+use crate::value::{json_to_value, value_to_json, values_to_json};
+
+pub const DEFAULT_INIT: &str = include_str!("../../../assets/init.scm");
+
+#[derive(Debug, Clone)]
+pub struct ReplResult {
+    pub ok: bool,
+    pub repr: String,
+    pub output: String,
+    pub changed: bool,
+    pub persisted: bool,
+    pub error: Option<String>,
+}
+
+pub struct SchemeKernel {
+    pub host: Arc<HostState>,
+    init_path: PathBuf,
+    loaded_sources: Mutex<Vec<PathBuf>>,
+}
+
+impl SchemeKernel {
+    pub fn boot(
+        mode: impl Into<String>,
+        cwd: PathBuf,
+        session_id: impl Into<String>,
+        project_id: impl Into<String>,
+        settings: Settings,
+        tools: ToolRegistry,
+    ) -> Result<Arc<Self>> {
+        let runtime = SchemeRuntime::new()?;
+        let host = Arc::new(HostState::new(
+            runtime.clone(),
+            mode,
+            cwd,
+            session_id,
+            project_id,
+            settings,
+            tools,
+        ));
+        install(host.clone()).map_err(|_| Error::message("a Scheme host is already installed"))?;
+        let init_path = config::init_file();
+        let kernel = Arc::new(Self {
+            host,
+            init_path,
+            loaded_sources: Mutex::new(Vec::new()),
+        });
+        Ok(kernel)
+    }
+
+    pub async fn initialize(&self) -> Result<()> {
+        self.initialize_with_init(true).await
+    }
+
+    pub async fn initialize_bare(&self) -> Result<()> {
+        self.initialize_with_init(false).await
+    }
+
+    async fn initialize_with_init(&self, load_init: bool) -> Result<()> {
+        tracing::info!("scheme: importing (rnrs) (intron host)");
+        self.eval("(import (rnrs) (intron host))").await?;
+        tracing::info!("scheme: import done");
+        if !load_init {
+            return Ok(());
+        }
+        let init = if self.init_path.is_file() {
+            std::fs::read_to_string(&self.init_path)?
+        } else {
+            if let Some(parent) = self.init_path.parent() {
+                config::ensure_dir(parent)?;
+            }
+            std::fs::write(&self.init_path, DEFAULT_INIT)?;
+            DEFAULT_INIT.to_string()
+        };
+        let mut errors = Vec::new();
+        for form in split_forms(&init) {
+            if let Err(error) = self.eval(&form).await {
+                errors.push(format!("{error}"));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(Error::message(format!(
+                "init.scm had {} problem(s): {}",
+                errors.len(),
+                errors.join("; ")
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn eval(&self, source: &str) -> Result<Vec<Value>> {
+        self.host.runtime.eval(source).await
+    }
+
+    pub async fn eval_json(&self, source: &str) -> Result<Json> {
+        let values = self.eval(source).await?;
+        Ok(values_to_json(&values))
+    }
+
+    pub async fn call(&self, procedure: &scheme_rs::proc::Procedure, args: &[Value]) -> Result<Vec<Value>> {
+        self.host.runtime.call(procedure, args).await
+    }
+
+    pub fn init_path(&self) -> &Path {
+        &self.init_path
+    }
+
+    pub async fn load_source(&self, path: impl Into<PathBuf>) -> Result<usize> {
+        let path = path.into();
+        let text = std::fs::read_to_string(&path)?;
+        let mut count = 0;
+        for form in split_forms(&text) {
+            self.eval(&form)
+                .await
+                .map_err(|error| error.context(format!("loading {}", path.display())))?;
+            count += 1;
+        }
+        if let Ok(mut sources) = self.loaded_sources.lock() {
+            sources.retain(|source| source != &path);
+            sources.push(path);
+        }
+        Ok(count)
+    }
+
+    pub async fn reload_source(&self, path: impl Into<PathBuf>) -> Result<usize> {
+        self.load_source(path).await
+    }
+
+    pub async fn reload_all(&self) -> Result<(usize, Vec<String>)> {
+        let sources = self
+            .loaded_sources
+            .lock()
+            .map(|sources| sources.clone())
+            .unwrap_or_default();
+        let mut files = 0;
+        let mut errors = Vec::new();
+        for source in sources {
+            match self.load_source(&source).await {
+                Ok(_) => files += 1,
+                Err(error) => errors.push(format!("{}: {error}", source.display())),
+            }
+        }
+        Ok((files, errors))
+    }
+
+    pub fn loaded_sources(&self) -> Vec<PathBuf> {
+        self.loaded_sources
+            .lock()
+            .map(|sources| sources.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn run_comma(&self, line: &str) -> ReplResult {
+        let body = line.strip_prefix(',').unwrap_or(line).trim();
+        if body.is_empty() {
+            return ReplResult {
+                ok: false,
+                repr: String::new(),
+                output: String::new(),
+                changed: false,
+                persisted: false,
+                error: Some("nothing after the comma".to_string()),
+            };
+        }
+        let (command, rest) = match body.split_once(char::is_whitespace) {
+            Some((command, rest)) => (command, rest.trim()),
+            None => (body, ""),
+        };
+        match command {
+            "help" => self.ok(self.help()),
+            "tools" => {
+                let host = self.host.clone();
+                self.ok(host.tools.names().join("\n"))
+            }
+            "keys" => {
+                let keys = self
+                    .host
+                    .keys
+                    .read()
+                    .map(|keys| keys.iter().map(|entry| entry.key.clone()).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                self.ok(keys.join("\n"))
+            }
+            "hooks" => self.ok(self.host.hook_names().join("\n")),
+            "settings" | "set" => self.comma_set(rest).await,
+            "r" => self.comma_reload(rest).await,
+            "swap" => self.comma_swap().await,
+            "m" => {
+                let sources = self.loaded_sources();
+                self.ok(sources
+                    .iter()
+                    .map(|source| source.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            _ => self.eval_and_persist(body).await,
+        }
+    }
+
+    async fn eval_and_persist(&self, source: &str) -> ReplResult {
+        let before = self.host.generation();
+        let started = std::time::Instant::now();
+        match self.eval(source).await {
+            Ok(values) => {
+                let changed = self.host.generation() != before;
+                let json = values_to_json(&values);
+                let repr = match json {
+                    Json::Null => String::new(),
+                    value => value.to_string(),
+                };
+                let persisted = if changed {
+                    self.append_to_init(source).is_ok()
+                } else {
+                    false
+                };
+                ReplResult {
+                    ok: true,
+                    repr,
+                    output: String::new(),
+                    changed,
+                    persisted,
+                    error: None,
+                }
+            }
+            Err(error) => ReplResult {
+                ok: false,
+                repr: String::new(),
+                output: String::new(),
+                changed: false,
+                persisted: false,
+                error: Some(format!("{error} ({} ms)", started.elapsed().as_millis())),
+            },
+        }
+    }
+
+    async fn comma_set(&self, rest: &str) -> ReplResult {
+        let host = self.host.clone();
+        if rest.is_empty() {
+            let settings = host
+                .settings
+                .read()
+                .map(|settings| settings.as_json())
+                .unwrap_or(Json::Null);
+            return self.ok(settings.to_string());
+        }
+        let (key, value_source) = match rest.split_once(char::is_whitespace) {
+            Some((key, value)) => (key, value.trim()),
+            None => {
+                let value = host
+                    .settings
+                    .read()
+                    .ok()
+                    .and_then(|settings| settings.get(rest));
+                return match value {
+                    Some(value) => self.ok(value.to_string()),
+                    None => self.fail(format!("unknown setting: {rest}")),
+                };
+            }
+        };
+        match self.eval(value_source).await {
+            Ok(values) => {
+                let value = values_to_json(&values);
+                let mut settings = match host.settings.write() {
+                    Ok(settings) => settings,
+                    Err(_) => return self.fail("settings poisoned"),
+                };
+                match settings.set(key, value) {
+                    Ok(()) => {
+                        if key == "model"
+                            && let Ok(mut model) = host.model.write()
+                            && let Some(text) = settings.get(key).and_then(|value| value.as_str().map(str::to_string))
+                        {
+                            *model = text;
+                        }
+                        drop(settings);
+                        host.bump();
+                        if settings_auto_persist(&host) {
+                            let _ = self.append_to_init(&format!("(host/set-setting! \"{key}\" {value_source})"));
+                        }
+                        self.ok(format!("{key} = {value_source}"))
+                    }
+                    Err(error) => self.fail(format!("{error}")),
+                }
+            }
+            Err(error) => self.fail(format!("{error}")),
+        }
+    }
+
+    async fn comma_reload(&self, rest: &str) -> ReplResult {
+        let path = rest.trim().trim_matches('(').trim_matches(')').trim();
+        if path.is_empty() {
+            return self.fail("usage: ,r PATH");
+        }
+        let path = PathBuf::from(path);
+        match self.reload_source(&path).await {
+            Ok(count) => self.ok(format!("reloaded {} form(s) from {}", count, path.display())),
+            Err(error) => self.fail(format!("{error}")),
+        }
+    }
+
+    async fn comma_swap(&self) -> ReplResult {
+        match self.reload_all().await {
+            Ok((files, errors)) if errors.is_empty() => {
+                self.host.bump();
+                self.ok(format!("reloaded {files} source(s)"))
+            }
+            Ok((files, errors)) => self.fail(format!(
+                "reloaded {files} source(s), {} failed: {}",
+                errors.len(),
+                errors.join("; ")
+            )),
+            Err(error) => self.fail(format!("{error}")),
+        }
+    }
+
+    fn help(&self) -> String {
+        [
+            ",help                 list comma commands",
+            ",tools                list registered tools",
+            ",keys                 list registered keys",
+            ",hooks                list registered hooks",
+            ",settings             show settings",
+            ",set KEY VALUE        change a setting",
+            ",r PATH               re-evaluate a Scheme source file",
+            ",swap                 re-evaluate every loaded source",
+            ",m                    list loaded sources",
+            ",EXPR                 evaluate Scheme",
+        ]
+        .join("\n")
+    }
+
+    pub fn append_to_init(&self, source: &str) -> Result<()> {
+        use std::io::Write;
+        if let Some(parent) = self.init_path.parent() {
+            config::ensure_dir(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.init_path)?;
+        writeln!(
+            file,
+            "\n;; {} — persisted from the intron REPL",
+            intron_core::message::now_iso8601()
+        )?;
+        writeln!(file, "{}", source.trim())?;
+        file.flush()?;
+        Ok(())
+    }
+
+    fn ok(&self, text: impl Into<String>) -> ReplResult {
+        ReplResult {
+            ok: true,
+            repr: text.into(),
+            output: String::new(),
+            changed: false,
+            persisted: false,
+            error: None,
+        }
+    }
+
+    fn fail(&self, error: impl Into<String>) -> ReplResult {
+        ReplResult {
+            ok: false,
+            repr: String::new(),
+            output: String::new(),
+            changed: false,
+            persisted: false,
+            error: Some(error.into()),
+        }
+    }
+}
+
+fn settings_auto_persist(host: &HostState) -> bool {
+    host.settings
+        .read()
+        .map(|settings| settings.auto_persist)
+        .unwrap_or(false)
+}
+
+/// Split a Scheme file into top-level forms. This is deliberately small: it
+/// handles strings, line comments, block comments and the bracket forms the
+/// extension files use.
+pub fn split_forms(text: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut block_comment = 0i32;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if block_comment > 0 {
+            if ch == '|' && chars.peek() == Some(&'#') {
+                chars.next();
+                block_comment -= 1;
+            } else if ch == '#' && chars.peek() == Some(&'|') {
+                chars.next();
+                block_comment += 1;
+            }
+            continue;
+        }
+        if in_string {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            ';' => in_comment = true,
+            '#' if chars.peek() == Some(&'|') => {
+                chars.next();
+                block_comment = 1;
+            }
+            '"' => {
+                in_string = true;
+                current.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                current.push(ch);
+                if depth == 0 {
+                    let form = current.trim().to_string();
+                    if !form.is_empty() {
+                        forms.push(form);
+                    }
+                    current.clear();
+                }
+            }
+            _ => {
+                if depth > 0 || !ch.is_whitespace() {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        forms.push(tail.to_string());
+    }
+    forms
+}
+
+#[allow(dead_code)]
+fn _json_to_value(json: &Json) -> Value {
+    json_to_value(json)
+}
+
+pub fn value_json(value: &Value) -> Json {
+    value_to_json(value)
+}

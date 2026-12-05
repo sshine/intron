@@ -1,0 +1,91 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub model: String,
+    pub provider: String,
+    #[serde(rename = "maxTokens")]
+    pub max_tokens: u32,
+    #[serde(rename = "maxTurns")]
+    pub max_turns: u32,
+    pub temperature: f64,
+    #[serde(rename = "toolTimeoutMs")]
+    pub tool_timeout_ms: u64,
+    #[serde(rename = "evalTimeLimit")]
+    pub eval_time_limit: u64,
+    #[serde(rename = "autoPersist")]
+    pub auto_persist: bool,
+    #[serde(rename = "recapAfterRun")]
+    pub recap_after_run: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model: "opencode-go/glm-5.3".to_string(),
+            provider: "opencode-go".to_string(),
+            max_tokens: 8192,
+            max_turns: 150,
+            temperature: 1.0,
+            tool_timeout_ms: 120_000,
+            eval_time_limit: 10,
+            auto_persist: true,
+            recap_after_run: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn get(&self, key: &str) -> Option<Value> {
+        match key {
+            "model" => Some(Value::String(self.model.clone())),
+            "provider" => Some(Value::String(self.provider.clone())),
+            "max-tokens" | "maxTokens" => Some(Value::from(self.max_tokens)),
+            "max-turns" | "maxTurns" => Some(Value::from(self.max_turns)),
+            "temperature" => Some(Value::from(self.temperature)),
+            "tool-timeout-ms" | "toolTimeoutMs" => Some(Value::from(self.tool_timeout_ms)),
+            "eval-time-limit" | "evalTimeLimit" => Some(Value::from(self.eval_time_limit)),
+            "auto-persist" | "autoPersist" => Some(Value::Bool(self.auto_persist)),
+            "recap-after-run" | "recapAfterRun" => Some(Value::Bool(self.recap_after_run)),
+            _ => None,
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: Value) -> Result<()> {
+        let value_error = || Error::message(format!("bad value for setting {key}: {value}"));
+        match key {
+            "model" => self.model = value.as_str().ok_or_else(value_error)?.to_string(),
+            "provider" => self.provider = value.as_str().ok_or_else(value_error)?.to_string(),
+            "max-tokens" | "maxTokens" => {
+                self.max_tokens = u32::try_from(value.as_u64().ok_or_else(value_error)?)
+                    .map_err(|_| value_error())?
+            }
+            "max-turns" | "maxTurns" => {
+                self.max_turns = u32::try_from(value.as_u64().ok_or_else(value_error)?)
+                    .map_err(|_| value_error())?
+            }
+            "temperature" => self.temperature = value.as_f64().ok_or_else(value_error)?,
+            "tool-timeout-ms" | "toolTimeoutMs" => {
+                self.tool_timeout_ms = value.as_u64().ok_or_else(value_error)?
+            }
+            "eval-time-limit" | "evalTimeLimit" => {
+                self.eval_time_limit = value.as_u64().ok_or_else(value_error)?
+            }
+            "auto-persist" | "autoPersist" => {
+                self.auto_persist = value.as_bool().ok_or_else(value_error)?
+            }
+            "recap-after-run" | "recapAfterRun" => {
+                self.recap_after_run = value.as_bool().ok_or_else(value_error)?
+            }
+            _ => return Err(Error::message(format!("unknown setting: {key}"))),
+        }
+        Ok(())
+    }
+
+    pub fn as_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}

@@ -1,0 +1,10 @@
+/target
+/result
+/.direnv
+/.envrc
+/.direnv
+/hk.pkl
+screenshots/*.png
+screenshots/*.gif
+screenshots/*.ansi
+screenshots/*.txt

@@ -1,0 +1,20 @@
+[package]
+name = "intron-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The intron agent loop"
+
+[lints]
+workspace = true
+
+[dependencies]
+intron-core.workspace = true
+intron-provider.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
