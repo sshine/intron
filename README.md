@@ -121,10 +121,6 @@ just capture         # tmux text capture
 
 `AGENTS.md` has the extension contracts and the known scheme-rs deviations.
 
-## License
-
-MIT
-
 ## Status
 
 This rewrite has a working baseline and most of intron's runtime surface:
@@ -139,3 +135,7 @@ This rewrite has a working baseline and most of intron's runtime surface:
 - **Deviation:** scheme-rs cannot interrupt a tight evaluator loop, so a
   runaway eval is bounded by the supervisor, not by fuel. The Guile image is
   retired; `init.scm` is now R6RS.
+
+## License
+
+MIT

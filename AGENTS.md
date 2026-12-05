@@ -41,6 +41,19 @@ editing a dispatcher.
 - Capture screenshots with the `agentic-tui-capture-nix` skill and open them.
   A behavior test can pass while the screen is broken.
 
+## Project focus
+
+`RuntimeState` owns the project registry, the session index and the focused
+project/session. `ToolContext::current_dir` reads that focus at invocation time;
+the process cwd is never changed. `project_focus` and `session_focus` are tools,
+so the model can move the same focus the user can.
+
+## Capture
+
+VHS 0.12 records a GIF, not a PNG. `just shot` runs the tape and extracts the
+last coalesced frame with ImageMagick. `just capture` drives tmux and asserts
+the text screen. Open the PNG before claiming the UI works.
+
 ## Commits
 
 Conventional commits, one logical change, body bullets. `just ci` before the
