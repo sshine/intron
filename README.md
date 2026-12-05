@@ -91,9 +91,10 @@ while the TUI is open.
 | `Esc` | dismiss a popup or the quit confirmation |
 | `^X` | unbound |
 
-The composer matches irciii spacing, darkens its border while browsing history,
-and supports bracketed paste and mouse-free terminal selection. `^U`/`^Y` use
-arboard plus an OSC 52 fallback.
+The composer matches irciii spacing and darkens its border only while a sent
+history entry is shown (the unsent composer draft keeps the normal primary
+colour). It supports bracketed paste and mouse-free terminal selection.
+`^U`/`^Y` use arboard plus an OSC 52 fallback.
 
 ## Scripting
 

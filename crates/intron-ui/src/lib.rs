@@ -27,14 +27,15 @@ use intron_core::selection::ModelChoice;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
 use promptui_core::input::Input;
-use promptui_core::selection::{Position, Selection};
+use promptui_core::selection::Position;
+use promptui_core::text_input::{ClipboardSink, InputOutcome, TextInputState};
 use promptui_core::theme::Theme;
 use promptui_core::widgets::command_popup::{CommandCompletion, CommandPopup, CommandSpec};
 use promptui_core::widgets::message_list::{ContentBlock, Message as UiMessage, MessageList, Role};
 use promptui_core::widgets::popup::{Popup, PopupAction, PopupEntry, PopupPlacement};
 use promptui_core::widgets::scroll_box::ScrollBox;
 use promptui_core::widgets::spinner::{Spinner, SpinnerStyle};
-use promptui_core::widgets::text_field::{TextField, TextFieldAction};
+use promptui_core::widgets::text_field::TextField;
 use promptui_core::widgets::truncated_block::TruncatedBlock;
 
 pub struct App {
@@ -66,8 +67,7 @@ pub struct App {
     model_picker: Option<Popup<PopupEntry>>,
     model_tx: mpsc::UnboundedSender<Result<Vec<ModelChoice>, String>>,
     model_rx: mpsc::UnboundedReceiver<Result<Vec<ModelChoice>, String>>,
-    history: InputHistory,
-    kill_ring: KillRing,
+    input_state: TextInputState,
     input_area: Rect,
     quit_modal: bool,
     clipboard: Arc<dyn clipboard::ClipboardBackend>,
@@ -137,8 +137,7 @@ impl App {
             model_picker: None,
             model_tx,
             model_rx,
-            history: InputHistory::default(),
-            kill_ring: KillRing::default(),
+            input_state: TextInputState::default(),
             input_area: Rect::default(),
             quit_modal: false,
             clipboard: Arc::new(clipboard::SystemClipboard::default()),
@@ -176,12 +175,9 @@ impl App {
                             self.on_key(key);
                         }
                         Some(Ok(Event::Paste(text))) => {
-                            let before = self.input.content();
-                            let browsing = self.history.browsing();
-                            let _ = self.input.insert_str(&text.replace('\r', "\n"));
-                            if browsing && self.input.content() != before {
-                                self.history.detach();
-                            }
+                            let _ = self
+                                .input_state
+                                .insert_str(&mut self.input, &text.replace('\r', "\n"));
                             self.sync_command_popup();
                             self.refresh_input_color();
                         }
@@ -444,115 +440,71 @@ impl App {
                     }
                     return;
                 }
-                // ^U kills the whole buffer into the ring (^Y yanks it back)
-                // and mirrors it to the system clipboard.
-                KeyCode::Char('u') => {
-                    let content = self.input.content();
-                    if !content.is_empty() {
-                        self.kill_ring.kill(content.clone());
-                        self.copy_clipboard(&content);
-                    }
-                    self.input.clear();
-                    self.history.detach();
-                    self.refresh_input_color();
-                    return;
-                }
-                // ^Y prefers the system clipboard and falls back to the ring.
-                // The read happens on a blocking worker; the result arrives on
-                // the clipboard channel and is inserted at the cursor.
+                // ^Y is an app-level action: it prefers the system clipboard
+                // over the controller's kill ring. The read happens on a
+                // blocking worker; the result arrives on the clipboard channel
+                // and is inserted at the cursor. Intercepting it here keeps
+                // `Input::Yank` from running as well.
                 KeyCode::Char('y') => {
                     self.request_paste();
                     return;
                 }
-                // ^K kills from the cursor to the end of the buffer.
-                KeyCode::Char('k') => {
-                    self.kill_to_end();
-                    self.refresh_input_color();
-                    return;
-                }
+                // ^U, ^K and the word-kill spellings stay with the controller
+                // so they share its kill ring and clipboard sink. ^X remains
+                // unbound.
                 _ => {}
             }
         }
-        let input = key_input(key);
+        let input = Input::from(key);
         match input {
-            Input::PageUp => self.scroll.page_up(),
-            Input::PageDown => self.scroll.page_down(),
-            Input::Up => self.move_vertical(Direction::Back),
-            Input::Down => self.move_vertical(Direction::Forward),
-            _ => {
-                let before = self.input.content();
-                let browsing = self.history.browsing();
-                if let TextFieldAction::Submit(text) = self.input.input(input) {
-                    self.submit(text);
-                } else if browsing && self.input.content() != before {
-                    // Editing a recalled item turns it into the current draft;
-                    // the original history entry stays untouched.
-                    self.history.detach();
-                }
+            Input::PageUp => {
+                self.scroll.page_up();
+                return;
             }
+            Input::PageDown => {
+                self.scroll.page_down();
+                return;
+            }
+            _ => {}
         }
-        self.sync_command_popup();
-        self.refresh_input_color();
-    }
-
-    /// Move up or down one visual line, falling back to history recall at the
-    /// outer edges of the field and line-boundary motion inside a multi-line
-    /// field.
-    fn move_vertical(&mut self, direction: Direction) {
-        let content = self.input.content();
-        let lines: Vec<&str> = content.split('\n').collect();
-        let cursor = self.input.cursor();
-        match vertical_action(direction, &lines, cursor, self.composer_wrap_width()) {
-            VerticalAction::RecallBack => self.recall(Direction::Back),
-            VerticalAction::RecallForward => self.recall(Direction::Forward),
-            VerticalAction::MoveToStart => self.input.set_cursor(Position::new(0, 0)),
-            VerticalAction::MoveToEnd => {
-                let row = lines.len().saturating_sub(1);
-                let col = lines.get(row).map_or(0, |line| line.chars().count());
-                self.input.set_cursor(Position::new(row, col));
+        let sink = self.kill_sink();
+        let outcome = self.input_state.handle_with_clipboard(
+            &mut self.input,
+            input,
+            self.input_area.width,
+            Some(&sink),
+        );
+        match outcome {
+            InputOutcome::Submit(text) => {
+                // The controller already cleared the field and recorded the
+                // sent command; `submit` only dispatches it.
+                self.sync_command_popup();
+                self.refresh_input_color();
+                self.submit(text);
             }
-            VerticalAction::Default => {
-                let input = match direction {
-                    Direction::Back => Input::Up,
-                    Direction::Forward => Input::Down,
-                };
-                self.input.input(input);
+            InputOutcome::Edited | InputOutcome::HistoryBrowsing(_) => {
+                self.sync_command_popup();
+                self.refresh_input_color();
             }
+            InputOutcome::Ignored => {}
         }
     }
 
-    /// Replace the field with a history entry (cursor at the end) or restore
-    /// the stashed draft.
-    fn recall(&mut self, direction: Direction) {
-        let current = self.input.content();
-        if let Some(text) = self.history.recall(direction, current) {
-            self.input.clear();
-            let _ = self.input.insert_str(&text);
+    /// The controller's clipboard sink: mirror each kill to the OS clipboard
+    /// without blocking the event loop, and always emit the OSC 52 fallback
+    /// for terminals behind SSH.
+    fn kill_sink(&self) -> KillSink {
+        KillSink {
+            backend: Arc::clone(&self.clipboard),
+            pending: Arc::clone(&self.clipboard_pending),
         }
-    }
-
-    /// Write a kill to the OS clipboard without blocking the event loop and
-    /// always emit the OSC 52 fallback for terminals behind SSH.
-    fn copy_clipboard(&self, text: &str) {
-        clipboard::emit_osc52(text);
-        let backend = Arc::clone(&self.clipboard);
-        let gate = Arc::clone(&self.clipboard_pending);
-        let text = text.to_owned();
-        {
-            let mut pending = lock_pending(&gate.0);
-            *pending = pending.saturating_add(1);
-        }
-        tokio::task::spawn_blocking(move || {
-            let _pending = PendingCopy(gate);
-            let _ = backend.copy(&text);
-        });
     }
 
     /// Read the clipboard on a blocking worker. The reply carries the ring
     /// fallback so an unavailable or empty clipboard still yanks locally.
     fn request_paste(&self) {
         let backend = Arc::clone(&self.clipboard);
-        let fallback = self.kill_ring.yank().map(ToOwned::to_owned);
+        let fallback = self.input_state.kill.yank().map(ToOwned::to_owned);
         let tx = self.clipboard_tx.clone();
         let gate = Arc::clone(&self.clipboard_pending);
         tokio::task::spawn_blocking(move || {
@@ -573,30 +525,9 @@ impl App {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return;
         };
-        let before = self.input.content();
-        let browsing = self.history.browsing();
-        let _ = self.input.insert_str(&text);
-        if browsing && self.input.content() != before {
-            self.history.detach();
-        }
+        let _ = self.input_state.insert_str(&mut self.input, &text);
+        self.sync_command_popup();
         self.refresh_input_color();
-    }
-
-    fn kill_to_end(&mut self) {
-        let pos = self.input.cursor();
-        let content = self.input.content();
-        let lines: Vec<&str> = content.split('\n').collect();
-        let last_row = lines.len().saturating_sub(1);
-        let last_col = lines.get(last_row).map_or(0, |line| line.chars().count());
-        if pos.row > last_row || (pos.row == last_row && pos.col >= last_col) {
-            return;
-        }
-        let tail = suffix_from(&lines, pos);
-        self.kill_ring.kill(tail);
-        self.input
-            .set_selection(Selection::new(pos, Position::new(last_row, last_col)));
-        self.input.delete_selection();
-        self.history.detach();
     }
 
     fn refresh_input_color(&mut self) {
@@ -605,7 +536,9 @@ impl App {
             self.theme.secondary
         } else if content.starts_with(',') {
             self.theme.info
-        } else if self.history.browsing() {
+        } else if self.input_state.history.current_is_sent() {
+            // Only a recalled *sent* entry darkens the border; the unsent
+            // composer draft keeps the normal primary colour.
             darken(self.theme.primary)
         } else {
             self.theme.primary
@@ -733,19 +666,11 @@ impl App {
         self.sync_command_popup();
     }
 
-    /// The wrap width promptui uses for the composer: minus the border, the
-    /// default horizontal padding, the scrollbar and the cursor reserve.
-    fn composer_wrap_width(&self) -> usize {
-        composer_wrap_width(self.input_area.width)
-    }
-
     fn submit(&mut self, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.history.record(&text);
-        self.history.reset();
         if let Some(command) = text.strip_prefix('/') {
             self.command(command.trim());
             return;
@@ -1366,218 +1291,34 @@ impl App {
     }
 }
 
-/// Readline-style direction for history recall and vertical motion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Back,
-    Forward,
-}
-
-/// The submitted-command history and the in-progress draft stashed while
-/// browsing it. Mirrors irciii's readline-style recall.
-#[derive(Debug, Default)]
-struct InputHistory {
-    entries: Vec<String>,
-    pos: Option<usize>,
-    draft: String,
-}
-
-impl InputHistory {
-    /// Keep recall bounded for a long-lived TUI session.
-    const MAX_ENTRIES: usize = 500;
-
-    fn browsing(&self) -> bool {
-        self.pos.is_some()
-    }
-
-    fn record(&mut self, text: &str) {
-        if text.is_empty() || self.entries.last().is_some_and(|last| last == text) {
-            return;
-        }
-        self.entries.push(text.to_string());
-        if self.entries.len() > Self::MAX_ENTRIES {
-            let excess = self.entries.len() - Self::MAX_ENTRIES;
-            self.entries.drain(0..excess);
-        }
-    }
-
-    /// Move through the history. Returns the content to put in the field, or
-    /// `None` when the move is a no-op. The first backward step stashes
-    /// `current` as the draft; walking forward past the newest entry restores
-    /// it.
-    fn recall(&mut self, direction: Direction, current: String) -> Option<String> {
-        let next = match (direction, self.pos) {
-            (Direction::Back, None) if !self.entries.is_empty() => {
-                self.draft = current;
-                Some(self.entries.len() - 1)
-            }
-            (Direction::Back, Some(pos)) => Some(pos.saturating_sub(1)),
-            (Direction::Forward, Some(pos)) if pos + 1 < self.entries.len() => Some(pos + 1),
-            (Direction::Forward, Some(_)) => None,
-            _ => return None,
-        };
-        self.pos = next;
-        Some(match next {
-            Some(pos) => self.entries[pos].clone(),
-            None => std::mem::take(&mut self.draft),
-        })
-    }
-
-    /// Stop browsing without touching the field: the recalled text becomes
-    /// the current draft.
-    fn detach(&mut self) {
-        self.pos = None;
-    }
-
-    /// A submit ends the browsing session and empties the draft stash.
-    fn reset(&mut self) {
-        self.pos = None;
-        self.draft.clear();
-    }
-}
-
-/// Kills kept for the lifetime of the TUI. ^U and ^K push, ^Y yanks the most
-/// recent one at the cursor.
-#[derive(Debug, Default)]
-struct KillRing {
-    entries: Vec<String>,
-}
-
-impl KillRing {
-    fn kill(&mut self, text: impl Into<String>) {
-        let text = text.into();
-        if !text.is_empty() {
-            self.entries.push(text);
-        }
-    }
-
-    fn yank(&self) -> Option<&str> {
-        self.entries.last().map(String::as_str)
-    }
-}
-
-/// What an Up or Down press should do at the current cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VerticalAction {
-    RecallBack,
-    RecallForward,
-    MoveToStart,
-    MoveToEnd,
-    Default,
-}
-
-/// Decide where Up/Down goes using the field's logical lines and the visual
-/// lines promptui would wrap them into. History recall only fires at the
-/// absolute start/end of the buffer, so the cursor never jumps out of the
-/// middle of a multi-line field.
-fn vertical_action(
-    direction: Direction,
-    lines: &[&str],
-    cursor: Position,
-    wrap_width: usize,
-) -> VerticalAction {
-    let mut visual = 0usize;
-    let mut cursor_visual = None;
-    for (row, line) in lines.iter().enumerate() {
-        let segments = wrap_offsets(line, wrap_width);
-        let count = segments.len();
-        if row == cursor.row {
-            let mut counted = 0usize;
-            for (index, &(start, end)) in segments.iter().enumerate() {
-                let is_last = index + 1 == count;
-                if cursor.col < counted + (end - start) || is_last {
-                    cursor_visual = Some(visual + index);
-                    break;
-                }
-                counted += end - start;
-            }
-        }
-        visual += count;
-    }
-    let Some(cursor_visual) = cursor_visual else {
-        return VerticalAction::Default;
-    };
-    let last_row = lines.len().saturating_sub(1);
-    let last_col = lines.get(last_row).map_or(0, |line| line.chars().count());
-
-    match direction {
-        Direction::Back => {
-            if cursor_visual == 0 {
-                if cursor == Position::new(0, 0) {
-                    VerticalAction::RecallBack
-                } else {
-                    VerticalAction::MoveToStart
-                }
-            } else {
-                VerticalAction::Default
-            }
-        }
-        Direction::Forward => {
-            if cursor_visual + 1 == visual {
-                if cursor.row == last_row && cursor.col >= last_col {
-                    VerticalAction::RecallForward
-                } else {
-                    VerticalAction::MoveToEnd
-                }
-            } else {
-                VerticalAction::Default
-            }
-        }
-    }
-}
-
-/// The composer's actual wrap width in promptui 0.2: the widget width minus
-/// the border (1), horizontal padding (2), scrollbar (1) and cursor reserve
-/// (1). TODO: switch to `TextField::visual_line_count` once the promptui 0.3
-/// work lands and stop approximating the wrap geometry here.
-fn composer_wrap_width(width: u16) -> usize {
-    let width = if width == 0 { 80 } else { width };
-    usize::from(width.saturating_sub(5)).max(1)
-}
-
-/// Word-wrap a single logical line into char-offset ranges, approximating
-/// promptui's display-width wrapping closely enough that the first and last
-/// visual lines are the ones the field renders.
-fn wrap_offsets(line: &str, wrap_width: usize) -> Vec<(usize, usize)> {
-    use unicode_width::UnicodeWidthChar;
-    let width = wrap_width.max(1);
-    if line.is_empty() {
-        return vec![(0, 0)];
-    }
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    let mut col = 0usize;
-    for (index, ch) in line.chars().enumerate() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-        if col + ch_width > width && col > 0 {
-            ranges.push((start, index));
-            start = index;
-            col = 0;
-        }
-        col += ch_width;
-    }
-    ranges.push((start, line.chars().count()));
-    ranges
-}
-
-/// The text from `pos` to the end of a line-based buffer.
-fn suffix_from(lines: &[&str], pos: Position) -> String {
-    let mut out = String::new();
-    if let Some(first) = lines.get(pos.row) {
-        out.extend(first.chars().skip(pos.col));
-    }
-    for line in lines.iter().skip(pos.row + 1) {
-        out.push('\n');
-        out.push_str(line);
-    }
-    out
-}
-
-/// The irciii border tint for history browsing.
 fn darken(color: Color) -> Color {
     match color {
         Color::Rgb(red, green, blue) => Color::Rgb(red / 2, green / 2, blue / 2),
         _ => Color::DarkGray,
+    }
+}
+
+/// The controller's clipboard sink: mirrors every kill to the OS clipboard
+/// without blocking the event loop.
+struct KillSink {
+    backend: Arc<dyn clipboard::ClipboardBackend>,
+    pending: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ClipboardSink for KillSink {
+    fn copy(&self, text: &str) {
+        clipboard::emit_osc52(text);
+        let backend = Arc::clone(&self.backend);
+        let gate = Arc::clone(&self.pending);
+        let text = text.to_owned();
+        {
+            let mut pending = lock_pending(&gate.0);
+            *pending = pending.saturating_add(1);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _pending = PendingCopy(gate);
+            let _ = backend.copy(&text);
+        });
     }
 }
 
@@ -1599,19 +1340,6 @@ fn lock_pending(counter: &Mutex<usize>) -> std::sync::MutexGuard<'_, usize> {
     counter
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Fold every spelling of Ctrl+Backspace onto one input. A kitty-protocol
-/// terminal reports Backspace+CONTROL, older ones send ^H, and Alt+Backspace
-/// is the readline spelling of backward-kill-word.
-fn key_input(key: KeyEvent) -> Input {
-    let ctrl_h = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('h');
-    let ctrl_w = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w');
-    let alt_backspace = key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Backspace;
-    if ctrl_h || ctrl_w || alt_backspace {
-        return Input::DeleteWordBackward;
-    }
-    Input::from(key)
 }
 
 fn key_name(key: crossterm::event::KeyEvent) -> Option<String> {
@@ -1713,6 +1441,7 @@ fn markdown_text(text: &str, theme: Theme) -> Text<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use promptui_core::widgets::text_field::TextFieldAction;
 
     fn typed_input(text: &str) -> TextField {
         let mut input = TextField::new(Theme::default());
@@ -1860,233 +1589,191 @@ mod tests {
         );
     }
 
-    fn pos(row: usize, col: usize) -> Position {
-        Position::new(row, col)
-    }
-
-    #[test]
-    fn history_stashes_and_restores_the_draft() {
-        let mut history = InputHistory::default();
-        history.record("first");
-        history.record("second");
-
-        assert_eq!(
-            history.recall(Direction::Back, "draft".into()),
-            Some("second".into())
-        );
-        assert!(history.browsing());
-        assert_eq!(
-            history.recall(Direction::Back, "second".into()),
-            Some("first".into())
-        );
-        // Older than the oldest entry stays on the oldest entry.
-        assert_eq!(
-            history.recall(Direction::Back, "first".into()),
-            Some("first".into())
-        );
-        assert_eq!(
-            history.recall(Direction::Forward, "first".into()),
-            Some("second".into())
-        );
-        assert_eq!(
-            history.recall(Direction::Forward, "second".into()),
-            Some("draft".into())
-        );
-        assert!(!history.browsing());
-    }
-
-    #[test]
-    fn editing_a_recalled_item_detaches_from_history() {
-        let mut history = InputHistory::default();
-        history.record("original");
-        let recalled = history.recall(Direction::Back, String::new());
-        assert_eq!(recalled.as_deref(), Some("original"));
-        history.detach();
-        assert!(!history.browsing());
-        // The entry itself is unchanged, and a new submit becomes a new entry.
-        history.record("original!");
-        assert_eq!(
-            history.entries,
-            vec!["original".to_string(), "original!".to_string()]
-        );
-    }
-
-    #[test]
-    fn history_ignores_empty_and_consecutive_duplicate_submits() {
-        let mut history = InputHistory::default();
-        history.record("");
-        history.record("same");
-        history.record("same");
-        history.record("other");
-        assert_eq!(
-            history.entries,
-            vec!["same".to_string(), "other".to_string()]
-        );
-    }
-
-    #[test]
-    fn history_is_capped_to_the_most_recent_entries() {
-        let mut history = InputHistory::default();
-        for index in 0..(InputHistory::MAX_ENTRIES + 3) {
-            history.record(&format!("entry {index}"));
+    fn type_text(state: &mut TextInputState, field: &mut TextField, text: &str) {
+        for ch in text.chars() {
+            let input = if ch == '\n' {
+                Input::Newline
+            } else {
+                Input::Char(ch)
+            };
+            let _ = state.handle(field, input, 80);
         }
-        assert_eq!(history.entries.len(), InputHistory::MAX_ENTRIES);
-        assert_eq!(history.entries.first().map(String::as_str), Some("entry 3"));
+    }
+
+    fn press(state: &mut TextInputState, field: &mut TextField, code: KeyCode) -> InputOutcome {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        state.handle(field, Input::from(key), 80)
+    }
+
+    #[test]
+    fn composer_draft_survives_history_browsing() {
+        let mut field = typed_input("");
+        let mut state = TextInputState::new();
+
+        // Submit "first" the way the app does: the controller records it.
+        type_text(&mut state, &mut field, "first");
         assert_eq!(
-            history.entries.last().map(String::as_str),
-            Some("entry 502")
+            state.handle(&mut field, Input::Enter, 80),
+            InputOutcome::Submit("first".to_string())
+        );
+        assert_eq!(field.content(), "");
+        assert_eq!(state.history.sent_texts().collect::<Vec<_>>(), ["first"]);
+
+        // Type a draft. The first Up only moves to the visual start, the
+        // second recalls history.
+        type_text(&mut state, &mut field, "new");
+        assert_eq!(
+            press(&mut state, &mut field, KeyCode::Up),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.cursor(), Position::new(0, 0));
+        assert!(!state.is_browsing());
+        assert_eq!(
+            press(&mut state, &mut field, KeyCode::Up),
+            InputOutcome::HistoryBrowsing(true)
+        );
+        assert_eq!(field.content(), "first");
+        assert!(state.history.current_is_sent());
+
+        // Down restores the unsent composer draft, which is not a sent entry.
+        assert_eq!(
+            press(&mut state, &mut field, KeyCode::Down),
+            InputOutcome::HistoryBrowsing(true)
+        );
+        assert_eq!(field.content(), "new");
+        assert!(!state.history.current_is_sent());
+    }
+
+    #[test]
+    fn editing_a_recalled_entry_creates_an_unsent_copy() {
+        let mut field = typed_input("");
+        let mut state = TextInputState::new();
+        state.history.record("first");
+        type_text(&mut state, &mut field, "new");
+        let _ = press(&mut state, &mut field, KeyCode::Up);
+        let _ = press(&mut state, &mut field, KeyCode::Up);
+        assert_eq!(field.content(), "first");
+
+        type_text(&mut state, &mut field, "!");
+        assert_eq!(field.content(), "first!");
+        assert_eq!(state.history.current_text(), Some("first!"));
+        assert!(!state.history.current_is_sent());
+        assert_eq!(state.history.sent_texts().collect::<Vec<_>>(), ["first"]);
+
+        // Up returns to the composer draft, then to the untouched sent entry.
+        let _ = press(&mut state, &mut field, KeyCode::Up);
+        assert_eq!(field.content(), "new");
+        let _ = press(&mut state, &mut field, KeyCode::Up);
+        assert_eq!(field.content(), "first");
+        assert!(state.history.current_is_sent());
+    }
+
+    #[test]
+    fn ctrl_u_kills_the_whole_buffer_and_mirrors_it() {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct Recorder(RefCell<Vec<String>>);
+
+        impl ClipboardSink for Recorder {
+            fn copy(&self, text: &str) {
+                self.0.borrow_mut().push(text.to_string());
+            }
+        }
+
+        let mut field = typed_input("one two");
+        let mut state = TextInputState::new();
+        let recorder = Recorder::default();
+        let outcome = state.handle_with_clipboard(
+            &mut field,
+            Input::from(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            80,
+            Some(&recorder),
+        );
+        assert_eq!(outcome, InputOutcome::Edited);
+        assert_eq!(field.content(), "");
+        assert_eq!(state.kill.yank(), Some("one two"));
+        assert_eq!(recorder.0.borrow().as_slice(), &["one two".to_string()]);
+    }
+
+    #[derive(Default)]
+    struct FakeClipboard {
+        copied: Mutex<Vec<String>>,
+    }
+
+    impl clipboard::ClipboardBackend for FakeClipboard {
+        fn copy(&self, text: &str) -> bool {
+            self.copied
+                .lock()
+                .expect("fake clipboard mutex")
+                .push(text.to_string());
+            true
+        }
+
+        fn paste(&self) -> Option<String> {
+            None
+        }
+    }
+
+    async fn wait_for_pending(gate: &Arc<(Mutex<usize>, Condvar)>) {
+        let gate = Arc::clone(gate);
+        tokio::task::spawn_blocking(move || {
+            let mut pending = lock_pending(&gate.0);
+            while *pending > 0 {
+                pending = gate
+                    .1
+                    .wait(pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        })
+        .await
+        .expect("pending gate worker");
+    }
+
+    #[tokio::test]
+    async fn clipboard_sink_mirrors_kills_to_the_backend() {
+        let backend = Arc::new(FakeClipboard::default());
+        let pending = Arc::new((Mutex::new(0), Condvar::new()));
+        let sink = KillSink {
+            backend: backend.clone(),
+            pending: Arc::clone(&pending),
+        };
+
+        sink.copy("killed");
+        wait_for_pending(&pending).await;
+
+        assert_eq!(
+            backend
+                .copied
+                .lock()
+                .expect("fake clipboard mutex")
+                .as_slice(),
+            ["killed"]
         );
     }
 
     #[test]
-    fn the_composer_wrap_width_matches_promptui_overhead() {
-        // Border 1 + padding 2 + scrollbar 1 + cursor reserve 1.
-        assert_eq!(composer_wrap_width(80), 75);
-        assert_eq!(composer_wrap_width(60), 55);
-        assert_eq!(composer_wrap_width(5), 1);
-        // Before the first draw the width is unknown; use the 80-column default.
-        assert_eq!(composer_wrap_width(0), 75);
-    }
-
-    #[test]
-    fn recall_with_empty_history_is_a_no_op() {
-        let mut history = InputHistory::default();
-        assert_eq!(history.recall(Direction::Back, "draft".into()), None);
-        assert_eq!(history.recall(Direction::Forward, "draft".into()), None);
-        assert!(!history.browsing());
-    }
-
-    #[test]
-    fn kill_ring_yanks_the_most_recent_kill() {
-        let mut ring = KillRing::default();
-        assert_eq!(ring.yank(), None);
-        ring.kill("");
-        assert_eq!(ring.yank(), None);
-        ring.kill("first");
-        assert_eq!(ring.yank(), Some("first"));
-        ring.kill("one\ntwo");
-        assert_eq!(ring.yank(), Some("one\ntwo"));
-    }
-
-    #[test]
-    fn suffix_from_covers_the_rest_of_a_multi_line_buffer() {
-        let lines = ["hello world", "second", "third"];
-        assert_eq!(suffix_from(&lines, pos(0, 6)), "world\nsecond\nthird");
-        assert_eq!(suffix_from(&lines, pos(1, 3)), "ond\nthird");
-        assert_eq!(suffix_from(&lines, pos(2, 5)), "");
-    }
-
-    #[test]
-    fn vertical_motion_recalls_at_the_edges_of_a_single_line() {
-        let lines = ["hello"];
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(0, 0), 20),
-            VerticalAction::RecallBack
-        );
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(0, 2), 20),
-            VerticalAction::MoveToStart
-        );
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 2), 20),
-            VerticalAction::MoveToEnd
-        );
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 5), 20),
-            VerticalAction::RecallForward
-        );
-    }
-
-    #[test]
-    fn vertical_motion_does_not_leave_the_middle_of_a_multi_line_field() {
-        let lines = ["one", "two", "three"];
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 1), 20),
-            VerticalAction::Default
-        );
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(1, 1), 20),
-            VerticalAction::Default
-        );
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(2, 2), 20),
-            VerticalAction::MoveToEnd
-        );
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(2, 5), 20),
-            VerticalAction::RecallForward
-        );
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(0, 0), 20),
-            VerticalAction::RecallBack
-        );
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(0, 1), 20),
-            VerticalAction::MoveToStart
-        );
-    }
-
-    #[test]
-    fn vertical_motion_uses_visual_lines_when_the_text_wraps() {
-        // Six characters wrapping at three columns: abc / def.
-        let lines = ["abcdef"];
-        assert_eq!(wrap_offsets("abcdef", 3), vec![(0, 3), (3, 6)]);
-        // The cursor on the middle visual line keeps moving vertically.
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 1), 3),
-            VerticalAction::Default
-        );
-        // The top visual line moves to its start, then recalls.
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(0, 2), 3),
-            VerticalAction::MoveToStart
-        );
-        // The last visual line ends the buffer.
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 4), 3),
-            VerticalAction::MoveToEnd
-        );
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 6), 3),
-            VerticalAction::RecallForward
-        );
-    }
-
-    #[test]
-    fn ctrl_h_ctrl_w_and_alt_backspace_all_delete_a_word() {
+    fn readline_word_kill_spellings_all_delete_a_word() {
         for key in [
             KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
             KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
         ] {
-            assert_eq!(key_input(key), Input::DeleteWordBackward);
+            assert_eq!(Input::from(key), Input::DeleteWordBackward);
         }
     }
 
     #[test]
-    fn shift_enter_is_a_newline_and_is_not_named_as_plain_enter() {
+    fn modifier_enter_is_named_distinctly_from_plain_enter() {
         let shift = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
-        assert_eq!(key_input(shift), Input::Newline);
+        assert_eq!(Input::from(shift), Input::Newline);
         assert_eq!(key_name(shift).as_deref(), Some("<s-enter>"));
         let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
-        assert_eq!(key_input(alt), Input::Newline);
+        assert_eq!(Input::from(alt), Input::Newline);
         assert_eq!(key_name(alt).as_deref(), Some("<m-enter>"));
         let plain = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(key_input(plain), Input::Enter);
+        assert_eq!(Input::from(plain), Input::Enter);
         assert_eq!(key_name(plain).as_deref(), Some("<enter>"));
-    }
-
-    #[test]
-    fn empty_input_recalls_in_both_directions() {
-        let lines = [""];
-        assert_eq!(
-            vertical_action(Direction::Back, &lines, pos(0, 0), 20),
-            VerticalAction::RecallBack
-        );
-        assert_eq!(
-            vertical_action(Direction::Forward, &lines, pos(0, 0), 20),
-            VerticalAction::RecallForward
-        );
     }
 }

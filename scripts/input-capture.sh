@@ -160,10 +160,14 @@ send_key Down
 sleep 0.4
 capture >"$out/history-down-120x40.txt"
 assert_contains 'draft restore' 'current draft'
-# Editing a recalled item detaches it: the border returns to the normal tint
-# even though the recalled text came from history.
+# The controller keeps the browse position on the unsent draft, so one Up
+# returns to the newest sent entry instead of re-stashing the draft.
 send_key Up
-send_key Up
+sleep 0.4
+capture >"$out/history-up-from-draft-120x40.txt"
+assert_contains 'up from draft' 'newer command'
+# Editing a recalled item makes an unsent copy: the border returns to the
+# normal tint even though the text came from history.
 send_lit ' edited'
 sleep 0.4
 capture >"$out/history-detach-120x40.txt"
@@ -173,6 +177,66 @@ if grep -Fq '125;89;65' "$out/history-detach-120x40.ansi"; then
 	echo "input-capture: the detach kept the history tint" >&2
 	exit 1
 fi
+# Up walks back to the composer draft, Up again to the sent entry, and Down
+# returns through the draft.
+send_key Up
+sleep 0.3
+capture >"$out/history-edit-up-draft-120x40.txt"
+assert_contains 'up to the draft' 'current draft'
+send_key Up
+sleep 0.3
+capture >"$out/history-edit-up-sent-120x40.txt"
+assert_contains 'up to the sent entry' 'newer command'
+send_key Down
+sleep 0.3
+capture >"$out/history-edit-down-draft-120x40.txt"
+assert_contains 'down through the draft' 'current draft'
+
+# --- 3b. The exact draft sequence at 80x24 --------------------------------
+start 80x24
+send_lit 'first'
+send_key Enter
+wait_for 'done after' 20
+send_lit 'new'
+# The first Up moves to the visual start; the second recalls "first".
+send_key Up
+send_key Up
+sleep 0.3
+capture >"$out/history-draft-80x24.txt"
+capture_ansi >"$out/history-draft-80x24.ansi"
+assert_contains 'history recall (80x24)' 'first'
+if ! grep -Fq '125;89;65' "$out/history-draft-80x24.ansi"; then
+	echo "input-capture: sent history entry was not darkened at 80x24" >&2
+	exit 1
+fi
+# Down restores the unsent draft and its normal primary border.
+send_key Down
+sleep 0.3
+capture >"$out/history-restored-80x24.txt"
+capture_ansi >"$out/history-restored-80x24.ansi"
+assert_contains 'draft restore (80x24)' 'new'
+if grep -Fq '125;89;65' "$out/history-restored-80x24.ansi"; then
+	echo "input-capture: the unsent draft kept the history tint at 80x24" >&2
+	exit 1
+fi
+# Edit a recalled entry into an unsent copy, then walk the stack.
+send_key Up
+send_lit ' edited'
+sleep 0.3
+capture >"$out/history-edit-80x24.txt"
+assert_contains 'unsent copy (80x24)' 'first edited'
+send_key Up
+sleep 0.3
+capture >"$out/history-edit-up-draft-80x24.txt"
+assert_contains 'up to the draft (80x24)' 'new'
+send_key Up
+sleep 0.3
+capture >"$out/history-edit-up-sent-80x24.txt"
+assert_contains 'up to sent history (80x24)' 'first'
+send_key Down
+sleep 0.3
+capture >"$out/history-edit-down-draft-80x24.txt"
+assert_contains 'down through the draft (80x24)' 'new'
 
 # --- 4. Kill ring and system clipboard ---------------------------------------
 start 120x40
