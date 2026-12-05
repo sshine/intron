@@ -10,6 +10,10 @@ This is a rewrite of the Guile harness at `../intron`, with the same XDG paths,
 session files and OpenCode Zen provider. The Guile image is retired; the Scheme
 dialect here is R6RS as implemented by scheme-rs.
 
+![intron chat](docs/screenshot-chat.png)
+
+![tool call](docs/screenshot-tool-call.png)
+
 ## Run it
 
 ```sh
@@ -135,6 +139,10 @@ This rewrite has a working baseline and most of intron's runtime surface:
 - **Deviation:** scheme-rs cannot interrupt a tight evaluator loop, so a
   runaway eval is bounded by the supervisor, not by fuel. The Guile image is
   retired; `init.scm` is now R6RS.
+
+A failed run leaves the input usable and names the reason:
+
+![error state](docs/screenshot-error.png)
 
 ## License
 
