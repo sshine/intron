@@ -95,6 +95,10 @@ A comma line in the TUI evaluates in the live image. A form that changes a
 registry is appended to `~/.config/intron/init.scm` and replayed at startup.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
 
+On first boot, a Guile-style `init.scm` is moved to
+`init.scm.guile-<timestamp>` and replaced with the R6RS default. The Guile
+harness is retired, so nothing tries to read the old dialect.
+
 ## Capture and visual validation
 
 ```sh

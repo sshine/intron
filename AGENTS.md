@@ -27,6 +27,8 @@ editing a dispatcher.
   worker; the supervisor restart is the backstop. Document, do not pretend.
 - The git pin exists because crates.io 0.2.0 does not compile on rustc 1.99
   (`pin!` changed). Keep the pin exact until upstream fixes it.
+- A Guile-style init.scm is moved to init.scm.guile-<timestamp> and replaced
+  with the R6RS default on first boot.
 
 ## TUI rules
 

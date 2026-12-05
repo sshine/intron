@@ -20,6 +20,9 @@ async fn eval_and_register_a_tool_in_the_live_image() {
         std::env::set_var("XDG_STATE_HOME", &state);
         std::env::set_var("XDG_RUNTIME_DIR", &runtime);
     }
+    let guile_init = config.join("intron/init.scm");
+    std::fs::create_dir_all(guile_init.parent().expect("parent")).expect("init dir");
+    std::fs::write(&guile_init, "(define-module (intron user))\n").expect("guile init");
     let tools = ToolRegistry::new();
     let kernel = SchemeKernel::boot(
         "test",
@@ -31,6 +34,12 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     )
     .expect("kernel");
     kernel.initialize().await.expect("init");
+    let backups = std::fs::read_dir(guile_init.parent().expect("parent"))
+        .expect("config dir")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains("guile"))
+        .count();
+    assert_eq!(backups, 1, "the Guile init should be moved aside");
     let value = kernel.eval("(+ 1 2)").await.expect("eval");
     assert_eq!(values_to_json(&value).as_f64(), Some(3.0));
 

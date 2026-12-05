@@ -92,7 +92,7 @@ impl SchemeKernel {
         if !load_init {
             return Ok(());
         }
-        let init = if self.init_path.is_file() {
+        let mut init = if self.init_path.is_file() {
             std::fs::read_to_string(&self.init_path)?
         } else {
             if let Some(parent) = self.init_path.parent() {
@@ -101,10 +101,28 @@ impl SchemeKernel {
             std::fs::write(&self.init_path, DEFAULT_INIT)?;
             DEFAULT_INIT.to_string()
         };
+        let mut migrated = false;
+        if looks_like_guile(&init) {
+            backup_init(&self.init_path)?;
+            std::fs::write(&self.init_path, DEFAULT_INIT)?;
+            init = DEFAULT_INIT.to_string();
+            migrated = true;
+        }
         let mut errors = Vec::new();
         for form in split_forms(&init) {
             if let Err(error) = self.eval(&form).await {
                 errors.push(format!("{error}"));
+            }
+        }
+        if !errors.is_empty() && !migrated {
+            // A Guile init that did not advertise itself can still fail to read.
+            backup_init(&self.init_path)?;
+            std::fs::write(&self.init_path, DEFAULT_INIT)?;
+            errors.clear();
+            for form in split_forms(DEFAULT_INIT) {
+                if let Err(error) = self.eval(&form).await {
+                    errors.push(format!("{error}"));
+                }
             }
         }
         if !errors.is_empty() {
@@ -603,4 +621,22 @@ fn render_values(values: &[Value]) -> String {
         Json::String(text) => text,
         value => value.to_string(),
     }
+}
+
+fn looks_like_guile(text: &str) -> bool {
+    text.contains("define-module") || text.contains("#:use-module")
+}
+
+fn backup_init(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let stamp = intron_core::message::now_iso8601().replace(':', "-");
+    let backup = path.with_file_name(format!("init.scm.guile-{stamp}"));
+    std::fs::rename(path, &backup)?;
+    tracing::warn!(
+        ?backup,
+        "moved a Guile init.scm aside and wrote the R6RS default"
+    );
+    Ok(())
 }
