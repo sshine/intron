@@ -52,7 +52,9 @@ impl ToolExecutor for EvalTool {
                     return ToolResult::error("eval: mode=reload needs module");
                 };
                 match self.kernel.reload_source(module).await {
-                    Ok(count) => ToolResult::text(format!("reloaded {count} form(s) from {module}")),
+                    Ok(count) => {
+                        ToolResult::text(format!("reloaded {count} form(s) from {module}"))
+                    }
                     Err(error) => ToolResult::error(format!("eval: {error}")),
                 }
             }
@@ -61,7 +63,9 @@ impl ToolExecutor for EvalTool {
                     return ToolResult::error("eval: mode=describe needs source");
                 };
                 match self.kernel.eval(source).await {
-                    Ok(values) => ToolResult::text(crate::value::values_to_json(&values).to_string()),
+                    Ok(values) => {
+                        ToolResult::text(crate::value::values_to_json(&values).to_string())
+                    }
                     Err(error) => ToolResult::error(format!("eval: {error}")),
                 }
             }

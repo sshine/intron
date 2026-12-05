@@ -28,7 +28,11 @@ pub struct ProviderRequest {
 }
 
 impl ProviderRequest {
-    pub fn new(model: impl Into<String>, session_id: impl Into<String>, messages: Vec<Message>) -> Self {
+    pub fn new(
+        model: impl Into<String>,
+        session_id: impl Into<String>,
+        messages: Vec<Message>,
+    ) -> Self {
         Self {
             model: model.into(),
             session_id: session_id.into(),
@@ -44,15 +48,38 @@ impl ProviderRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ProviderEvent {
-    Delta { text: String },
-    ReasoningDelta { text: String },
-    ToolCallStart { id: String, name: String, index: u32 },
-    ToolCallDelta { id: String, chunk: String, index: u32 },
-    ToolCallEnd { id: String },
-    Usage { usage: Usage },
-    Stop { reason: String },
-    Error { message: String },
-    Retry { attempt: u32, after_ms: u64 },
+    Delta {
+        text: String,
+    },
+    ReasoningDelta {
+        text: String,
+    },
+    ToolCallStart {
+        id: String,
+        name: String,
+        index: u32,
+    },
+    ToolCallDelta {
+        id: String,
+        chunk: String,
+        index: u32,
+    },
+    ToolCallEnd {
+        id: String,
+    },
+    Usage {
+        usage: Usage,
+    },
+    Stop {
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+    Retry {
+        attempt: u32,
+        after_ms: u64,
+    },
 }
 
 #[async_trait]
@@ -61,7 +88,11 @@ pub trait Provider: Send + Sync {
     async fn list_models(&self) -> Result<Vec<String>>;
     /// Stream one assistant message. Events go to `tx`; the final message is
     /// also returned so the caller does not have to reconstruct it.
-    async fn stream(&self, request: ProviderRequest, tx: UnboundedSender<ProviderEvent>) -> Result<Message>;
+    async fn stream(
+        &self,
+        request: ProviderRequest,
+        tx: UnboundedSender<ProviderEvent>,
+    ) -> Result<Message>;
 }
 
 /// A provider declared by `register-provider!` in Scheme. The provider crate

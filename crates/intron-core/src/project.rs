@@ -48,7 +48,11 @@ impl ProjectRegistry {
     }
 
     pub fn ensure_scratchpad(&mut self) {
-        if self.projects.iter().any(|project| project.id == "scratchpad") {
+        if self
+            .projects
+            .iter()
+            .any(|project| project.id == "scratchpad")
+        {
             return;
         }
         self.projects.insert(
@@ -61,7 +65,12 @@ impl ProjectRegistry {
         );
     }
 
-    pub fn register(&mut self, id: impl Into<String>, name: impl Into<String>, roots: Vec<PathBuf>) -> Project {
+    pub fn register(
+        &mut self,
+        id: impl Into<String>,
+        name: impl Into<String>,
+        roots: Vec<PathBuf>,
+    ) -> Project {
         let project = Project {
             id: id.into(),
             name: name.into(),

@@ -92,7 +92,10 @@ impl HostState {
     }
 
     pub fn model(&self) -> String {
-        self.model.read().map(|value| value.clone()).unwrap_or_default()
+        self.model
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or_default()
     }
 
     pub fn hook_names(&self) -> Vec<String> {

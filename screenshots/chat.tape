@@ -19,12 +19,12 @@ Enter
 Type "clear"
 Enter
 Show
-Sleep 300ms
+Sleep 1s
 
 Type "./target/debug/intron --provider mock --log-level error"
 Enter
 Sleep 3s
 Type "hello from the tape"
-Sleep 300ms
+Sleep 1s
 Enter
 Sleep 4s

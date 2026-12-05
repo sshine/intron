@@ -1,9 +1,9 @@
-use serde_json::{Map, Value as Json};
 use scheme_rs::exceptions::Exception;
 use scheme_rs::lists::{Pair, list_to_vec, slice_to_list};
 use scheme_rs::records::Embedded;
 use scheme_rs::value::{UnpackedValue, Value};
 use scheme_rs::vectors::Vector;
+use serde_json::{Map, Value as Json};
 
 /// Convert JSON-shaped data into Scheme values: objects become alists, arrays
 /// become proper lists. This is the representation every extension sees.
@@ -52,9 +52,9 @@ pub fn value_to_json(value: &Value) -> Json {
     match value.clone().unpack() {
         UnpackedValue::Null | UnpackedValue::Undefined => Json::Null,
         UnpackedValue::Boolean(boolean) => Json::Bool(boolean),
-        UnpackedValue::Number(number) => f64::try_from(number)
-            .map(Json::from)
-            .unwrap_or(Json::Null),
+        UnpackedValue::Number(number) => {
+            f64::try_from(number).map(Json::from).unwrap_or(Json::Null)
+        }
         UnpackedValue::Symbol(symbol) => Json::String(symbol.to_str().to_string()),
         UnpackedValue::Pair(_) => {
             let mut items = Vec::new();

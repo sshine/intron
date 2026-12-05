@@ -104,7 +104,10 @@ pub fn socket_path_for(session_id: &str) -> PathBuf {
 
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(session_id.as_bytes());
-    let short: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    let short: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     runtime_dir().join(format!("{short}.sock"))
 }
 

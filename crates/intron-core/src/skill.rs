@@ -127,9 +127,7 @@ fn discover_root(root: &Path, set: &mut SkillSet, seen: &mut HashSet<String>) {
         }
         match parse_skill(&file) {
             Ok(skill) => set.skills.push(skill),
-            Err(error) => set
-                .diagnostics
-                .push(format!("{}: {error}", file.display())),
+            Err(error) => set.diagnostics.push(format!("{}: {error}", file.display())),
         }
     }
 }
@@ -158,7 +156,8 @@ fn parse_skill(path: &Path) -> Result<Skill> {
         let value = value.trim();
         let value = if value == "|" || value == ">" {
             let mut block = String::new();
-            while index < lines.len() && (lines[index].starts_with(' ') || lines[index].is_empty()) {
+            while index < lines.len() && (lines[index].starts_with(' ') || lines[index].is_empty())
+            {
                 let line = lines[index].trim_start();
                 block.push_str(line);
                 block.push('\n');
@@ -176,7 +175,8 @@ fn parse_skill(path: &Path) -> Result<Skill> {
         }
     }
     let name = name.ok_or_else(|| crate::Error::message("missing name"))?;
-    let description = description.filter(|description| !description.trim().is_empty())
+    let description = description
+        .filter(|description| !description.trim().is_empty())
         .ok_or_else(|| crate::Error::message("missing description"))?;
     let directory = path
         .parent()

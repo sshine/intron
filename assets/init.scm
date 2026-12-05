@@ -41,3 +41,7 @@
   (syntax-rules ()
     ((_ name summary body ...)
      (register-command! name summary (lambda (args) body ...)))))
+
+(register-key!
+  "C-g"
+  (lambda () "scheme key C-g ran"))

@@ -64,10 +64,19 @@ impl ToolExecutor for SchemeTool {
         &self.spec
     }
 
-    async fn execute(&self, _ctx: &intron_core::tool::ToolContext, call_id: &str, args: Json) -> ToolResult {
+    async fn execute(
+        &self,
+        _ctx: &intron_core::tool::ToolContext,
+        call_id: &str,
+        args: Json,
+    ) -> ToolResult {
         let args_value = json_to_value(&args);
         let call_value = json_to_value(&Json::String(call_id.to_string()));
-        match self.runtime.call(&self.procedure, &[args_value, call_value]).await {
+        match self
+            .runtime
+            .call(&self.procedure, &[args_value, call_value])
+            .await
+        {
             Ok(values) => tool_result_from_values(&values),
             Err(error) => ToolResult::error(format!("{} raised: {error}", self.spec.name)),
         }
@@ -88,7 +97,12 @@ fn tool_result_from_values(values: &[Value]) -> ToolResult {
                 .get("content")
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
-                .or_else(|| object.get("text").and_then(|value| value.as_str()).map(str::to_string))
+                .or_else(|| {
+                    object
+                        .get("text")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                })
                 .unwrap_or_else(|| json.to_string());
             let mut result = ToolResult::text(content);
             result.is_error = object

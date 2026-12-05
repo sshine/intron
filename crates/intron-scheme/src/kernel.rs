@@ -126,7 +126,11 @@ impl SchemeKernel {
         Ok(values_to_json(&values))
     }
 
-    pub async fn call(&self, procedure: &scheme_rs::proc::Procedure, args: &[Value]) -> Result<Vec<Value>> {
+    pub async fn call(
+        &self,
+        procedure: &scheme_rs::proc::Procedure,
+        args: &[Value],
+    ) -> Result<Vec<Value>> {
         self.host.runtime.call(procedure, args).await
     }
 
@@ -206,7 +210,11 @@ impl SchemeKernel {
                     .host
                     .keys
                     .read()
-                    .map(|keys| keys.iter().map(|entry| entry.key.clone()).collect::<Vec<_>>())
+                    .map(|keys| {
+                        keys.iter()
+                            .map(|entry| entry.key.clone())
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 self.ok(keys.join("\n"))
             }
@@ -297,14 +305,18 @@ impl SchemeKernel {
                     Ok(()) => {
                         if key == "model"
                             && let Ok(mut model) = host.model.write()
-                            && let Some(text) = settings.get(key).and_then(|value| value.as_str().map(str::to_string))
+                            && let Some(text) = settings
+                                .get(key)
+                                .and_then(|value| value.as_str().map(str::to_string))
                         {
                             *model = text;
                         }
                         drop(settings);
                         host.bump();
                         if settings_auto_persist(&host) {
-                            let _ = self.append_to_init(&format!("(host/set-setting! \"{key}\" {value_source})"));
+                            let _ = self.append_to_init(&format!(
+                                "(host/set-setting! \"{key}\" {value_source})"
+                            ));
                         }
                         self.ok(format!("{key} = {value_source}"))
                     }
@@ -322,7 +334,11 @@ impl SchemeKernel {
         }
         let path = PathBuf::from(path);
         match self.reload_source(&path).await {
-            Ok(count) => self.ok(format!("reloaded {} form(s) from {}", count, path.display())),
+            Ok(count) => self.ok(format!(
+                "reloaded {} form(s) from {}",
+                count,
+                path.display()
+            )),
             Err(error) => self.fail(format!("{error}")),
         }
     }
@@ -493,4 +509,98 @@ fn _json_to_value(json: &Json) -> Value {
 
 pub fn value_json(value: &Value) -> Json {
     value_to_json(value)
+}
+
+impl SchemeKernel {
+    /// Run a Scheme-registered slash command. Returns `None` when no command
+    /// with that name exists.
+    pub async fn run_command(&self, name: &str, argument: &str) -> Option<Result<String>> {
+        let procedure = {
+            let commands = self.host.commands.read().ok()?;
+            commands
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.procedure.clone())
+        }?;
+        match self
+            .call(&procedure, &[Value::from(argument.to_string())])
+            .await
+        {
+            Ok(values) => Some(Ok(render_values(&values))),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Run a Scheme key binding. Returns `None` when the key is unbound.
+    pub async fn run_key(&self, key: &str) -> Option<Result<String>> {
+        let procedure = {
+            let keys = self.host.keys.read().ok()?;
+            keys.iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.procedure.clone())
+        }?;
+        match self.call(&procedure, &[]).await {
+            Ok(values) => Some(Ok(render_values(&values))),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Call every registered status segment and return `(row, side, text)`.
+    pub async fn status_segments(&self) -> Vec<(u8, String, String)> {
+        let entries = {
+            let Ok(status) = self.host.status.read() else {
+                return Vec::new();
+            };
+            status
+                .iter()
+                .map(|entry| (entry.row, entry.side.clone(), entry.procedure.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut out = Vec::new();
+        for (row, side, procedure) in entries {
+            match self.call(&procedure, &[]).await {
+                Ok(values) => out.push((row, side, render_values(&values))),
+                Err(error) => out.push((row, side, format!("!{error}"))),
+            }
+        }
+        out
+    }
+
+    /// Call every registered pane and return its lines.
+    pub async fn pane_lines(&self) -> Vec<(String, Vec<String>)> {
+        let entries = {
+            let Ok(panes) = self.host.panes.read() else {
+                return Vec::new();
+            };
+            panes
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.procedure.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut out = Vec::new();
+        for (name, procedure) in entries {
+            let lines = match self.call(&procedure, &[]).await {
+                Ok(values) => values_to_json(&values)
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![render_values(&values)]),
+                Err(error) => vec![format!("!{error}")],
+            };
+            out.push((name, lines));
+        }
+        out
+    }
+}
+
+fn render_values(values: &[Value]) -> String {
+    match values_to_json(values) {
+        Json::Null => String::new(),
+        Json::String(text) => text,
+        value => value.to_string(),
+    }
 }

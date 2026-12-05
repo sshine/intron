@@ -42,7 +42,11 @@ impl SessionIndex {
         Ok(())
     }
 
-    pub fn create(&mut self, project_id: impl Into<String>, start_directory: PathBuf) -> SessionInfo {
+    pub fn create(
+        &mut self,
+        project_id: impl Into<String>,
+        start_directory: PathBuf,
+    ) -> SessionInfo {
         let id = crate::util::new_id();
         let now = now_iso8601();
         let info = SessionInfo {

@@ -21,7 +21,11 @@ impl PromptSections {
 
     pub fn set(&mut self, name: impl Into<String>, order: i32, body: impl Into<String>) {
         let name = name.into();
-        if let Some(section) = self.sections.iter_mut().find(|section| section.name == name) {
+        if let Some(section) = self
+            .sections
+            .iter_mut()
+            .find(|section| section.name == name)
+        {
             section.order = order;
             section.body = body.into();
         } else {
@@ -56,7 +60,10 @@ impl PromptSections {
                 out.push_str(&section.body);
                 out.push('\n');
             } else {
-                out.push_str(&format!("\n<{}>\n{}\n</{}>\n", section.name, section.body, section.name));
+                out.push_str(&format!(
+                    "\n<{}>\n{}\n</{}>\n",
+                    section.name, section.body, section.name
+                ));
             }
         }
         out.trim().to_string()

@@ -85,7 +85,10 @@ where
 async fn dispatch(worker: &Worker, command: &Command, shutdown: &AtomicBool) -> Response {
     let data = &command.data;
     match command.kind.as_str() {
-        "ping" => Response::ok(command, json!({"pong": true, "version": intron_core::config::VERSION})),
+        "ping" => Response::ok(
+            command,
+            json!({"pong": true, "version": intron_core::config::VERSION}),
+        ),
         "shutdown" => {
             shutdown.store(true, Ordering::Relaxed);
             Response::ok(command, json!({"stopping": true}))
@@ -161,7 +164,12 @@ async fn dispatch(worker: &Worker, command: &Command, shutdown: &AtomicBool) -> 
 
 /// Accept clients until the shutdown flag is set. Only the process that bound
 /// the socket unlinks it.
-pub async fn serve_unix(listener: UnixListener, worker: Worker, shutdown: Arc<AtomicBool>, path: std::path::PathBuf) {
+pub async fn serve_unix(
+    listener: UnixListener,
+    worker: Worker,
+    shutdown: Arc<AtomicBool>,
+    path: std::path::PathBuf,
+) {
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;

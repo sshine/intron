@@ -17,8 +17,8 @@ use crate::registry::{
 };
 use crate::value::{json_to_value, value_to_json, value_to_string};
 
-fn text(value: impl Into<String>) -> Vec<Value> {
-    vec![Value::from(value.into())]
+fn text(value: impl Into<String>) -> Value {
+    Value::from(value.into())
 }
 
 fn option<'a>(object: &'a Json, key: &str) -> Option<&'a Json> {
@@ -55,48 +55,48 @@ fn alist_get(value: &Value, key: &str) -> Option<Value> {
 }
 
 #[bridge(name = "host/now", lib = "(intron host)")]
-pub fn host_now() -> Result<Vec<Value>, Exception> {
+pub fn host_now() -> Result<Value, Exception> {
     Ok(text(now_iso8601()))
 }
 
 #[bridge(name = "host/mode", lib = "(intron host)")]
-pub fn host_mode() -> Result<Vec<Value>, Exception> {
-    Ok(text(require_host()?.mode.clone()))
+pub fn host_mode() -> Result<Value, Exception> {
+    Ok(Value::from(require_host()?.mode.clone()))
 }
 
 #[bridge(name = "host/cwd", lib = "(intron host)")]
-pub fn host_cwd() -> Result<Vec<Value>, Exception> {
+pub fn host_cwd() -> Result<Value, Exception> {
     let host = require_host()?;
     Ok(text(host.cwd().display().to_string()))
 }
 
 #[bridge(name = "host/session-id", lib = "(intron host)")]
-pub fn host_session_id() -> Result<Vec<Value>, Exception> {
+pub fn host_session_id() -> Result<Value, Exception> {
     Ok(text(require_host()?.session_id()))
 }
 
 #[bridge(name = "host/project-id", lib = "(intron host)")]
-pub fn host_project_id() -> Result<Vec<Value>, Exception> {
+pub fn host_project_id() -> Result<Value, Exception> {
     Ok(text(require_host()?.project_id()))
 }
 
 #[bridge(name = "host/model", lib = "(intron host)")]
-pub fn host_model() -> Result<Vec<Value>, Exception> {
+pub fn host_model() -> Result<Value, Exception> {
     Ok(text(require_host()?.model()))
 }
 
 #[bridge(name = "host/settings", lib = "(intron host)")]
-pub fn host_settings() -> Result<Vec<Value>, Exception> {
+pub fn host_settings() -> Result<Value, Exception> {
     let host = require_host()?;
     let settings = host
         .settings
         .read()
         .map_err(|_| Exception::error("settings poisoned"))?;
-    Ok(vec![json_to_value(&settings.as_json())])
+    Ok(json_to_value(&settings.as_json()))
 }
 
 #[bridge(name = "host/set-setting!", lib = "(intron host)")]
-pub fn host_set_setting(name: Value, value: Value) -> Result<Vec<Value>, Exception> {
+pub fn host_set_setting(name: Value, value: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let value = value_to_json(&value);
@@ -118,7 +118,7 @@ pub fn host_set_setting(name: Value, value: Value) -> Result<Vec<Value>, Excepti
 }
 
 #[bridge(name = "host/read-file", lib = "(intron host)")]
-pub fn host_read_file(path: Value, offset: f64, limit: f64) -> Result<Vec<Value>, Exception> {
+pub fn host_read_file(path: Value, offset: f64, limit: f64) -> Result<Value, Exception> {
     let host = require_host()?;
     let path = value_to_string(&path)?;
     let path = if std::path::Path::new(&path).is_absolute() {
@@ -144,7 +144,7 @@ pub fn host_read_file(path: Value, offset: f64, limit: f64) -> Result<Vec<Value>
 }
 
 #[bridge(name = "host/write-file", lib = "(intron host)")]
-pub fn host_write_file(path: Value, content: Value) -> Result<Vec<Value>, Exception> {
+pub fn host_write_file(path: Value, content: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let path = value_to_string(&path)?;
     let content = value_to_string(&content)?;
@@ -165,7 +165,7 @@ pub fn host_write_file(path: Value, content: Value) -> Result<Vec<Value>, Except
 }
 
 #[bridge(name = "host/bash", lib = "(intron host)")]
-pub async fn host_bash(command: Value) -> Result<Vec<Value>, Exception> {
+pub async fn host_bash(command: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let command = value_to_string(&command)?;
     let cwd = host.cwd();
@@ -195,11 +195,11 @@ pub async fn host_bash(command: Value) -> Result<Vec<Value>, Exception> {
     if out.trim().is_empty() {
         out.push_str("(no output)");
     }
-    Ok(vec![Value::from(out)])
+    Ok(Value::from(out))
 }
 
 #[bridge(name = "host/log", lib = "(intron host)")]
-pub fn host_log(level: Value, message: Value) -> Result<Vec<Value>, Exception> {
+pub fn host_log(level: Value, message: Value) -> Result<Value, Exception> {
     let level = value_to_string(&level)?;
     let message = value_to_string(&message)?;
     match level.as_str() {
@@ -208,25 +208,25 @@ pub fn host_log(level: Value, message: Value) -> Result<Vec<Value>, Exception> {
         "debug" => tracing::debug!("{message}"),
         _ => tracing::info!("{message}"),
     }
-    Ok(vec![Value::null()])
+    Ok(Value::null())
 }
 
 #[bridge(name = "host/json-parse", lib = "(intron host)")]
-pub fn host_json_parse(text: Value) -> Result<Vec<Value>, Exception> {
+pub fn host_json_parse(text: Value) -> Result<Value, Exception> {
     let text = value_to_string(&text)?;
     let json: Json = serde_json::from_str(&text).map_err(Exception::error)?;
-    Ok(vec![json_to_value(&json)])
+    Ok(json_to_value(&json))
 }
 
 #[bridge(name = "host/json-string", lib = "(intron host)")]
-pub fn host_json_string(value: Value) -> Result<Vec<Value>, Exception> {
+pub fn host_json_string(value: Value) -> Result<Value, Exception> {
     Ok(text(
         serde_json::to_string(&value_to_json(&value)).map_err(Exception::error)?,
     ))
 }
 
 #[bridge(name = "register-tool!", lib = "(intron host)")]
-pub fn register_tool(name: Value, options_value: Value) -> Result<Vec<Value>, Exception> {
+pub fn register_tool(name: Value, options_value: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let options = value_to_json(&options_value);
@@ -256,18 +256,18 @@ pub fn register_tool(name: Value, options_value: Value) -> Result<Vec<Value>, Ex
 }
 
 #[bridge(name = "unregister-tool!", lib = "(intron host)")]
-pub fn unregister_tool(name: Value) -> Result<Vec<Value>, Exception> {
+pub fn unregister_tool(name: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let removed = host.tools.unregister(&name);
     if removed {
         host.bump();
     }
-    Ok(vec![Value::from(removed)])
+    Ok(Value::from(removed))
 }
 
 #[bridge(name = "set-hook!", lib = "(intron host)")]
-pub fn set_hook(name: Value, procedure_value: Value) -> Result<Vec<Value>, Exception> {
+pub fn set_hook(name: Value, procedure_value: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let procedure = procedure(&procedure_value)?;
@@ -280,7 +280,7 @@ pub fn set_hook(name: Value, procedure_value: Value) -> Result<Vec<Value>, Excep
 }
 
 #[bridge(name = "remove-hook!", lib = "(intron host)")]
-pub fn remove_hook(name: Value) -> Result<Vec<Value>, Exception> {
+pub fn remove_hook(name: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let removed = host
@@ -292,7 +292,7 @@ pub fn remove_hook(name: Value) -> Result<Vec<Value>, Exception> {
     if removed {
         host.bump();
     }
-    Ok(vec![Value::from(removed)])
+    Ok(Value::from(removed))
 }
 
 #[bridge(name = "register-command!", lib = "(intron host)")]
@@ -300,7 +300,7 @@ pub fn register_command(
     name: Value,
     summary: Value,
     procedure_value: Value,
-) -> Result<Vec<Value>, Exception> {
+) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let summary = value_to_string(&summary)?;
@@ -321,7 +321,7 @@ pub fn register_command(
 }
 
 #[bridge(name = "register-key!", lib = "(intron host)")]
-pub fn register_key(key: Value, procedure_value: Value) -> Result<Vec<Value>, Exception> {
+pub fn register_key(key: Value, procedure_value: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let key = value_to_string(&key)?;
     let procedure = procedure(&procedure_value)?;
@@ -345,7 +345,7 @@ pub fn register_status(
     row: f64,
     side: Value,
     procedure_value: Value,
-) -> Result<Vec<Value>, Exception> {
+) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let side = value_to_string(&side)?;
@@ -367,7 +367,7 @@ pub fn register_status(
 }
 
 #[bridge(name = "register-pane!", lib = "(intron host)")]
-pub fn register_pane(name: Value, procedure_value: Value) -> Result<Vec<Value>, Exception> {
+pub fn register_pane(name: Value, procedure_value: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let procedure = procedure(&procedure_value)?;
@@ -386,11 +386,7 @@ pub fn register_pane(name: Value, procedure_value: Value) -> Result<Vec<Value>, 
 }
 
 #[bridge(name = "register-prompt-section!", lib = "(intron host)")]
-pub fn register_prompt_section(
-    name: Value,
-    order: f64,
-    body: Value,
-) -> Result<Vec<Value>, Exception> {
+pub fn register_prompt_section(name: Value, order: f64, body: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let body = value_to_string(&body)?;
@@ -410,7 +406,7 @@ pub fn register_prompt_section(
 }
 
 #[bridge(name = "register-provider!", lib = "(intron host)")]
-pub fn register_provider(name: Value, options: Value) -> Result<Vec<Value>, Exception> {
+pub fn register_provider(name: Value, options: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let options = value_to_json(&options);
@@ -427,7 +423,7 @@ pub fn register_provider(name: Value, options: Value) -> Result<Vec<Value>, Exce
 }
 
 #[bridge(name = "set-model!", lib = "(intron host)")]
-pub fn set_model(model: Value) -> Result<Vec<Value>, Exception> {
+pub fn set_model(model: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let model = value_to_string(&model)?;
     if let Ok(mut current) = host.model.write() {

@@ -15,7 +15,11 @@ fn mock_provider_one_shot_writes_a_session() {
         .output()
         .expect("run intron");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(stdout.contains("mock provider"), "stdout: {stdout}");
     let sessions = dir.path().join("data/intron/sessions");
     let count = std::fs::read_dir(sessions).expect("sessions dir").count();

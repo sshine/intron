@@ -30,9 +30,9 @@ run *args:
 say prompt:
     cargo run -q -p intron -- --provider mock -p "{{ prompt }}"
 
-# Capture a screenshot with VHS; the tape lives in screenshots/
-shot tape="screenshots/chat.tape":
-    vhs {{ tape }}
+# Record a VHS tape and extract its last frame to PNG
+shot tape="screenshots/chat.tape" out="/tmp/intron-capture":
+    ./scripts/shot.sh {{ tape }} {{ out }}
 
 # Capture the text screen from tmux
 capture:
@@ -45,3 +45,13 @@ ci: fmt-check lint test build
 # Clean build artifacts
 clean:
     cargo clean
+
+# Smoke-test the real provider. Needs `intron auth login` first.
+live-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ./target/debug/intron models | head -3
+    ./target/debug/intron auth list
+    ./target/debug/intron -p "Reply with exactly: pong" --model opencode-go/glm-5.3
+    ./target/debug/intron -p "Use the bash tool to run: echo intron-live-ok. Then say what it printed." \
+        --model opencode-go/glm-5.3

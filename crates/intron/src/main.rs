@@ -7,20 +7,24 @@ use serde_json::json;
 
 use intron_core::auth::{AuthStore, mask_key};
 use intron_core::config;
+use intron_core::provider::Provider;
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
+use intron_protocol::{read_value, write_value};
 use intron_provider::OpenCodeProvider;
-use intron_core::provider::Provider;
 use intron_server::serve::{serve_stdio, serve_unix};
 use intron_server::{Worker, WorkerOptions};
-use intron_protocol::{read_value, write_value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::{UnixListener, UnixStream};
 
 #[derive(Parser, Debug)]
-#[command(name = "intron", version, about = "A scriptable coding harness in Rust and Scheme")]
+#[command(
+    name = "intron",
+    version,
+    about = "A scriptable coding harness in Rust and Scheme"
+)]
 struct Cli {
     /// One prompt, then exit.
     #[arg(short = 'p', long = "print", alias = "prompt")]
@@ -86,9 +90,15 @@ enum Command {
     /// Attach to a running session socket and speak JSONL.
     Attach { session: Option<String> },
     /// Serve one session on its Unix socket.
-    Serve { #[arg(long)] session: Option<String> },
+    Serve {
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Supervise `intron serve` and restart it on the same session.
-    Supervise { #[arg(long)] session: Option<String> },
+    Supervise {
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -187,7 +197,12 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     let shutdown = Arc::new(AtomicBool::new(false));
-    tokio::spawn(serve_unix(listener, worker.clone(), shutdown.clone(), path.clone()));
+    tokio::spawn(serve_unix(
+        listener,
+        worker.clone(),
+        shutdown.clone(),
+        path.clone(),
+    ));
     let outcome = intron_ui::run(worker).await;
     shutdown.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&path);
@@ -250,7 +265,10 @@ async fn run_command(command: Command, cli: &Cli) -> intron_core::Result<()> {
         Command::Serve { session } => run_serve(session, cli).await,
         Command::Supervise { session } => run_supervise(session, cli).await,
         Command::Models => {
-            let provider = cli.provider.clone().unwrap_or_else(|| "opencode-go".to_string());
+            let provider = cli
+                .provider
+                .clone()
+                .unwrap_or_else(|| "opencode-go".to_string());
             if provider == "mock" {
                 println!("mock/scripted");
                 return Ok(());
@@ -414,7 +432,10 @@ fn newest_socket() -> intron_core::Result<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().is_some_and(|extension| extension == "sock") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "sock")
+            {
                 let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
                 Some((modified, path))
             } else {
@@ -423,10 +444,9 @@ fn newest_socket() -> intron_core::Result<PathBuf> {
         })
         .collect();
     candidates.sort();
-    candidates
-        .pop()
-        .map(|(_, path)| path)
-        .ok_or_else(|| intron_core::Error::message(format!("no session socket in {}", dir.display())))
+    candidates.pop().map(|(_, path)| path).ok_or_else(|| {
+        intron_core::Error::message(format!("no session socket in {}", dir.display()))
+    })
 }
 
 async fn run_serve(session: Option<String>, cli: &Cli) -> intron_core::Result<()> {
@@ -451,14 +471,13 @@ async fn run_serve(session: Option<String>, cli: &Cli) -> intron_core::Result<()
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
-    eprintln!("intron serve: session {} on {}", worker.session_id(), path.display());
+    eprintln!(
+        "intron serve: session {} on {}",
+        worker.session_id(),
+        path.display()
+    );
     let shutdown = Arc::new(AtomicBool::new(false));
-    let server = tokio::spawn(serve_unix(
-        listener,
-        worker,
-        shutdown.clone(),
-        path.clone(),
-    ));
+    let server = tokio::spawn(serve_unix(listener, worker, shutdown.clone(), path.clone()));
     let _ = tokio::signal::ctrl_c().await;
     shutdown.store(true, Ordering::Relaxed);
     let _ = server.await;

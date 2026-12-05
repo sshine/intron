@@ -43,7 +43,10 @@ impl AgentHooks for SchemeHooks {
         let Ok(json) = serde_json::to_value(&*request) else {
             return;
         };
-        let Some(values) = self.call("prepare-request", vec![json_to_value(&json)]).await else {
+        let Some(values) = self
+            .call("prepare-request", vec![json_to_value(&json)])
+            .await
+        else {
             return;
         };
         let Some(value) = values.first() else {
@@ -76,10 +79,7 @@ impl AgentHooks for SchemeHooks {
     }
 
     async fn before_tool_call(&self, name: &str, arguments: &Json) -> Option<(bool, String)> {
-        let args = vec![
-            Value::from(name.to_string()),
-            json_to_value(arguments),
-        ];
+        let args = vec![Value::from(name.to_string()), json_to_value(arguments)];
         let values = self.call("before-tool-call", args).await?;
         let value = values.first()?;
         let json = value_to_json(value);

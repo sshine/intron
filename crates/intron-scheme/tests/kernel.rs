@@ -45,7 +45,10 @@ async fn eval_and_register_a_tool_in_the_live_image() {
         .expect("register tool");
     assert!(tools.names().iter().any(|name| name == "now"));
 
-    kernel.eval(r#"(define-tool "later" (description "later") (execute (lambda (args id) "ok")))"#).await.expect("define-tool");
+    kernel
+        .eval(r#"(define-tool "later" (description "later") (execute (lambda (args id) "ok")))"#)
+        .await
+        .expect("define-tool");
     assert!(tools.names().iter().any(|name| name == "later"));
     let tool = tools.get("later").expect("later tool");
     let ctx = intron_core::tool::ToolContext::new(dir.path(), "s1");

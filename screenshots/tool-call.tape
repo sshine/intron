@@ -19,12 +19,12 @@ Enter
 Type "clear"
 Enter
 Show
-Sleep 300ms
+Sleep 1s
 
 Type "./target/debug/intron --provider mock --log-level error --script screenshots/tool-call.json"
 Enter
 Sleep 3s
 Type "read the readme"
-Sleep 300ms
+Sleep 1s
 Enter
 Sleep 5s

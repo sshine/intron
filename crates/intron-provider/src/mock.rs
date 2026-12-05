@@ -90,11 +90,17 @@ impl MockProvider {
     }
 
     pub fn requests(&self) -> Vec<ProviderRequest> {
-        self.requests.lock().map(|requests| requests.clone()).unwrap_or_default()
+        self.requests
+            .lock()
+            .map(|requests| requests.clone())
+            .unwrap_or_default()
     }
 
     pub fn turns_used(&self) -> usize {
-        self.requests.lock().map(|requests| requests.len()).unwrap_or(0)
+        self.requests
+            .lock()
+            .map(|requests| requests.len())
+            .unwrap_or(0)
     }
 }
 
@@ -108,7 +114,11 @@ impl Provider for MockProvider {
         Ok(vec![format!("{}/scripted", self.name)])
     }
 
-    async fn stream(&self, request: ProviderRequest, tx: UnboundedSender<ProviderEvent>) -> Result<Message> {
+    async fn stream(
+        &self,
+        request: ProviderRequest,
+        tx: UnboundedSender<ProviderEvent>,
+    ) -> Result<Message> {
         let used = {
             let mut requests = self
                 .requests
@@ -127,7 +137,10 @@ impl Provider for MockProvider {
             return Ok(error_message(message));
         }
         let turn = {
-            let mut turns = self.turns.lock().map_err(|_| Error::message("mock turns poisoned"))?;
+            let mut turns = self
+                .turns
+                .lock()
+                .map_err(|_| Error::message("mock turns poisoned"))?;
             if turns.is_empty() {
                 None
             } else {
@@ -192,11 +205,16 @@ impl Provider for MockProvider {
                 arguments_error: None,
             });
         }
-        let stop = turn.stop.as_deref().unwrap_or(if content.iter().any(|block| matches!(block, ContentBlock::ToolCall { .. })) {
-            "tool_calls"
-        } else {
-            "stop"
-        });
+        let stop = turn.stop.as_deref().unwrap_or(
+            if content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+            {
+                "tool_calls"
+            } else {
+                "stop"
+            },
+        );
         let stop_reason = match stop {
             "length" => StopReason::Length,
             "tool_calls" => StopReason::ToolCalls,

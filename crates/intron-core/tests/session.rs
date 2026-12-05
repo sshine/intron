@@ -26,5 +26,8 @@ fn append_fork_and_reopen_a_session_tree() {
     assert_eq!(reopened.path().len(), 2);
     assert_eq!(reopened.context_messages().len(), 2);
     let entries: Vec<_> = reopened.path_entries();
-    assert_eq!(entries.last().map(|entry| entry.id.as_str()), Some(branch.id.as_str()));
+    assert_eq!(
+        entries.last().map(|entry| entry.id.as_str()),
+        Some(branch.id.as_str())
+    );
 }

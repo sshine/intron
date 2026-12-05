@@ -47,6 +47,9 @@ pub struct App {
     assistant_text: String,
     tool_indices: HashMap<String, usize>,
     tool_args: HashMap<String, String>,
+    scheme_status: Vec<(u8, String, String)>,
+    scheme_panes: Vec<(String, Vec<String>)>,
+    last_refresh: std::time::Instant,
     repl_tx: mpsc::UnboundedSender<String>,
     repl_rx: mpsc::UnboundedReceiver<String>,
 }
@@ -91,6 +94,9 @@ impl App {
             assistant_text: String::new(),
             tool_indices: HashMap::new(),
             tool_args: HashMap::new(),
+            scheme_status: Vec::new(),
+            scheme_panes: Vec::new(),
+            last_refresh: std::time::Instant::now(),
             repl_tx,
             repl_rx,
         }
@@ -102,6 +108,10 @@ impl App {
         let mut events = crossterm::event::EventStream::new();
         let mut ticker = interval(Duration::from_millis(66));
         let result = loop {
+            if self.last_refresh.elapsed() > Duration::from_millis(400) {
+                self.refresh_scheme().await;
+                self.last_refresh = std::time::Instant::now();
+            }
             if let Err(error) = self.draw(&mut terminal) {
                 break Err(error);
             }
@@ -147,8 +157,10 @@ impl App {
         terminal.draw(|frame| {
             let area = frame.area();
             let input_height = self.input.required_height(area.width).max(2);
+            let pane_height = self.pane_height();
             let chunks = Layout::vertical([
                 Constraint::Min(3),
+                Constraint::Length(pane_height),
                 Constraint::Length(2),
                 Constraint::Length(input_height),
             ])
@@ -160,9 +172,12 @@ impl App {
             );
             self.scroll
                 .render(chunks[0], frame.buffer_mut(), &self.messages);
-            self.render_status(chunks[1], frame.buffer_mut());
-            (&self.input).render(chunks[2], frame.buffer_mut());
-            if let Some(position) = self.input.cursor_position(chunks[2]) {
+            if pane_height > 0 {
+                self.render_panes(chunks[1], frame.buffer_mut());
+            }
+            self.render_status(chunks[2], frame.buffer_mut());
+            (&self.input).render(chunks[3], frame.buffer_mut());
+            if let Some(position) = self.input.cursor_position(chunks[3]) {
                 frame.set_cursor_position(position);
             }
         })?;
@@ -175,9 +190,19 @@ impl App {
         }
         let theme = self.theme;
         let path = shorten_home(&self.cwd);
-        let right_text = format!("{} ", self.model);
+        let scheme_right = self.status_right(1);
+        let right_text = if scheme_right.is_empty() {
+            format!("{} ", self.model)
+        } else {
+            format!("{} · {} ", self.model, scheme_right)
+        };
         let right_width = display_width(&right_text);
-        let mut left_text = format!(" {path}  ·  {}", self.session_id);
+        let scheme_left = self.status_left(1);
+        let mut left_text = if scheme_left.is_empty() {
+            format!(" {path}  ·  {}", self.session_id)
+        } else {
+            format!(" {path}  ·  {}  ·  {}", self.session_id, scheme_left)
+        };
         if display_width(&left_text) + right_width >= area.width as usize {
             left_text = format!(" {path}");
         }
@@ -206,11 +231,21 @@ impl App {
         let activity = if self.busy {
             format!("{} {}", self.spinner.frame(), self.activity)
         } else {
-            format!("· {}", self.activity)
+            self.activity.clone()
         };
-        let right2_text = "intron ";
-        let right2_width = display_width(right2_text);
-        let mut left2_text = format!(" {activity}  ·  {} tokens", self.usage);
+        let scheme_right2 = self.status_right(2);
+        let right2_text = if scheme_right2.is_empty() {
+            "intron ".to_string()
+        } else {
+            format!("{scheme_right2} · intron ")
+        };
+        let right2_width = display_width(&right2_text);
+        let scheme_left2 = self.status_left(2);
+        let mut left2_text = if scheme_left2.is_empty() {
+            format!(" {activity}  ·  {} tokens", self.usage)
+        } else {
+            format!(" {scheme_left2}  ·  {activity}  ·  {} tokens", self.usage)
+        };
         let max_left2 = (area.width as usize).saturating_sub(right2_width + 1);
         left2_text = truncate_width(&left2_text, max_left2);
         let left2 = Line::from(Span::styled(
@@ -240,6 +275,24 @@ impl App {
     }
 
     fn on_key(&mut self, key: crossterm::event::KeyEvent) {
+        if let Some(name) = key_name(key) {
+            let scheme = self.worker.scheme();
+            let bound = scheme
+                .host
+                .keys
+                .read()
+                .map(|keys| keys.iter().any(|entry| entry.key == name))
+                .unwrap_or(false);
+            if bound {
+                let tx = self.repl_tx.clone();
+                tokio::spawn(async move {
+                    if let Some(Ok(text)) = scheme.run_key(&name).await {
+                        let _ = tx.send(text);
+                    }
+                });
+                return;
+            }
+        }
         let modifiers = key.modifiers;
         if modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -335,6 +388,29 @@ impl App {
             Some((name, rest)) => (name, rest.trim()),
             None => (command, ""),
         };
+        {
+            let scheme = self.worker.scheme();
+            let bound = scheme
+                .host
+                .commands
+                .read()
+                .map(|commands| commands.iter().any(|entry| entry.name == name))
+                .unwrap_or(false);
+            if bound {
+                let tx = self.repl_tx.clone();
+                let name = name.to_string();
+                let rest = rest.to_string();
+                tokio::spawn(async move {
+                    let text = match scheme.run_command(&name, &rest).await {
+                        Some(Ok(text)) => format!("=> {text}"),
+                        Some(Err(error)) => format!("!! {error}"),
+                        None => format!("no such command: {name}"),
+                    };
+                    let _ = tx.send(text);
+                });
+                return;
+            }
+        }
         match name {
             "quit" | "q" => self.should_quit = true,
             "help" => self.note(
@@ -625,4 +701,109 @@ fn truncate_width(text: &str, max: usize) -> String {
     }
     out.push('…');
     out
+}
+
+impl App {
+    async fn refresh_scheme(&mut self) {
+        let scheme = self.worker.scheme();
+        self.scheme_status = scheme.status_segments().await;
+        self.scheme_panes = scheme.pane_lines().await;
+    }
+
+    fn pane_height(&self) -> u16 {
+        let lines: usize = self
+            .scheme_panes
+            .iter()
+            .map(|(_, lines)| lines.len().saturating_add(1))
+            .sum();
+        lines.min(6) as u16
+    }
+
+    fn render_panes(&self, area: Rect, buf: &mut Buffer) {
+        let mut y = area.y;
+        for (name, lines) in &self.scheme_panes {
+            if y >= area.y + area.height {
+                break;
+            }
+            let header = Line::from(Span::styled(
+                format!(" {name}"),
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            Paragraph::new(header)
+                .style(Style::default().bg(self.theme.bg))
+                .render(
+                    Rect {
+                        y,
+                        height: 1,
+                        ..area
+                    },
+                    buf,
+                );
+            y += 1;
+            for line in lines {
+                if y >= area.y + area.height {
+                    break;
+                }
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" {line}"),
+                    Style::default().fg(self.theme.text_muted),
+                )))
+                .style(Style::default().bg(self.theme.bg))
+                .render(
+                    Rect {
+                        y,
+                        height: 1,
+                        ..area
+                    },
+                    buf,
+                );
+                y += 1;
+            }
+        }
+    }
+
+    fn status_left(&self, row: u8) -> String {
+        self.scheme_status
+            .iter()
+            .filter(|(segment_row, side, _)| *segment_row == row && side == "left")
+            .map(|(_, _, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    fn status_right(&self, row: u8) -> String {
+        self.scheme_status
+            .iter()
+            .filter(|(segment_row, side, _)| *segment_row == row && side == "right")
+            .map(|(_, _, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+fn key_name(key: crossterm::event::KeyEvent) -> Option<String> {
+    use crossterm::event::KeyCode;
+    let name = match key.code {
+        KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            format!("C-{}", ch.to_ascii_lowercase())
+        }
+        KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::ALT) => {
+            format!("M-{}", ch.to_ascii_lowercase())
+        }
+        KeyCode::Char(ch) => ch.to_string(),
+        KeyCode::Enter => "<enter>".to_string(),
+        KeyCode::Esc => "<esc>".to_string(),
+        KeyCode::Tab => "<tab>".to_string(),
+        KeyCode::Backspace => "<backspace>".to_string(),
+        KeyCode::Up => "<up>".to_string(),
+        KeyCode::Down => "<down>".to_string(),
+        KeyCode::Left => "<left>".to_string(),
+        KeyCode::Right => "<right>".to_string(),
+        KeyCode::PageUp => "<pageup>".to_string(),
+        KeyCode::PageDown => "<pagedown>".to_string(),
+        _ => return None,
+    };
+    Some(name)
 }

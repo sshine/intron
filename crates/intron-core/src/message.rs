@@ -92,7 +92,11 @@ impl ContentBlock {
         Self::Text { text: text.into() }
     }
 
-    pub fn tool_result(tool_call_id: impl Into<String>, text: impl Into<String>, is_error: bool) -> Self {
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        text: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
         Self::ToolResult {
             tool_call_id: tool_call_id.into(),
             content: vec![Self::text(text)],
@@ -158,7 +162,11 @@ impl Message {
         Self::new(Role::System, vec![ContentBlock::text(text)])
     }
 
-    pub fn tool_results(call_id: impl Into<String>, text: impl Into<String>, is_error: bool) -> Self {
+    pub fn tool_results(
+        call_id: impl Into<String>,
+        text: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
         Self::new(
             Role::ToolResult,
             vec![ContentBlock::tool_result(call_id, text, is_error)],

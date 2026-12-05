@@ -58,6 +58,17 @@ nix run .
 | `intron-ui` | the promptui terminal interface |
 | `intron` | CLI and modes |
 
+## Serve and attach
+
+```sh
+intron serve --session demo      # bind the session socket and serve JSONL
+intron attach demo               # type prompts, print events
+intron supervise --session demo  # restart the worker on the same session
+```
+
+The default TUI also binds its session socket, so `intron attach <id>` works
+while the TUI is open.
+
 ## Scripting
 
 ```scheme
@@ -79,6 +90,17 @@ nix run .
 A comma line in the TUI evaluates in the live image. A form that changes a
 registry is appended to `~/.config/intron/init.scm` and replayed at startup.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
+
+## Capture and visual validation
+
+```sh
+just shot                       # VHS tape -> GIF -> last frame PNG
+just capture                     # tmux text and ANSI capture
+```
+
+The capture tools are pinned in the devshell: VHS, tmux, ffmpeg, ImageMagick,
+fontconfig and JetBrains Mono Nerd Font. VHS 0.12 records a GIF; the PNG is the
+last coalesced frame. Open the PNG before claiming the UI works.
 
 ## Security
 

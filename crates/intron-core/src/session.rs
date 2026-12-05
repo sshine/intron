@@ -87,7 +87,12 @@ impl Entry {
         }
     }
 
-    pub fn run_end(id: impl Into<String>, parent_id: Option<String>, reason: impl Into<String>, turns: u32) -> Self {
+    pub fn run_end(
+        id: impl Into<String>,
+        parent_id: Option<String>,
+        reason: impl Into<String>,
+        turns: u32,
+    ) -> Self {
         Self {
             id: id.into(),
             parent_id,
@@ -103,7 +108,12 @@ impl Entry {
         }
     }
 
-    pub fn recap(id: impl Into<String>, parent_id: Option<String>, key: impl Into<String>, summary: impl Into<String>) -> Self {
+    pub fn recap(
+        id: impl Into<String>,
+        parent_id: Option<String>,
+        key: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             parent_id,
@@ -143,16 +153,26 @@ impl Session {
         }
     }
 
-    pub fn create(path: impl Into<PathBuf>, id: impl Into<String>, cwd: impl Into<String>) -> Result<Self> {
+    pub fn create(
+        path: impl Into<PathBuf>,
+        id: impl Into<String>,
+        cwd: impl Into<String>,
+    ) -> Result<Self> {
         let path = path.into();
         if path.exists() {
-            return Err(Error::message(format!("session file already exists: {}", path.display())));
+            return Err(Error::message(format!(
+                "session file already exists: {}",
+                path.display()
+            )));
         }
         if let Some(parent) = path.parent() {
             crate::config::ensure_dir(parent)?;
         }
         let mut session = Self::new(id, cwd);
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
         writeln!(file, "{}", serde_json::to_string(&session.header)?)?;
         file.flush()?;
         session.writer = Some(file);
@@ -215,7 +235,11 @@ impl Session {
         self.append(entry)
     }
 
-    pub fn append_recap(&mut self, key: impl Into<String>, summary: impl Into<String>) -> Result<Entry> {
+    pub fn append_recap(
+        &mut self,
+        key: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Result<Entry> {
         let id = crate::util::new_id();
         let entry = Entry::recap(id, self.leaf.clone(), key, summary);
         self.append(entry)

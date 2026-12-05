@@ -51,14 +51,22 @@ impl Agent {
         let mut more_tools = true;
         loop {
             if self.settings.max_turns > 0 && turns >= self.settings.max_turns {
-                let message = format!("ran out of autonomy after {} turns", self.settings.max_turns);
+                let message = format!(
+                    "ran out of autonomy after {} turns",
+                    self.settings.max_turns
+                );
                 let _ = self.events.send(AgentEvent::LimitReached {
                     turns,
                     max_turns: self.settings.max_turns,
                     message: message.clone(),
                     hint: "send another prompt or raise max-turns".to_string(),
                 });
-                return self.finish(RunEndReason::Limit, turns, message.clone(), last_response.clone());
+                return self.finish(
+                    RunEndReason::Limit,
+                    turns,
+                    message.clone(),
+                    last_response.clone(),
+                );
             }
             if !more_tools && pending.is_empty() {
                 let follow_up = self.hooks.follow_up_messages().await;
@@ -67,10 +75,20 @@ impl Agent {
                     more_tools = false;
                     continue;
                 }
-                return self.finish(RunEndReason::Done, turns, "done".to_string(), last_response.clone());
+                return self.finish(
+                    RunEndReason::Done,
+                    turns,
+                    "done".to_string(),
+                    last_response.clone(),
+                );
             }
             if self.abort.load(Ordering::Relaxed) {
-                return self.finish(RunEndReason::Aborted, turns, "aborted".to_string(), last_response.clone());
+                return self.finish(
+                    RunEndReason::Aborted,
+                    turns,
+                    "aborted".to_string(),
+                    last_response.clone(),
+                );
             }
             turns += 1;
             for message in pending.drain(..) {
@@ -86,7 +104,12 @@ impl Agent {
                     let _ = self.events.send(AgentEvent::Error {
                         message: message.clone(),
                     });
-                    return self.finish(RunEndReason::Error, turns, message.clone(), last_response.clone());
+                    return self.finish(
+                        RunEndReason::Error,
+                        turns,
+                        message.clone(),
+                        last_response.clone(),
+                    );
                 }
             };
             last_response = Some(response.clone());
@@ -126,7 +149,12 @@ impl Agent {
 
             match self.hooks.finish_turn(&response).await {
                 FinishTurn::End => {
-                    return self.finish(RunEndReason::Hook, turns, "a hook ended the run".to_string(), Some(response));
+                    return self.finish(
+                        RunEndReason::Hook,
+                        turns,
+                        "a hook ended the run".to_string(),
+                        Some(response),
+                    );
                 }
                 FinishTurn::Stop(reason) => {
                     return self.finish(RunEndReason::Hook, turns, reason, Some(response));
@@ -294,35 +322,36 @@ impl Agent {
                 arguments: arguments.clone(),
             });
             let started = Instant::now();
-            let mut result = if let Some((block, reason)) =
-                self.hooks.before_tool_call(name, arguments).await
-            {
-                if block {
-                    ToolResult::error(reason)
+            let mut result =
+                if let Some((block, reason)) = self.hooks.before_tool_call(name, arguments).await {
+                    if block {
+                        ToolResult::error(reason)
+                    } else {
+                        ToolResult::text(reason)
+                    }
+                } else if let Some(tool) = self.tools.get(name) {
+                    let timeout = Duration::from_millis(self.settings.tool_timeout_ms.max(1));
+                    match tokio::time::timeout(
+                        timeout,
+                        tool.execute(&self.tool_context, id, arguments.clone()),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => ToolResult::error(format!(
+                            "{name} timed out after {} ms",
+                            self.settings.tool_timeout_ms
+                        )),
+                    }
                 } else {
-                    ToolResult::text(reason)
-                }
-            } else if let Some(tool) = self.tools.get(name) {
-                let timeout = Duration::from_millis(self.settings.tool_timeout_ms.max(1));
-                match tokio::time::timeout(
-                    timeout,
-                    tool.execute(&self.tool_context, id, arguments.clone()),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => ToolResult::error(format!(
-                        "{name} timed out after {} ms",
-                        self.settings.tool_timeout_ms
-                    )),
-                }
-            } else {
-                ToolResult::error(format!(
-                    "no such tool: {name}. Available: {}",
-                    self.tools.names().join(", ")
-                ))
-            };
-            self.hooks.after_tool_call(name, arguments, &mut result).await;
+                    ToolResult::error(format!(
+                        "no such tool: {name}. Available: {}",
+                        self.tools.names().join(", ")
+                    ))
+                };
+            self.hooks
+                .after_tool_call(name, arguments, &mut result)
+                .await;
             let _ = self.events.send(AgentEvent::ToolExecutionEnd {
                 tool_call_id: id.clone(),
                 name: name.clone(),

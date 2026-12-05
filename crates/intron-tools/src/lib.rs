@@ -116,10 +116,7 @@ impl ToolExecutor for WriteTool {
         };
         let path = ctx.resolve(path);
         if path.exists() && !ctx.was_read(&path) {
-            return ToolResult::error(format!(
-                "write: read {} before writing it",
-                path.display()
-            ));
+            return ToolResult::error(format!("write: read {} before writing it", path.display()));
         }
         if let Some(parent) = path.parent()
             && let Err(error) = tokio::fs::create_dir_all(parent).await
@@ -182,10 +179,7 @@ impl ToolExecutor for EditTool {
             return ToolResult::error(format!("edit: no such file: {}", path.display()));
         }
         if !ctx.was_read(&path) {
-            return ToolResult::error(format!(
-                "edit: read {} before editing it",
-                path.display()
-            ));
+            return ToolResult::error(format!("edit: read {} before editing it", path.display()));
         }
         let text = match tokio::fs::read_to_string(&path).await {
             Ok(text) => text,
@@ -278,10 +272,9 @@ impl ToolExecutor for BashTool {
         let text = cap_output(&String::from_utf8_lossy(&output));
         let mut result = ToolResult::text(text);
         if !status.success() {
-            result.content.push_str(&format!(
-                "\nexit status {}",
-                status.code().unwrap_or(-1)
-            ));
+            result
+                .content
+                .push_str(&format!("\nexit status {}", status.code().unwrap_or(-1)));
             result.is_error = true;
         }
         result.details = Some(json!({"exitStatus": status.code()}));

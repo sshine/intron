@@ -174,11 +174,6 @@ impl Worker {
                 prompt.set("skills", 70, skill_prompt);
             }
         }
-        if let Ok(sections) = scheme.host.prompt_sections.read() {
-            for section in sections.iter() {
-                prompt.set(section.name.clone(), section.order, section.body.clone());
-            }
-        }
         prompt.set(
             "project_context",
             80,
@@ -360,7 +355,7 @@ impl Worker {
             session_id: self.session_id(),
             model: self.model(),
             messages,
-            prompt: self.inner.prompt.clone(),
+            prompt: self.build_prompt(),
             tool_context,
             abort: self.inner.abort.clone(),
             events: tx,
@@ -373,6 +368,16 @@ impl Worker {
         drop(agent);
         let _ = forwarder.await;
         Ok(outcome)
+    }
+
+    fn build_prompt(&self) -> PromptSections {
+        let mut prompt = self.inner.prompt.clone();
+        if let Ok(sections) = self.inner.scheme.host.prompt_sections.read() {
+            for section in sections.iter() {
+                prompt.set(section.name.clone(), section.order, section.body.clone());
+            }
+        }
+        prompt
     }
 
     pub fn model(&self) -> String {
