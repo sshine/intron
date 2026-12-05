@@ -25,8 +25,10 @@ editing a dispatcher.
   `String` arguments do not implement `TryFrom<Value>` in this scheme-rs.
 - scheme-rs has no evaluator interrupt or fuel. A tight loop can pin the
   worker; the supervisor restart is the backstop. Document, do not pretend.
-- The git pin exists because crates.io 0.2.0 does not compile on rustc 1.99
-  (`pin!` changed). Keep the pin exact until upstream fixes it.
+- The scheme-rs git pin exists because crates.io 0.2.0 does not compile on
+  rustc 1.99 (`pin!` changed). Keep it exact until upstream fixes it.
+- promptui is pinned to the GitHub 0.3.0 revision with the popup components.
+  A version bump does not publish; use a git rev until a release is deliberate.
 - A Guile-style init.scm is moved to init.scm.guile-<timestamp> and replaced
   with the R6RS default on first boot.
 
@@ -42,6 +44,12 @@ editing a dispatcher.
 - The status rows are drawn from the same theme as the widgets.
 - Capture screenshots with the `agentic-tui-capture-nix` skill and open them.
   A behavior test can pass while the screen is broken.
+- Popups render above the status/input rows; the quit modal owns the keyboard
+  first. `CommandPopup`/`Popup` live in promptui, not in the app.
+- The composer owns history, kill ring and clipboard state. ^Y inserts at the
+  cursor and prefers the system clipboard; ^U always mirrors to it.
+- Keyboard enhancement flags are required for Shift+Enter; bracketed paste is
+  required for the paste branch to exist at all.
 
 ## Project focus
 

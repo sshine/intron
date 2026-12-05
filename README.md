@@ -73,6 +73,28 @@ intron supervise --session demo  # restart the worker on the same session
 The default TUI also binds its session socket, so `intron attach <id>` works
 while the TUI is open.
 
+## Controls
+
+| Key | Action |
+|---|---|
+| `Enter` | submit |
+| `Shift+Enter`, `Alt+Enter` | newline |
+| `Tab` | complete the selected slash command |
+| `Up`/`Down` | history at the buffer edges, line motion inside a multi-line composer |
+| `PgUp`/`PgDn` | scroll the transcript without breaking follow mode |
+| `^U` | kill the buffer to the kill ring and system clipboard |
+| `^Y` | yank from the system clipboard, falling back to the ring |
+| `^K` | kill to end |
+| `^W`, `Ctrl+Backspace`, `Alt+Backspace`, `^H` | delete word backward |
+| `^C` | abort a running turn; idle, show the quit confirmation |
+| `^C` twice | quit |
+| `Esc` | dismiss a popup or the quit confirmation |
+| `^X` | unbound |
+
+The composer matches irciii spacing, darkens its border while browsing history,
+and supports bracketed paste and mouse-free terminal selection. `^U`/`^Y` use
+arboard plus an OSC 52 fallback.
+
 ## Scripting
 
 ```scheme
@@ -136,7 +158,8 @@ This rewrite has a working baseline and most of intron's runtime surface:
 - **Working:** TUI, one-shot `-p`, JSON events, sessions and forks, projects and
   focus, skills, recaps, OpenCode and mock providers, all base tools, project
   and session tools, live Scheme registries, `serve`/`attach`/`supervise`,
-  restart supervision, screenshots and Nix packaging.
+  restart supervision, slash-command completion, the model picker, history,
+  kill ring, clipboard, quit confirmation, screenshots and Nix packaging.
 - **Next:** zero-downtime rollout with inherited sockets and probation,
   session switching over the protocol, source/image registry, MCP groups, and
   a full transcript renderer with grouping and promptui-markdown.
@@ -147,6 +170,16 @@ This rewrite has a working baseline and most of intron's runtime surface:
 A failed run leaves the input usable and names the reason:
 
 ![error state](docs/screenshot-error.png)
+
+### Completion and model picker
+
+![slash command popup](docs/screenshot-popup.png)
+
+![model picker](docs/screenshot-model-picker.png)
+
+### Quit confirmation
+
+![quit confirmation](docs/screenshot-quit.png)
 
 ## License
 
