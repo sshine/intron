@@ -27,8 +27,9 @@ editing a dispatcher.
   worker; the supervisor restart is the backstop. Document, do not pretend.
 - The scheme-rs git pin exists because crates.io 0.2.0 does not compile on
   rustc 1.99 (`pin!` changed). Keep it exact until upstream fixes it.
-- promptui is pinned to the GitHub 0.3.0 revision with the popup components.
-  A version bump does not publish; use a git rev until a release is deliberate.
+- promptui is pinned to the GitHub 0.4.0 revision with the popup components and
+  the `TextInputState` composer controller. A version bump does not publish;
+  use a git rev until a release is deliberate.
 - A Guile-style init.scm is moved to init.scm.guile-<timestamp> and replaced
   with the R6RS default on first boot.
 
@@ -46,7 +47,8 @@ editing a dispatcher.
   A behavior test can pass while the screen is broken.
 - Popups render above the status/input rows; the quit modal owns the keyboard
   first. `CommandPopup`/`Popup` live in promptui, not in the app.
-- The composer owns history, kill ring and clipboard state. ^Y inserts at the
+- The composer's history, draft stack and kill ring live in promptui's
+  `TextInputState`; the app owns only the clipboard sink. ^Y inserts at the
   cursor and prefers the system clipboard; ^U always mirrors to it.
 - Keyboard enhancement flags are required for Shift+Enter; bracketed paste is
   required for the paste branch to exist at all.

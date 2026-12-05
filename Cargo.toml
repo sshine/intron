@@ -27,13 +27,16 @@ intron-supervisor = { path = "crates/intron-supervisor" }
 intron-ui = { path = "crates/intron-ui" }
 
 # TUI, pinned to the promptui GitHub revision with the popup components
-promptui-core = { git = "https://github.com/sshine/promptui.git", rev = "3a55367eb852fca4f08eaa445d7e14dccf167dfd" }
+promptui-core = { git = "https://github.com/sshine/promptui.git", rev = "e9741b1fb1ab97516bc882f7be0c2c82fc60a441" }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
 # Scripting. Pinned to the commit that compiles on current stable; crates.io
 # 0.2.0 hits a `pin!` type error with rustc 1.99.
-scheme-rs = { git = "https://github.com/maplant/scheme-rs", rev = "41f249469c95498f2103eb30054892185f13e930", features = ["async", "tokio"] }
+scheme-rs = { git = "https://github.com/maplant/scheme-rs", rev = "41f249469c95498f2103eb30054892185f13e930", features = [
+  "async",
+  "tokio",
+] }
 
 # Async runtime
 tokio = { version = "1", features = [
