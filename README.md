@@ -33,10 +33,10 @@ nix run .
   stop reasons and errors.
 - Agent loop with the two safety rules: a `length` stop runs no tool calls, and
   a batch ends the run only if every call asked to terminate.
-- `read`, `write`, `edit`, `bash`, `eval`, `skill_load`, `skill_list`,
-  `skill_reload`; read-before-write; project-relative paths.
+- `read`, `write`, `edit`, `bash`, `eval`, `skill_*`, `project_*` and
+  `session_*`; read-before-write; focused-project paths without chdir.
 - JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
-  and `recap` entries.
+  and `recap` entries; attach, serve and restart supervision.
 - promptui TUI: transcript, user/assistant/tool blocks, streaming text, status
   rows, multi-line input, spinner, `/` commands and `,` Scheme.
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
