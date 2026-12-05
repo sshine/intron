@@ -124,3 +124,18 @@ just capture         # tmux text capture
 ## License
 
 MIT
+
+## Status
+
+This rewrite has a working baseline and most of intron's runtime surface:
+
+- **Working:** TUI, one-shot `-p`, JSON events, sessions and forks, projects and
+  focus, skills, recaps, OpenCode and mock providers, all base tools, project
+  and session tools, live Scheme registries, `serve`/`attach`/`supervise`,
+  restart supervision, screenshots and Nix packaging.
+- **Next:** zero-downtime rollout with inherited sockets and probation,
+  session switching over the protocol, source/image registry, MCP groups, and
+  a full transcript renderer with grouping and promptui-markdown.
+- **Deviation:** scheme-rs cannot interrupt a tight evaluator loop, so a
+  runaway eval is bounded by the supervisor, not by fuel. The Guile image is
+  retired; `init.scm` is now R6RS.

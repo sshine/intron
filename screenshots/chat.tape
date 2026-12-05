@@ -16,6 +16,8 @@ Set TypingSpeed 20ms
 Hide
 Type "export XDG_CONFIG_HOME=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d) XDG_STATE_HOME=$(mktemp -d) XDG_CACHE_HOME=$(mktemp -d)"
 Enter
+Type "bash scripts/tape-env.sh"
+Enter
 Type "clear"
 Enter
 Show
