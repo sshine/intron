@@ -26,8 +26,8 @@ intron-server = { path = "crates/intron-server" }
 intron-supervisor = { path = "crates/intron-supervisor" }
 intron-ui = { path = "crates/intron-ui" }
 
-# TUI, pinned to the published promptui crates
-promptui-core = "=0.2.0"
+# TUI, pinned to the promptui GitHub revision with the popup components
+promptui-core = { git = "https://github.com/sshine/promptui.git", rev = "3a55367eb852fca4f08eaa445d7e14dccf167dfd" }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
