@@ -22,9 +22,13 @@ test:
 build:
     cargo build --workspace
 
-# Run the TUI with the deterministic provider
-run *args:
+# Run the TUI with the mock provider
+mock *args:
     ./target/debug/intron --provider mock {{args}}
+
+# Run the TUI with the default provider
+run *args:
+    ./target/debug/intron {{args}}
 
 # One prompt against the mock provider
 say prompt:

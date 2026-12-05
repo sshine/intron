@@ -47,6 +47,9 @@ pub struct App {
     spinner: Spinner,
     events: broadcast::Receiver<AgentEvent>,
     busy: bool,
+    /// A `!` line is running through the bash tool. Kept apart from `busy` so
+    /// ^C can abort it without pretending the model is thinking.
+    shell_running: bool,
     should_quit: bool,
     activity: String,
     model: String,
@@ -62,6 +65,8 @@ pub struct App {
     last_refresh: std::time::Instant,
     repl_tx: mpsc::UnboundedSender<String>,
     repl_rx: mpsc::UnboundedReceiver<String>,
+    shell_tx: mpsc::UnboundedSender<ShellOutcome>,
+    shell_rx: mpsc::UnboundedReceiver<ShellOutcome>,
     command_popup: CommandPopup,
     scheme_generation: u64,
     model_picker: Option<Popup<PopupEntry>>,
@@ -96,6 +101,7 @@ impl App {
             .unwrap_or_default()
             .to_string();
         let (repl_tx, repl_rx) = mpsc::unbounded_channel();
+        let (shell_tx, shell_rx) = mpsc::unbounded_channel();
         let (model_tx, model_rx) = mpsc::unbounded_channel();
         let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
         let scheme_generation = worker.scheme().host.generation();
@@ -106,7 +112,7 @@ impl App {
         let mut messages = MessageList::new(theme);
         messages.push(UiMessage::plain(
             Role::System,
-            "intron · type a prompt, /help for commands, ,expr for Scheme",
+            "intron · type a prompt, /help for commands, ,expr for Scheme, !cmd for a shell command",
         ));
         Self {
             events: worker.subscribe(),
@@ -117,6 +123,7 @@ impl App {
             input,
             spinner: Spinner::new(SpinnerStyle::BREATHING_DOT),
             busy: false,
+            shell_running: false,
             should_quit: false,
             activity: "ready".to_string(),
             model,
@@ -132,6 +139,8 @@ impl App {
             last_refresh: std::time::Instant::now(),
             repl_tx,
             repl_rx,
+            shell_tx,
+            shell_rx,
             command_popup,
             scheme_generation,
             model_picker: None,
@@ -193,6 +202,9 @@ impl App {
                 }
                 Some(note) = self.repl_rx.recv() => {
                     self.note(note);
+                }
+                Some(outcome) = self.shell_rx.recv() => {
+                    self.on_shell_done(outcome);
                 }
                 Some(result) = self.model_rx.recv() => {
                     self.on_models_listed(result);
@@ -370,7 +382,7 @@ impl App {
         left2_text = truncate_width(&left2_text, max_left2);
         let left2 = Line::from(Span::styled(
             left2_text,
-            Style::default().fg(if self.busy {
+            Style::default().fg(if self.busy || self.shell_running {
                 theme.warning
             } else {
                 theme.success
@@ -432,7 +444,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
-                    if self.busy {
+                    if self.busy || self.shell_running {
                         self.worker.abort();
                         self.activity = "aborting".to_string();
                     } else {
@@ -532,17 +544,11 @@ impl App {
 
     fn refresh_input_color(&mut self) {
         let content = self.input.content();
-        let color = if content.starts_with('/') {
-            self.theme.secondary
-        } else if content.starts_with(',') {
-            self.theme.info
-        } else if self.input_state.history.current_is_sent() {
-            // Only a recalled *sent* entry darkens the border; the unsent
-            // composer draft keeps the normal primary colour.
-            darken(self.theme.primary)
-        } else {
-            self.theme.primary
-        };
+        let color = composer_color(
+            self.theme,
+            &content,
+            self.input_state.history.current_is_sent(),
+        );
         self.input.set_border_color(color);
     }
 
@@ -693,6 +699,10 @@ impl App {
             self.eval_scheme(text);
             return;
         }
+        if let Some(command) = text.strip_prefix('!') {
+            self.shell(command.trim().to_string());
+            return;
+        }
         self.messages
             .push(UiMessage::plain(Role::User, text.clone()));
         self.scroll.scroll_to_bottom();
@@ -720,6 +730,52 @@ impl App {
             let _ = tx.send(text);
         });
         self.messages.push(UiMessage::plain(Role::System, shown));
+    }
+
+    /// Run a `!` line through the `bash` tool. The block is pushed before the
+    /// command starts so the transcript shows what is running, and the reply
+    /// overwrites it in place, the way a model's tool call does.
+    fn shell(&mut self, command: String) {
+        if command.is_empty() {
+            self.note("! needs a command");
+            return;
+        }
+        let block =
+            TruncatedBlock::new(self.theme, Text::from(format!("bash {command}"))).max_lines(6);
+        self.messages.push_block(ContentBlock::ToolCall {
+            name: "bash".to_string(),
+            content: block,
+        });
+        let index = self.messages.len().saturating_sub(1);
+        self.follow_if_following();
+        self.shell_running = true;
+        self.activity = format!("running !{command}");
+        let worker = self.worker.clone();
+        let tx = self.shell_tx.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = worker.run_shell(&command).await;
+            let _ = tx.send(ShellOutcome {
+                index,
+                result,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        });
+    }
+
+    fn on_shell_done(&mut self, outcome: ShellOutcome) {
+        let text = tool_text("bash", &outcome.result, outcome.duration_ms);
+        if let Some(ContentBlock::ToolCall { content, .. }) = self.messages.block_mut(outcome.index)
+        {
+            content.set_content(Text::from(text));
+        } else {
+            self.note(text);
+        }
+        self.shell_running = false;
+        if !self.busy {
+            self.activity = "ready".to_string();
+        }
+        self.follow_if_following();
     }
 
     fn command(&mut self, command: &str) {
@@ -754,7 +810,8 @@ impl App {
             "quit" | "q" => self.should_quit = true,
             "help" => self.note(
                 "/help /quit /clear /model [NAME] /provider NAME /abort /tools /skills /session /recap\n\
-                 ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly",
+                 ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
+                 !command runs a shell command in the focused project root",
             ),
             "clear" => {
                 self.messages = MessageList::new(self.theme);
@@ -1322,9 +1379,34 @@ impl ClipboardSink for KillSink {
     }
 }
 
+/// The border colour of the composer, which says where the line will go: a
+/// slash command, a Scheme form, a shell command, or a prompt to the model.
+/// `sent_history` is true only while a recalled sent entry is shown, so the
+/// unsent draft keeps the normal prompt colour.
+fn composer_color(theme: Theme, content: &str, sent_history: bool) -> Color {
+    if content.starts_with('/') {
+        theme.secondary
+    } else if content.starts_with(',') {
+        theme.info
+    } else if content.starts_with('!') {
+        theme.accent
+    } else if sent_history {
+        darken(theme.primary)
+    } else {
+        theme.primary
+    }
+}
+
 /// Decrements the outstanding-copy count even if a clipboard worker panics,
 /// so a following ^Y cannot wait forever.
 struct PendingCopy(Arc<(Mutex<usize>, Condvar)>);
+
+/// A finished `!` line, addressed back to the transcript block it created.
+struct ShellOutcome {
+    index: usize,
+    result: ToolResult,
+    duration_ms: u64,
+}
 
 impl Drop for PendingCopy {
     fn drop(&mut self) {
@@ -1775,5 +1857,23 @@ mod tests {
         let plain = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(Input::from(plain), Input::Enter);
         assert_eq!(key_name(plain).as_deref(), Some("<enter>"));
+    }
+    #[test]
+    fn the_composer_border_says_where_the_line_will_go() {
+        let theme = Theme::default();
+        // Commands, Scheme, shell: each prefix has its own colour, in that
+        // order, and none of them is the prompt colour.
+        assert_eq!(composer_color(theme, "/model", false), theme.secondary);
+        assert_eq!(composer_color(theme, ",(host/now)", false), theme.info);
+        assert_eq!(composer_color(theme, "!ls -la", false), theme.accent);
+        assert_eq!(composer_color(theme, "! ls", false), theme.accent);
+        assert_eq!(composer_color(theme, "hello", false), theme.primary);
+        // Browsing history darkens the prompt colour but never overrides a
+        // prefix: a recalled `/model` still reads as a command.
+        assert_eq!(composer_color(theme, "hello", true), darken(theme.primary));
+        assert_eq!(composer_color(theme, "!ls", true), theme.accent);
+        // A bare `!` is a shell line that will complain about the command.
+        assert_eq!(composer_color(theme, "!", false), theme.accent);
+        assert_eq!(composer_color(theme, " ≠ ", false), theme.primary);
     }
 }

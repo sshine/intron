@@ -42,7 +42,7 @@ nix run .
 - JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
   and `recap` entries; attach, serve and restart supervision.
 - promptui TUI: transcript, user/assistant/tool blocks, streaming text, status
-  rows, multi-line input, spinner, `/` commands and `,` Scheme.
+  rows, multi-line input, spinner, `/` commands, `,` Scheme and `!` shell.
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
   panes, prompt sections and a persisted `init.scm`.
 - Mock provider for offline tests and screenshots.
@@ -96,6 +96,15 @@ history entry is shown (the unsent composer draft keeps the normal primary
 colour). It supports bracketed paste and mouse-free terminal selection.
 `^U`/`^Y` use arboard plus an OSC 52 fallback.
 
+The composer's border says where the line will go: blue for `/` commands, cyan
+for `,` Scheme, purple for `!` shell, and the prompt colour otherwise. The three
+prefixes never reach the model.
+
+`!command` runs in the focused project root through the same `bash` tool the
+model uses, with the same timeout and output cap. Its output lands in the
+transcript as a `bash` block but is not sent to the model, so a loud `!` line
+costs no tokens. `^C` aborts a running `!` line.
+
 ## Scripting
 
 ```scheme
@@ -117,6 +126,10 @@ colour). It supports bracketed paste and mouse-free terminal selection.
 A comma line in the TUI evaluates in the live image. A form that changes a
 registry is appended to `~/.config/intron/init.scm` and replayed at startup.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
+
+A `!` line is the shell next to it: `!cargo test` runs in the focused project
+root through the `bash` tool and prints its result in the transcript without
+prompting the model.
 
 On first boot, a Guile-style `init.scm` is moved to
 `init.scm.guile-<timestamp>` and replaced with the R6RS default. The Guile

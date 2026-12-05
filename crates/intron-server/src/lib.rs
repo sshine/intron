@@ -83,6 +83,8 @@ struct Inner {
     events: broadcast::Sender<AgentEvent>,
     busy: AtomicBool,
     abort: Arc<AtomicBool>,
+    /// A `!` line owns its abort flag, separate from the model run.
+    shell_abort: Arc<AtomicBool>,
     steering: Arc<Mutex<Vec<Message>>>,
     follow_up: Arc<Mutex<Vec<Message>>>,
     reads: Arc<Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>>,
@@ -211,6 +213,7 @@ impl Worker {
                 events,
                 busy: AtomicBool::new(false),
                 abort: Arc::new(AtomicBool::new(false)),
+                shell_abort: Arc::new(AtomicBool::new(false)),
                 steering: Arc::new(Mutex::new(Vec::new())),
                 follow_up: Arc::new(Mutex::new(Vec::new())),
                 reads: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -244,6 +247,52 @@ impl Worker {
 
     pub fn abort(&self) {
         self.inner.abort.store(true, Ordering::Relaxed);
+    }
+
+    /// The context a tool invocation gets: the focused project root, never the
+    /// process cwd. A `!` line runs through the same `bash` tool, so a shell
+    /// command from the composer and a shell command from the model agree.
+    fn tool_context(&self) -> ToolContext {
+        ToolContext {
+            cwd: self.inner.cwd.clone(),
+            session_id: self.session_id(),
+            project_id: self.inner.project_id.clone(),
+            abort: self.inner.abort.clone(),
+            reads: self.inner.reads.clone(),
+            cwd_override: Some(self.inner.runtime.cwd_override()),
+        }
+    }
+
+    /// The directory a `!` line runs in, for notes and tests.
+    pub fn focus_root(&self) -> PathBuf {
+        self.inner.runtime.current_dir()
+    }
+
+    /// Run a shell command in the focused project root and return what the
+    /// `bash` tool would have returned. This is the composer's `!` prefix: the
+    /// command is not part of the transcript the model sees, and it costs no
+    /// tokens.
+    pub async fn run_shell(&self, command: &str) -> ToolResult {
+        let command = command.trim();
+        if command.is_empty() {
+            return ToolResult::error("! needs a command");
+        }
+        let Some(tool) = self.inner.tools.get("bash") else {
+            return ToolResult::error("! shell: no bash tool is registered");
+        };
+        // `!` lines own their abort flag, so a ^C aimed at a shell line is not
+        // a ^C aimed at the model, and a stale abort from the previous line
+        // does not poison the next one.
+        self.inner.shell_abort.store(false, Ordering::Relaxed);
+        let mut context = self.tool_context();
+        context.abort = self.inner.shell_abort.clone();
+        let args = serde_json::json!({ "command": command });
+        tool.execute(&context, "shell", args).await
+    }
+
+    /// Abort a running `!` line without touching a model run.
+    pub fn abort_shell(&self) {
+        self.inner.shell_abort.store(true, Ordering::Relaxed);
     }
 
     pub fn steer(&self, text: String) -> PromptResult {
@@ -315,14 +364,7 @@ impl Worker {
             .lock()
             .map_err(|_| Error::message("settings poisoned"))?
             .clone();
-        let tool_context = ToolContext {
-            cwd: self.inner.cwd.clone(),
-            session_id: self.session_id(),
-            project_id: self.inner.project_id.clone(),
-            abort: self.inner.abort.clone(),
-            reads: self.inner.reads.clone(),
-            cwd_override: Some(self.inner.runtime.cwd_override()),
-        };
+        let tool_context = self.tool_context();
         let hooks = Arc::new(WorkerHooks {
             scheme: SchemeHooks::new(self.inner.scheme.host.clone()),
             steering: self.inner.steering.clone(),

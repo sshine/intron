@@ -52,6 +52,10 @@ editing a dispatcher.
   cursor and prefers the system clipboard; ^U always mirrors to it.
 - Keyboard enhancement flags are required for Shift+Enter; bracketed paste is
   required for the paste branch to exist at all.
+- The three composer prefixes are entry points, not prompts: `/` commands, `,`
+  Scheme and `!` shell never reach the model, and each has its own border
+  colour. `!` runs through the `bash` tool so the timeout, output cap and
+  focused project root agree with a model's shell call.
 
 ## Project focus
 
