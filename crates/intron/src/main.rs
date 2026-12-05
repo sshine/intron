@@ -5,11 +5,14 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
+use intron_core::agent::RunEndReason;
 use intron_core::auth::{AuthStore, mask_key};
 use intron_core::config;
 use intron_core::provider::Provider;
+use intron_core::selection::{ModelSelection, canonical_provider};
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
+use intron_core::settings::Settings;
 use intron_protocol::{read_value, write_value};
 use intron_provider::OpenCodeProvider;
 use intron_server::serve::{serve_stdio, serve_unix};
@@ -34,11 +37,11 @@ struct Cli {
     #[arg(short = 'o', long = "output", default_value = "text")]
     output: String,
 
-    /// Model id, e.g. opencode-go/glm-5.3.
+    /// Model id, bare or provider/model, e.g. opencode-go/glm-5.3.
     #[arg(short = 'm', long = "model", global = true)]
     model: Option<String>,
 
-    /// Provider: opencode-go or mock.
+    /// Provider, or provider/model: opencode-go, mock or opencode-go/glm-5.3.
     #[arg(long = "provider", global = true)]
     provider: Option<String>,
 
@@ -217,15 +220,15 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
 
 async fn run_print_text(worker: Worker, prompt: String) -> intron_core::Result<String> {
     let result = worker.prompt(prompt).await?;
-    match result {
-        intron_server::PromptResult::Queued => {}
-        intron_server::PromptResult::Ran(outcome) => {
-            if let Some(message) = outcome.final_message {
-                return Ok(message.text());
-            }
-            if !outcome.message.is_empty() {
-                return Ok(outcome.message);
-            }
+    if let intron_server::PromptResult::Ran(outcome) = &result {
+        if let Some(error) = run_error(outcome) {
+            return Err(error);
+        }
+        if let Some(message) = &outcome.final_message {
+            return Ok(message.text());
+        }
+        if !outcome.message.is_empty() {
+            return Ok(outcome.message.clone());
         }
     }
     let messages = worker.messages();
@@ -242,25 +245,45 @@ async fn run_print_json(worker: Worker, prompt: String) -> intron_core::Result<S
     let worker_for_run = worker.clone();
     let mut run = tokio::spawn(async move { worker_for_run.prompt(prompt).await });
     let mut lines = Vec::new();
-    loop {
+    let prompt_result = loop {
         tokio::select! {
             event = events.recv() => {
                 match event {
                     Ok(event) => lines.push(serde_json::to_string(&event)?),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
                 }
             }
             result = &mut run => {
-                let _ = result;
                 while let Ok(event) = events.try_recv() {
                     lines.push(serde_json::to_string(&event)?);
                 }
-                break;
+                break Some(
+                    result
+                        .map_err(|error| intron_core::Error::message(format!("prompt task failed: {error}")))??,
+                );
             }
         }
+    };
+    if let Some(intron_server::PromptResult::Ran(outcome)) = &prompt_result
+        && let Some(error) = run_error(outcome)
+    {
+        return Err(error);
     }
     Ok(lines.join("\n"))
+}
+
+fn run_error(outcome: &intron_agent::RunOutcome) -> Option<intron_core::Error> {
+    if outcome.reason != RunEndReason::Error {
+        return None;
+    }
+    let message = outcome
+        .final_message
+        .as_ref()
+        .map(|message| message.text())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| outcome.message.clone());
+    Some(intron_core::Error::message(message))
 }
 
 async fn run_command(command: Command, cli: &Cli) -> intron_core::Result<()> {
@@ -271,10 +294,14 @@ async fn run_command(command: Command, cli: &Cli) -> intron_core::Result<()> {
         Command::Serve { session } => run_serve(session, cli).await,
         Command::Supervise { session } => run_supervise(session, cli).await,
         Command::Models => {
-            let provider = cli
-                .provider
-                .clone()
-                .unwrap_or_else(|| "opencode-go".to_string());
+            let defaults = Settings::default();
+            let selection = ModelSelection::resolve(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                &defaults.provider,
+                &defaults.model,
+            )?;
+            let provider = selection.provider;
             if provider == "mock" {
                 println!("mock/scripted");
                 return Ok(());
@@ -284,7 +311,7 @@ async fn run_command(command: Command, cli: &Cli) -> intron_core::Result<()> {
             for model in client
                 .list_models()
                 .await
-                .map_err(|error| error.context("listing models"))?
+                .map_err(|error| error.context(format!("listing models for {provider}")))?
             {
                 println!("{model}");
             }
@@ -297,6 +324,10 @@ async fn run_auth(command: AuthCommand, _cli: &Cli) -> intron_core::Result<()> {
     let store = AuthStore::new();
     match command {
         AuthCommand::Login { provider } => {
+            let provider = canonical_provider(&provider).to_string();
+            if provider.is_empty() {
+                return Err(intron_core::Error::message("empty provider"));
+            }
             eprint!("API key for {provider}: ");
             let _ = std::io::stderr().flush();
             let mut key = String::new();
@@ -308,9 +339,9 @@ async fn run_auth(command: AuthCommand, _cli: &Cli) -> intron_core::Result<()> {
             if provider == "opencode-go" {
                 let client = OpenCodeProvider::new(Some(key.clone()));
                 client
-                    .list_models()
+                    .validate_key()
                     .await
-                    .map_err(|error| error.context("validating the key"))?;
+                    .map_err(|error| error.context(format!("validating the key for {provider}")))?;
             }
             store.store_key(&provider, &key)?;
             println!("stored {provider} in {}", store.path().display());
@@ -331,7 +362,8 @@ async fn run_auth(command: AuthCommand, _cli: &Cli) -> intron_core::Result<()> {
             Ok(())
         }
         AuthCommand::Logout { provider } => {
-            store.forget(&provider)?;
+            let provider = canonical_provider(&provider);
+            store.forget(provider)?;
             println!("forgot {provider}");
             Ok(())
         }

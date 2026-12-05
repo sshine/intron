@@ -96,7 +96,10 @@ async fn dispatch(worker: &Worker, command: &Command, shutdown: &AtomicBool) -> 
         "get_state" => Response::ok(command, worker.state_json()),
         "get_messages" => Response::ok(command, json!({"messages": worker.messages()})),
         "get_entries" => Response::ok(command, json!({"entries": worker.entries_json()})),
-        "get_models" => Response::ok(command, json!({"models": []})),
+        "get_models" => match worker.list_models().await {
+            Ok(models) => Response::ok(command, json!({"models": models})),
+            Err(error) => Response::error(command, error.to_string()),
+        },
         "list_sessions" => match SessionIndex::load() {
             Ok(index) => {
                 let sessions: Vec<Value> = index
@@ -138,8 +141,13 @@ async fn dispatch(worker: &Worker, command: &Command, shutdown: &AtomicBool) -> 
             let Some(model) = data.get("model").and_then(|value| value.as_str()) else {
                 return Response::error(command, "missing model");
             };
-            worker.set_model(model.to_string());
-            Response::ok(command, json!({"model": model}))
+            match worker.select_model(model) {
+                Ok(selection) => Response::ok(
+                    command,
+                    json!({"model": selection.model, "provider": selection.provider}),
+                ),
+                Err(error) => Response::error(command, error.to_string()),
+            }
         }
         "eval" => {
             let Some(source) = data.get("source").and_then(|value| value.as_str()) else {

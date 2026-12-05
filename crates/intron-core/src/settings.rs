@@ -39,6 +39,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Resolve and normalize the stored provider and model pair.
+    pub fn selection(&self) -> Result<crate::selection::ModelSelection> {
+        crate::selection::ModelSelection::from_current(&self.provider, &self.model)
+    }
+
+    /// Make `provider` a bare provider id and `model` a full provider/model id.
+    pub fn normalize(&mut self) -> Result<()> {
+        let selection = self.selection()?;
+        self.provider = selection.provider;
+        self.model = selection.model;
+        Ok(())
+    }
+
     pub fn get(&self, key: &str) -> Option<Value> {
         match key {
             "model" => Some(Value::String(self.model.clone())),

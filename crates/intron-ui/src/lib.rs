@@ -423,18 +423,45 @@ impl App {
         match name {
             "quit" | "q" => self.should_quit = true,
             "help" => self.note(
-                "/help /quit /clear /model NAME /abort /tools /skills /session /recap\n\
+                "/help /quit /clear /model [NAME] /provider NAME /abort /tools /skills /session /recap\n\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly",
             ),
             "clear" => {
                 self.messages = MessageList::new(self.theme);
                 self.assistant_index = None;
             }
-            "model" if !rest.is_empty() => {
-                self.worker.set_model(rest.to_string());
-                self.model = rest.to_string();
-                self.note(format!("model = {rest}"));
+            "model" if rest.is_empty() => {
+                // TODO(model-picker): open the popup selector here. Until the
+                // popup exists, do not print a model list into the transcript.
+                // Worker::list_models() already returns ModelChoice values
+                // with the current model marked for that integration.
+                self.note(format!(
+                    "model = {}; the model picker is not wired yet, use /model NAME",
+                    self.worker.model()
+                ));
             }
+            "model" => match self.worker.select_model(rest) {
+                Ok(selection) => {
+                    self.model = selection.model.clone();
+                    self.note(format!(
+                        "model = {} (provider {})",
+                        selection.model, selection.provider
+                    ));
+                }
+                Err(error) => self.note(format!("!! {error}")),
+            },
+            "provider" if !rest.is_empty() => match self.worker.select_provider(rest) {
+                Ok(selection) => {
+                    self.model = selection.model.clone();
+                    self.note(format!(
+                        "provider = {}; model = {}",
+                        selection.provider, selection.model
+                    ));
+                    self.list_provider_models();
+                }
+                Err(error) => self.note(format!("!! {error}")),
+            },
+            "provider" => self.note("/provider NAME, e.g. /provider opencode-go"),
             "abort" => {
                 self.worker.abort();
                 self.activity = "aborting".to_string();
@@ -484,6 +511,29 @@ impl App {
         self.messages
             .push(UiMessage::plain(Role::System, text.into()));
         self.scroll.scroll_to_bottom();
+    }
+
+    fn list_provider_models(&self) {
+        let worker = self.worker.clone();
+        let tx = self.repl_tx.clone();
+        tokio::spawn(async move {
+            let provider = worker.provider_name();
+            let note = match worker.list_models().await {
+                Ok(models) if models.is_empty() => {
+                    format!("no models for provider {provider}")
+                }
+                Ok(models) => {
+                    let mut lines = vec![format!("models for {provider}:")];
+                    for model in models {
+                        let marker = if model.current { "*" } else { " " };
+                        lines.push(format!("{marker} {}", model.id));
+                    }
+                    lines.join("\n")
+                }
+                Err(error) => format!("could not list models for {provider}: {error}"),
+            };
+            let _ = tx.send(note);
+        });
     }
 
     fn on_agent_event(&mut self, event: AgentEvent) {

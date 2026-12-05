@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use intron_core::auth::AuthStore;
 use intron_core::config;
 use intron_core::error::{Error, Result};
 use intron_core::message::{ContentBlock, Message, Role, StopReason, Usage};
@@ -36,10 +37,40 @@ impl OpenCodeProvider {
         &self.base_url
     }
 
+    /// Validate a key with an authenticated `GET /models`. A non-200 response
+    /// is an error that keeps the status and body, so `auth login` can say why
+    /// the key was rejected.
+    pub async fn validate_key(&self) -> Result<()> {
+        let _ = self.key()?;
+        self.models_value().await.map(|_| ())
+    }
+
     fn key(&self) -> Result<&str> {
         self.api_key
             .as_deref()
-            .ok_or_else(|| Error::message("no OpenCode API key: run `intron auth login`"))
+            .ok_or_else(|| Error::message(AuthStore::new().missing_key_message(PROVIDER_ID)))
+    }
+
+    async fn models_value(&self) -> Result<Value> {
+        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let mut request = self
+            .client
+            .get(url)
+            .header("User-Agent", config::user_agent())
+            .header("Accept", "application/json");
+        if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = request.send().await.map_err(http_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(Error::message(format!(
+                "HTTP {status} from {} /models: {body}",
+                self.base_url.trim_end_matches('/')
+            )));
+        }
+        response.json().await.map_err(http_error)
     }
 }
 
@@ -50,16 +81,7 @@ impl Provider for OpenCodeProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        let response = self.client.get(url).send().await.map_err(http_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(Error::message(format!(
-                "HTTP {status} from the provider: {body}"
-            )));
-        }
-        let value: Value = response.json().await.map_err(http_error)?;
+        let value = self.models_value().await?;
         let mut models = Vec::new();
         if let Some(data) = value.get("data").and_then(|value| value.as_array()) {
             for entry in data {
@@ -451,6 +473,82 @@ impl SseBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn models_server(
+        status: &'static str,
+        body: &'static str,
+        expected_authorization: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local models server");
+        let address = listener.local_addr().expect("server address");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept one request");
+            let mut buffer = [0u8; 2048];
+            let read = socket.read(&mut buffer).await.expect("read request");
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            assert!(
+                request.starts_with("GET /models "),
+                "unexpected request: {request}"
+            );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&expected_authorization.to_ascii_lowercase()),
+                "missing authorization: {request}"
+            );
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn validate_key_uses_an_authenticated_models_request() {
+        let (base_url, server) = models_server(
+            "200 OK",
+            r#"{"data":[{"id":"glm-5.3"}]}"#,
+            "Authorization: Bearer sk-good",
+        )
+        .await;
+        // This integration-style test is the only one that touches the base URL.
+        unsafe {
+            std::env::set_var("INTRON_OPENCODE_BASE_URL", &base_url);
+        }
+        let provider = OpenCodeProvider::new(Some("sk-good".to_string()));
+        provider
+            .validate_key()
+            .await
+            .expect("200 validates the key");
+        server.await.expect("server finished");
+
+        let (base_url, server) = models_server(
+            "401 Unauthorized",
+            r#"{"error":"bad key"}"#,
+            "Authorization: Bearer sk-bad",
+        )
+        .await;
+        unsafe {
+            std::env::set_var("INTRON_OPENCODE_BASE_URL", &base_url);
+        }
+        let provider = OpenCodeProvider::new(Some("sk-bad".to_string()));
+        let error = provider
+            .validate_key()
+            .await
+            .expect_err("401 rejects the key");
+        assert!(error.to_string().contains("401"), "{error}");
+        assert!(error.to_string().contains("bad key"), "{error}");
+        server.await.expect("server finished");
+    }
 
     #[test]
     fn sse_frames_split_across_chunks() {
