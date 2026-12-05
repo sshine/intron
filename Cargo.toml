@@ -74,6 +74,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 unicode-width = "0.2"
+base64 = "0.22"
+# No image-data: the composer only moves text, and the Wayland data-control
+# feature covers Wayland while arboard's X11 path stays pure Rust.
+arboard = { version = "3", default-features = false, features = [
+  "wayland-data-control",
+] }
 
 # Dev dependencies
 tempfile = "3"
