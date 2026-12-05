@@ -4,9 +4,9 @@
 
 pub mod serve;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -23,6 +23,7 @@ use intron_core::project::ProjectRegistry;
 use intron_core::prompt::PromptSections;
 use intron_core::provider::{Provider, ProviderRequest};
 use intron_core::recap::RecapFacts;
+use intron_core::selection::{ModelChoice, ModelSelection};
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
@@ -72,8 +73,9 @@ struct Inner {
     project_id: String,
     cwd: PathBuf,
     settings: Mutex<Settings>,
-    provider: Arc<dyn Provider>,
+    provider: RwLock<Arc<dyn Provider>>,
     provider_registry: ProviderRegistry,
+    mock_script: Option<PathBuf>,
     tools: ToolRegistry,
     scheme: Arc<SchemeKernel>,
     skills: SkillTools,
@@ -120,17 +122,16 @@ impl Worker {
         }
 
         let mut settings = Settings::default();
-        if let Some(model) = &options.model {
-            settings.model = model.clone();
-        }
-        if let Some(provider) = &options.provider {
-            settings.provider = provider.clone();
-        }
+        let selection = ModelSelection::resolve(
+            options.provider.as_deref(),
+            options.model.as_deref(),
+            &settings.provider,
+            &settings.model,
+        )?;
+        settings.provider = selection.provider;
+        settings.model = selection.model;
         if let Some(max_turns) = options.max_turns {
             settings.max_turns = max_turns;
-        }
-        if options.model.is_none() && settings.provider == "mock" {
-            settings.model = "mock/scripted".to_string();
         }
 
         let tools = ToolRegistry::new();
@@ -165,24 +166,8 @@ impl Worker {
 
         tracing::info!("worker: provider");
         let provider_registry = ProviderRegistry::new();
-        let provider: Arc<dyn Provider> = match settings.provider.as_str() {
-            "mock" => {
-                let turns = match &options.mock_script {
-                    Some(path) => {
-                        let text = std::fs::read_to_string(path)?;
-                        MockProvider::from_json(&text)?
-                    }
-                    None => default_mock(),
-                };
-                Arc::new(turns)
-            }
-            name => {
-                let key = AuthStore::new().resolve_key(name, None);
-                let opencode = Arc::new(OpenCodeProvider::new(key));
-                provider_registry.register(opencode.clone());
-                opencode
-            }
-        };
+        let provider = build_provider(&settings.provider, options.mock_script.as_deref())?;
+        provider_registry.register(provider.clone());
 
         tracing::info!("worker: prompt");
         let mut prompt = PromptSections::default_sections();
@@ -216,8 +201,9 @@ impl Worker {
                 project_id,
                 cwd,
                 settings: Mutex::new(settings),
-                provider,
+                provider: RwLock::new(provider),
                 provider_registry,
+                mock_script: options.mock_script.clone(),
                 tools,
                 scheme,
                 skills,
@@ -371,8 +357,14 @@ impl Worker {
                 }
             });
 
+        let provider = self
+            .inner
+            .provider
+            .read()
+            .map_err(|_| Error::message("provider poisoned"))?
+            .clone();
         let mut agent = Agent {
-            provider: self.inner.provider.clone(),
+            provider,
             tools: self.inner.tools.clone(),
             hooks,
             settings,
@@ -413,13 +405,90 @@ impl Worker {
             .unwrap_or_else(|_| "unknown".to_string())
     }
 
-    pub fn set_model(&self, model: String) {
-        if let Ok(mut settings) = self.inner.settings.lock() {
-            settings.model = model.clone();
+    pub fn provider_name(&self) -> String {
+        self.inner
+            .settings
+            .lock()
+            .map(|settings| settings.provider.clone())
+            .unwrap_or_else(|_| "unknown".to_string())
+    }
+
+    pub fn selection(&self) -> Result<ModelSelection> {
+        let settings = self
+            .inner
+            .settings
+            .lock()
+            .map_err(|_| Error::message("settings poisoned"))?;
+        settings.selection()
+    }
+
+    /// Set a bare model or a `provider/model` reference. A provider prefix
+    /// switches the provider; a bare model keeps the current one.
+    pub fn select_model(&self, value: &str) -> Result<ModelSelection> {
+        let current = self.selection()?;
+        let selection =
+            ModelSelection::resolve(None, Some(value), &current.provider, &current.model)?;
+        self.install_selection(&selection)?;
+        Ok(selection)
+    }
+
+    /// Switch provider, optionally with a `provider/model` reference, and use
+    /// that provider's default model when no model is given.
+    pub fn select_provider(&self, value: &str) -> Result<ModelSelection> {
+        let current = self.selection()?;
+        let selection =
+            ModelSelection::resolve(Some(value), None, &current.provider, &current.model)?;
+        self.install_selection(&selection)?;
+        Ok(selection)
+    }
+
+    /// List the current provider's models and mark the selected one. The TUI
+    /// model picker will render this; it is not a transcript listing.
+    pub async fn list_models(&self) -> Result<Vec<ModelChoice>> {
+        let provider = self
+            .inner
+            .provider
+            .read()
+            .map_err(|_| Error::message("provider poisoned"))?
+            .clone();
+        let current = self.model();
+        let models = provider.list_models().await?;
+        Ok(models
+            .into_iter()
+            .map(|id| ModelChoice {
+                current: id == current,
+                id,
+            })
+            .collect())
+    }
+
+    fn install_selection(&self, selection: &ModelSelection) -> Result<()> {
+        if self.provider_name() != selection.provider {
+            let provider = build_provider(&selection.provider, self.inner.mock_script.as_deref())?;
+            self.inner.provider_registry.register(provider.clone());
+            *self
+                .inner
+                .provider
+                .write()
+                .map_err(|_| Error::message("provider poisoned"))? = provider;
+        }
+        {
+            let mut settings = self
+                .inner
+                .settings
+                .lock()
+                .map_err(|_| Error::message("settings poisoned"))?;
+            settings.provider = selection.provider.clone();
+            settings.model = selection.model.clone();
         }
         if let Ok(mut current) = self.inner.scheme.host.model.write() {
-            *current = model;
+            *current = selection.model.clone();
         }
+        if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
+            settings.provider = selection.provider.clone();
+            settings.model = selection.model.clone();
+        }
+        Ok(())
     }
 
     pub fn messages(&self) -> Vec<Message> {
@@ -441,7 +510,7 @@ impl Worker {
     pub fn state_json(&self) -> Value {
         json!({
             "model": self.model(),
-            "provider": self.inner.provider.name(),
+            "provider": self.provider_name(),
             "busy": self.is_busy(),
             "sessionId": self.session_id(),
             "sessionFile": self.session_file().map(|path| path.display().to_string()),
@@ -523,6 +592,28 @@ impl AgentHooks for WorkerHooks {
             .unwrap_or_default();
         messages.extend(self.scheme.follow_up_messages().await);
         messages
+    }
+}
+
+fn build_provider(name: &str, mock_script: Option<&Path>) -> Result<Arc<dyn Provider>> {
+    match name {
+        "mock" => {
+            let turns = match mock_script {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)?;
+                    MockProvider::from_json(&text)?
+                }
+                None => default_mock(),
+            };
+            Ok(Arc::new(turns))
+        }
+        "opencode-go" => {
+            let key = AuthStore::new().require_key(name, None)?;
+            Ok(Arc::new(OpenCodeProvider::new(Some(key))))
+        }
+        other => Err(Error::message(format!(
+            "unknown provider `{other}`; available providers: mock, opencode-go"
+        ))),
     }
 }
 

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::message::now_iso8601;
+use crate::selection::canonical_provider;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthEntry {
@@ -79,6 +80,7 @@ impl AuthStore {
     }
 
     pub fn store_key(&self, provider: &str, key: &str) -> Result<()> {
+        let provider = canonical_provider(provider);
         let mut entries = self.read();
         entries.insert(
             provider.to_string(),
@@ -92,20 +94,21 @@ impl AuthStore {
     }
 
     pub fn forget(&self, provider: &str) -> Result<()> {
+        let provider = canonical_provider(provider);
         let mut entries = self.read();
         entries.remove(provider);
         self.write(&entries)
     }
 
+    /// Look up a key for a provider or a `provider/model` reference. The
+    /// explicit key wins, then the provider's environment variables, then the
+    /// auth file.
     pub fn resolve_key(&self, provider: &str, explicit: Option<&str>) -> Option<String> {
         if let Some(key) = explicit.filter(|key| !key.is_empty()) {
             return Some(key.to_string());
         }
-        let env_names: &[&str] = match provider {
-            "opencode-go" => &["OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"],
-            _ => &[],
-        };
-        for name in env_names {
+        let provider = canonical_provider(provider);
+        for name in key_env_names(provider) {
             if let Ok(value) = std::env::var(name)
                 && !value.is_empty()
             {
@@ -113,6 +116,35 @@ impl AuthStore {
             }
         }
         self.read().get(provider).map(|entry| entry.key.clone())
+    }
+
+    /// Resolve a key or explain where to put one. The message names the
+    /// provider, the auth file and the providers that already have keys.
+    pub fn require_key(&self, provider: &str, explicit: Option<&str>) -> Result<String> {
+        let provider = canonical_provider(provider);
+        self.resolve_key(provider, explicit)
+            .ok_or_else(|| Error::message(self.missing_key_message(provider)))
+    }
+
+    pub fn missing_key_message(&self, provider: &str) -> String {
+        let provider = canonical_provider(provider);
+        let stored = self.read();
+        let names = if stored.is_empty() {
+            "none".to_string()
+        } else {
+            stored.keys().cloned().collect::<Vec<_>>().join(", ")
+        };
+        let env = key_env_names(provider);
+        let env_hint = if env.is_empty() {
+            String::new()
+        } else {
+            format!(" or set {}", env.join("/"))
+        };
+        format!(
+            "no API key for provider `{provider}`; looked in {}{}; providers with stored keys: {names}",
+            self.path.display(),
+            env_hint
+        )
     }
 
     /// Import API-key entries from OpenCode's own auth file without touching
@@ -137,9 +169,51 @@ impl AuthStore {
     }
 }
 
+fn key_env_names(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "opencode-go" => &["OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"],
+        _ => &[],
+    }
+}
+
 pub fn mask_key(key: &str) -> String {
     if key.len() < 8 {
         return "********".to_string();
     }
     format!("{}...{}", &key[..4], &key[key.len() - 4..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_a_model_reference_as_its_bare_provider() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = AuthStore::at(directory.path().join("auth.json"));
+        store
+            .store_key("opencode-go", "sk-test")
+            .expect("store key");
+
+        assert_eq!(
+            store.resolve_key("opencode-go/deepseek-v4.1-flash", None),
+            Some("sk-test".to_string())
+        );
+    }
+
+    #[test]
+    fn missing_key_names_the_provider_file_and_stored_providers() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("auth.json");
+        let store = AuthStore::at(&path);
+        store.store_key("mock", "unused").expect("store key");
+
+        let message = store.missing_key_message("opencode-go/deepseek-v4.1-flash");
+        assert!(message.contains("provider `opencode-go`"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            message.contains("providers with stored keys: mock"),
+            "{message}"
+        );
+    }
 }

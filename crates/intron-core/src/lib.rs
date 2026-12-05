@@ -16,6 +16,7 @@ pub mod project;
 pub mod prompt;
 pub mod provider;
 pub mod recap;
+pub mod selection;
 pub mod session;
 pub mod session_index;
 pub mod settings;
