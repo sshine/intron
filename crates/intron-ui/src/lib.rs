@@ -350,6 +350,15 @@ impl App {
             self.eval_scheme(format!(",{source}"));
             return;
         }
+        if text.starts_with(",recap") {
+            let recap = self.worker.recap_text();
+            self.note(recap);
+            return;
+        }
+        if text.starts_with(",rollout") {
+            self.note("rollout is not wired in this build; run `intron supervise --session <id>` for restart supervision");
+            return;
+        }
         if text.starts_with(',') {
             self.eval_scheme(text);
             return;
@@ -638,7 +647,7 @@ impl App {
         if let Some(index) = self.assistant_index
             && let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index)
         {
-            *content = Text::from(text.to_string());
+            *content = markdown_text(text, self.theme);
         }
     }
 }
@@ -806,4 +815,73 @@ fn key_name(key: crossterm::event::KeyEvent) -> Option<String> {
         _ => return None,
     };
     Some(name)
+}
+
+/// A deliberately small markdown view for assistant prose: fenced code gets a
+/// panel colour, headings are bold primary, inline code is green and emphasis
+/// markers are removed. The full promptui-markdown widget can replace this
+/// once the transcript owns a real block renderer.
+fn markdown_text(text: &str, theme: Theme) -> Text<'static> {
+    let mut lines = Vec::new();
+    let mut in_code = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            lines.push(Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(theme.success).bg(theme.element_bg),
+            )));
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("### ") {
+            lines.push(Line::from(Span::styled(
+                heading.to_string(),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            lines.push(Line::from(Span::styled(
+                heading.to_string(),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("# ") {
+            lines.push(Line::from(Span::styled(
+                heading.to_string(),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        let mut spans = Vec::new();
+        for (index, part) in line.split('`').enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if index % 2 == 1 {
+                spans.push(Span::styled(
+                    part.to_string(),
+                    Style::default().fg(theme.success),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    part.replace("**", "").replace("__", ""),
+                    Style::default().fg(theme.text),
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    Text::from(lines)
 }

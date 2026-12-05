@@ -22,6 +22,7 @@ use intron_core::message::Message;
 use intron_core::project::ProjectRegistry;
 use intron_core::prompt::PromptSections;
 use intron_core::provider::{Provider, ProviderRequest};
+use intron_core::recap::RecapFacts;
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
@@ -32,6 +33,7 @@ use intron_scheme::hooks::SchemeHooks;
 use intron_scheme::kernel::{ReplResult, SchemeKernel};
 use intron_scheme::tool::register_eval;
 use intron_tools::SkillTools;
+use intron_tools::runtime::{Focus, RuntimeState};
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkerOptions {
@@ -41,6 +43,7 @@ pub struct WorkerOptions {
     pub provider: Option<String>,
     pub mock_script: Option<PathBuf>,
     pub no_init: bool,
+    pub max_turns: Option<u32>,
     pub no_skills: bool,
 }
 
@@ -65,6 +68,7 @@ impl Clone for Worker {
 struct Inner {
     session: Arc<Mutex<Session>>,
     session_index: Arc<Mutex<SessionIndex>>,
+    runtime: RuntimeState,
     project_id: String,
     cwd: PathBuf,
     settings: Mutex<Settings>,
@@ -91,23 +95,29 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         tracing::info!("worker: load projects");
-        let projects = ProjectRegistry::load()?;
+        let projects = std::sync::Arc::new(Mutex::new(ProjectRegistry::load()?));
         let project_id = projects
+            .lock()
+            .map_err(|_| Error::message("project registry poisoned"))?
             .discover(&cwd)
             .map(|project| project.id.clone())
             .unwrap_or_else(|| "scratchpad".to_string());
-        let mut session_index = SessionIndex::load()?;
-        let session_id = options
-            .session_id
-            .clone()
-            .unwrap_or_else(|| session_index.create(project_id.clone(), cwd.clone()).id);
+        let session_index = std::sync::Arc::new(Mutex::new(SessionIndex::load()?));
+        let session_id = options.session_id.clone().unwrap_or_else(|| {
+            session_index
+                .lock()
+                .map(|mut index| index.create(project_id.clone(), cwd.clone()).id)
+                .unwrap_or_else(|_| intron_core::util::new_id())
+        });
         let path = SessionIndex::path_for(&session_id);
         let session = if path.is_file() {
             Session::open(&path)?
         } else {
             Session::create(&path, session_id.clone(), cwd.display().to_string())?
         };
-        let _ = session_index.save();
+        if let Ok(index) = session_index.lock() {
+            let _ = index.save();
+        }
 
         let mut settings = Settings::default();
         if let Some(model) = &options.model {
@@ -116,12 +126,24 @@ impl Worker {
         if let Some(provider) = &options.provider {
             settings.provider = provider.clone();
         }
+        if let Some(max_turns) = options.max_turns {
+            settings.max_turns = max_turns;
+        }
         if options.model.is_none() && settings.provider == "mock" {
             settings.model = "mock/scripted".to_string();
         }
 
         let tools = ToolRegistry::new();
         let skills = intron_tools::register_defaults(&tools, &cwd);
+        let runtime = RuntimeState::new(
+            projects,
+            session_index.clone(),
+            Focus {
+                project_id: project_id.clone(),
+                session_id: session_id.clone(),
+            },
+        );
+        intron_tools::runtime::register(&tools, runtime.clone());
 
         tracing::info!("worker: boot scheme");
         let scheme = SchemeKernel::boot(
@@ -189,7 +211,8 @@ impl Worker {
         Ok(Self {
             inner: Arc::new(Inner {
                 session: Arc::new(Mutex::new(session)),
-                session_index: Arc::new(Mutex::new(session_index)),
+                session_index,
+                runtime,
                 project_id,
                 cwd,
                 settings: Mutex::new(settings),
@@ -312,6 +335,7 @@ impl Worker {
             project_id: self.inner.project_id.clone(),
             abort: self.inner.abort.clone(),
             reads: self.inner.reads.clone(),
+            cwd_override: Some(self.inner.runtime.cwd_override()),
         };
         let hooks = Arc::new(WorkerHooks {
             scheme: SchemeHooks::new(self.inner.scheme.host.clone()),
@@ -367,6 +391,7 @@ impl Worker {
         tracing::info!("worker: agent done");
         drop(agent);
         let _ = forwarder.await;
+        self.record_recap();
         Ok(outcome)
     }
 
@@ -509,4 +534,42 @@ fn default_mock() -> MockProvider {
         )));
     }
     MockProvider::new(turns)
+}
+
+impl Worker {
+    fn record_recap(&self) {
+        let Ok(mut session) = self.inner.session.lock() else {
+            return;
+        };
+        let path = session.path_entries();
+        let mut facts = RecapFacts::from_path(&path);
+        if let Some(last) = path.iter().rev().find(|entry| entry.kind == "run_end") {
+            facts.apply_run_end(last);
+        }
+        let key = path
+            .iter()
+            .rev()
+            .find(|entry| entry.kind != "recap")
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default();
+        let _ = session.append_recap(key, facts.sentence());
+    }
+
+    /// The one-sentence recap for the current session, written or computed.
+    pub fn recap_text(&self) -> String {
+        let Ok(session) = self.inner.session.lock() else {
+            return "session unavailable".to_string();
+        };
+        if let Some(recap) = session.last_recap()
+            && let Some(summary) = &recap.summary
+        {
+            return summary.clone();
+        }
+        let path = session.path_entries();
+        let mut facts = RecapFacts::from_path(&path);
+        if let Some(last) = path.iter().rev().find(|entry| entry.kind == "run_end") {
+            facts.apply_run_end(last);
+        }
+        facts.sentence()
+    }
 }

@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long = "script", global = true)]
     script: Option<PathBuf>,
 
+    /// Maximum turns per run; 0 means no cap.
+    #[arg(long = "max-turns", global = true)]
+    max_turns: Option<u32>,
+
     /// Skip init.scm.
     #[arg(long = "no-init", global = true)]
     no_init: bool,
@@ -158,6 +162,7 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
             mock_script: cli.script.clone(),
             no_init: cli.no_init || cli.safe_mode,
             no_skills: cli.no_skills || cli.safe_mode,
+            max_turns: cli.max_turns,
         })
         .await?;
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -172,6 +177,7 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
         mock_script: cli.script.clone(),
         no_init: cli.no_init || cli.safe_mode,
         no_skills: cli.no_skills || cli.safe_mode,
+        max_turns: cli.max_turns,
     };
     if let Some(prompt) = cli.prompt.clone() {
         let worker = Worker::new(options).await?;
@@ -458,6 +464,7 @@ async fn run_serve(session: Option<String>, cli: &Cli) -> intron_core::Result<()
         mock_script: cli.script.clone(),
         no_init: cli.no_init || cli.safe_mode,
         no_skills: cli.no_skills || cli.safe_mode,
+        max_turns: cli.max_turns,
     })
     .await?;
     config::ensure_dir(&config::runtime_dir())?;

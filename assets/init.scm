@@ -45,3 +45,7 @@
 (register-key!
   "C-g"
   (lambda () "scheme key C-g ran"))
+
+(register-pane!
+  "hint"
+  (lambda () (list ",expr for Scheme · /help for commands")))

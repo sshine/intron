@@ -113,6 +113,9 @@ pub struct ToolContext {
     pub project_id: String,
     pub abort: Arc<AtomicBool>,
     pub reads: Arc<Mutex<HashMap<PathBuf, SystemTime>>>,
+    /// A dynamic working directory for project focus. Tools resolve relative
+    /// paths through this at invocation time, never through the process cwd.
+    pub cwd_override: Option<Arc<dyn Fn() -> PathBuf + Send + Sync>>,
 }
 
 impl ToolContext {
@@ -123,6 +126,7 @@ impl ToolContext {
             project_id: "scratchpad".to_string(),
             abort: Arc::new(AtomicBool::new(false)),
             reads: Arc::new(Mutex::new(HashMap::new())),
+            cwd_override: None,
         }
     }
 
@@ -130,12 +134,19 @@ impl ToolContext {
         self.abort.load(Ordering::Relaxed)
     }
 
+    pub fn current_dir(&self) -> PathBuf {
+        self.cwd_override
+            .as_ref()
+            .map(|cwd| cwd())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
     pub fn resolve(&self, path: impl AsRef<Path>) -> PathBuf {
         let path = path.as_ref();
         if path.is_absolute() {
             path.to_path_buf()
         } else {
-            self.cwd.join(path)
+            self.current_dir().join(path)
         }
     }
 

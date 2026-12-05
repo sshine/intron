@@ -1,7 +1,7 @@
-# Capture the idle -> prompt -> reply flow at 80x24.
+# Capture the idle -> prompt -> reply flow at 120x40.
 # Run from the repository root after `cargo build -p intron`:
-#   vhs screenshots/chat-80x24.tape
-#   magick screenshots/chat-80x24.gif -coalesce -delete 0--2 /tmp/intron-capture/chat-80x24.png
+#   vhs screenshots/chat.tape
+#   magick screenshots/chat.gif -coalesce -delete 0--2 /tmp/intron-capture/chat-120x40.png
 # VHS records a GIF; the PNG is extracted from its last coalesced frame.
 Output screenshots/chat-80x24.gif
 Set Shell "bash"

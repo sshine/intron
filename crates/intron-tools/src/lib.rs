@@ -1,6 +1,8 @@
 //! Built-in tools. The eval and skill-specific tools live where their state
 //! lives; everything here is pure filesystem/process work.
 
+pub mod runtime;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -238,7 +240,7 @@ impl ToolExecutor for BashTool {
         let mut child = match tokio::process::Command::new("sh")
             .arg("-c")
             .arg(command)
-            .current_dir(&ctx.cwd)
+            .current_dir(ctx.current_dir())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -415,7 +417,7 @@ impl ToolExecutor for SkillReloadTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, _call_id: &str, _args: Value) -> ToolResult {
-        let fresh = SkillSet::discover(Path::new(&ctx.cwd));
+        let fresh = SkillSet::discover(Path::new(&ctx.current_dir()));
         let count = fresh.skills.len();
         if let Ok(mut skills) = self.0.skills.write() {
             *skills = fresh;
