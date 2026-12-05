@@ -18,11 +18,15 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::interval;
 
 use intron_core::event::{AgentEvent, MessageUpdate};
+use intron_core::selection::ModelChoice;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
 use promptui_core::input::Input;
+use promptui_core::selection::Position;
 use promptui_core::theme::Theme;
+use promptui_core::widgets::command_popup::{CommandCompletion, CommandPopup, CommandSpec};
 use promptui_core::widgets::message_list::{ContentBlock, Message as UiMessage, MessageList, Role};
+use promptui_core::widgets::popup::{Popup, PopupAction, PopupEntry, PopupPlacement};
 use promptui_core::widgets::scroll_box::ScrollBox;
 use promptui_core::widgets::spinner::{Spinner, SpinnerStyle};
 use promptui_core::widgets::text_field::{TextField, TextFieldAction};
@@ -52,6 +56,11 @@ pub struct App {
     last_refresh: std::time::Instant,
     repl_tx: mpsc::UnboundedSender<String>,
     repl_rx: mpsc::UnboundedReceiver<String>,
+    command_popup: CommandPopup,
+    scheme_generation: u64,
+    model_picker: Option<Popup<PopupEntry>>,
+    model_tx: mpsc::UnboundedSender<Result<Vec<ModelChoice>, String>>,
+    model_rx: mpsc::UnboundedReceiver<Result<Vec<ModelChoice>, String>>,
 }
 
 impl App {
@@ -70,6 +79,12 @@ impl App {
             .unwrap_or_default()
             .to_string();
         let (repl_tx, repl_rx) = mpsc::unbounded_channel();
+        let (model_tx, model_rx) = mpsc::unbounded_channel();
+        let scheme_generation = worker.scheme().host.generation();
+        let command_popup = CommandPopup::new(
+            theme,
+            merge_commands(builtin_commands(), scheme_commands(&worker)),
+        );
         let mut messages = MessageList::new(theme);
         messages.push(UiMessage::plain(
             Role::System,
@@ -99,6 +114,11 @@ impl App {
             last_refresh: std::time::Instant::now(),
             repl_tx,
             repl_rx,
+            command_popup,
+            scheme_generation,
+            model_picker: None,
+            model_tx,
+            model_rx,
         }
     }
 
@@ -123,6 +143,7 @@ impl App {
                         }
                         Some(Ok(Event::Paste(text))) => {
                             let _ = self.input.insert_str(&text.replace('\r', "\n"));
+                            self.sync_command_popup();
                         }
                         Some(Ok(_)) => {}
                         Some(Err(error)) => break Err(error),
@@ -136,6 +157,9 @@ impl App {
                 }
                 Some(note) = self.repl_rx.recv() => {
                     self.note(note);
+                }
+                Some(result) = self.model_rx.recv() => {
+                    self.on_models_listed(result);
                 }
                 _ = ticker.tick() => {
                     self.spinner.tick();
@@ -177,6 +201,17 @@ impl App {
             }
             self.render_status(chunks[2], frame.buffer_mut());
             (&self.input).render(chunks[3], frame.buffer_mut());
+            // The overlay sits above the status and input rows, so neither is
+            // ever covered by the palette or the model picker.
+            let anchor = Rect {
+                y: chunks[2].y,
+                ..chunks[3]
+            };
+            if let Some(picker) = self.model_picker.as_mut() {
+                picker.render(anchor, area, frame.buffer_mut());
+            } else if self.command_popup.is_visible() {
+                self.command_popup.render(anchor, area, frame.buffer_mut());
+            }
             if let Some(position) = self.input.cursor_position(chunks[3]) {
                 frame.set_cursor_position(position);
             }
@@ -275,6 +310,12 @@ impl App {
     }
 
     fn on_key(&mut self, key: crossterm::event::KeyEvent) {
+        // A visible overlay owns its navigation and acceptance keys before
+        // Scheme bindings, history or cursor movement can see them.
+        if self.handle_overlay_key(key) {
+            self.refresh_input_style();
+            return;
+        }
         if let Some(name) = key_name(key) {
             let scheme = self.worker.scheme();
             let bound = scheme
@@ -325,6 +366,11 @@ impl App {
                 }
             }
         }
+        self.sync_command_popup();
+        self.refresh_input_style();
+    }
+
+    fn refresh_input_style(&mut self) {
         let content = self.input.content();
         let color = if content.starts_with('/') {
             self.theme.secondary
@@ -334,6 +380,126 @@ impl App {
             self.theme.primary
         };
         self.input.set_border_color(color);
+    }
+
+    /// Route a key to whichever overlay is visible. Returns whether it was
+    /// consumed; unhandled keys fall through to normal text editing.
+    fn handle_overlay_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return false;
+        }
+        let input = Input::from(key);
+        if self.model_picker.is_some() {
+            return self.handle_model_picker_key(input);
+        }
+        if self.command_popup.is_visible() {
+            return handle_command_popup_input(&mut self.input, &mut self.command_popup, input);
+        }
+        false
+    }
+
+    fn handle_model_picker_key(&mut self, input: Input) -> bool {
+        let Some(mut picker) = self.model_picker.take() else {
+            return false;
+        };
+        match input {
+            Input::Up
+            | Input::Down
+            | Input::PageUp
+            | Input::PageDown
+            | Input::Home
+            | Input::End => {
+                picker.handle_input(input);
+                self.model_picker = Some(picker);
+                true
+            }
+            Input::Enter | Input::Tab => {
+                let accepted = matches!(picker.handle_input(input), PopupAction::Accept(_));
+                if accepted && let Some(id) = model_selection_target(&picker) {
+                    self.accept_model(id);
+                    return true;
+                }
+                self.model_picker = Some(picker);
+                false
+            }
+            Input::Esc => {
+                picker.handle_input(input);
+                true
+            }
+            _ => {
+                self.model_picker = Some(picker);
+                false
+            }
+        }
+    }
+
+    fn accept_model(&mut self, id: String) {
+        match self.worker.select_model(&id) {
+            Ok(selection) => {
+                self.model = selection.model.clone();
+                self.note(format!(
+                    "model = {} (provider {})",
+                    selection.model, selection.provider
+                ));
+            }
+            Err(error) => self.note(format!("!! {error}")),
+        }
+        if !self.busy {
+            self.activity = "ready".to_string();
+        }
+    }
+
+    fn open_model_picker(&mut self) {
+        self.command_popup.popup_mut().close();
+        let worker = self.worker.clone();
+        let tx = self.model_tx.clone();
+        tokio::spawn(async move {
+            let result = worker
+                .list_models()
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        self.activity = "loading models".to_string();
+    }
+
+    fn on_models_listed(&mut self, result: Result<Vec<ModelChoice>, String>) {
+        if !self.busy {
+            self.activity = "ready".to_string();
+        }
+        match result {
+            Ok(models) if models.is_empty() => self.note(format!(
+                "no models for provider {}",
+                self.worker.provider_name()
+            )),
+            Ok(models) => {
+                self.model_picker = Some(model_picker(self.theme, models));
+            }
+            Err(error) => self.note(format!("could not list models: {error}")),
+        }
+    }
+
+    fn sync_command_popup(&mut self) {
+        if self.model_picker.is_some() {
+            self.command_popup.popup_mut().close();
+            return;
+        }
+        let content = self.input.content();
+        self.command_popup.sync_from_input(&content);
+    }
+
+    fn sync_command_catalog(&mut self) {
+        let generation = self.worker.scheme().host.generation();
+        if generation == self.scheme_generation {
+            return;
+        }
+        self.scheme_generation = generation;
+        let commands = merge_commands(builtin_commands(), scheme_commands(&self.worker));
+        self.command_popup.set_commands(commands);
+        self.sync_command_popup();
     }
 
     fn submit(&mut self, text: String) {
@@ -430,16 +596,7 @@ impl App {
                 self.messages = MessageList::new(self.theme);
                 self.assistant_index = None;
             }
-            "model" if rest.is_empty() => {
-                // TODO(model-picker): open the popup selector here. Until the
-                // popup exists, do not print a model list into the transcript.
-                // Worker::list_models() already returns ModelChoice values
-                // with the current model marked for that integration.
-                self.note(format!(
-                    "model = {}; the model picker is not wired yet, use /model NAME",
-                    self.worker.model()
-                ));
-            }
+            "model" if rest.is_empty() => self.open_model_picker(),
             "model" => match self.worker.select_model(rest) {
                 Ok(selection) => {
                     self.model = selection.model.clone();
@@ -702,6 +859,124 @@ impl App {
     }
 }
 
+/// The slash commands implemented by this binary.
+///
+/// Scheme commands are merged on top of these, so a Scheme registration can
+/// replace a built-in summary or add a new command.
+fn builtin_commands() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec::new("help", "Show commands and key help"),
+        CommandSpec::new("quit", "Exit intron").with_alias("q"),
+        CommandSpec::new("clear", "Clear the transcript"),
+        CommandSpec::new("model", "Choose a model, or /model NAME"),
+        CommandSpec::new("provider", "Switch provider: /provider NAME"),
+        CommandSpec::new("abort", "Abort the running turn"),
+        CommandSpec::new("tools", "List registered tools"),
+        CommandSpec::new("skills", "List available skills"),
+        CommandSpec::new("session", "Show the current session"),
+        CommandSpec::new("recap", "Summarise the session so far"),
+    ]
+}
+
+fn scheme_commands(worker: &Worker) -> Vec<CommandSpec> {
+    worker
+        .scheme()
+        .host
+        .commands
+        .read()
+        .map(|commands| {
+            commands
+                .iter()
+                .map(|entry| CommandSpec::new(entry.name.clone(), entry.summary.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Merge Scheme commands into the built-in catalog by canonical name.
+fn merge_commands(mut builtins: Vec<CommandSpec>, scheme: Vec<CommandSpec>) -> Vec<CommandSpec> {
+    for spec in scheme {
+        if let Some(existing) = builtins.iter_mut().find(|entry| entry.name == spec.name) {
+            existing.summary = spec.summary;
+            existing.aliases.extend(spec.aliases);
+            if spec.group.is_some() {
+                existing.group = spec.group;
+            }
+        } else {
+            builtins.push(spec);
+        }
+    }
+    builtins
+}
+
+/// Handle a key while the command palette is visible.
+///
+/// Navigation keys are consumed by the popup. Tab and Enter accept the
+/// selected command into `input` without submitting it, and Esc dismisses the
+/// palette while keeping the input. Everything else returns `false` so typing
+/// and editing still reach the text field.
+fn handle_command_popup_input(input: &mut TextField, popup: &mut CommandPopup, key: Input) -> bool {
+    if !popup.is_visible() {
+        return false;
+    }
+    match key {
+        Input::Up | Input::Down | Input::PageUp | Input::PageDown | Input::Home | Input::End => {
+            popup.handle_input(key);
+            true
+        }
+        Input::Tab | Input::Enter => {
+            if matches!(popup.handle_input(key), PopupAction::Accept(_)) {
+                if let Some(completion) = popup.completion() {
+                    apply_command_completion(input, popup, completion);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Input::Esc => {
+            popup.handle_input(key);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_command_completion(
+    input: &mut TextField,
+    popup: &mut CommandPopup,
+    completion: CommandCompletion,
+) {
+    match completion {
+        CommandCompletion::Insert(text) => {
+            let cursor = Position::new(0, text.chars().count());
+            input.set_content(&text, cursor);
+            popup.sync_from_input(&text);
+        }
+    }
+}
+
+/// Build the model selector, marking the current model with the popup's own
+/// current-item marker.
+fn model_picker(theme: Theme, models: Vec<ModelChoice>) -> Popup<PopupEntry> {
+    let current = models.iter().position(|model| model.current);
+    let entries = models
+        .into_iter()
+        .map(|model| PopupEntry::new(model.id))
+        .collect();
+    let mut picker = Popup::new(theme, entries);
+    picker.set_placement(PopupPlacement::Above);
+    picker.set_max_rows(8);
+    picker.set_current(current);
+    picker.open();
+    picker
+}
+
+/// The model id the picker would hand to `Worker::select_model`.
+fn model_selection_target(picker: &Popup<PopupEntry>) -> Option<String> {
+    picker.selected_item().map(|entry| entry.label.clone())
+}
+
 fn tool_text(name: &str, result: &ToolResult, duration_ms: u64) -> String {
     let status = if result.is_error { "failed" } else { "done" };
     let mut text = format!("{name} · {status} · {duration_ms} ms\n{}", result.content);
@@ -767,6 +1042,7 @@ impl App {
         let scheme = self.worker.scheme();
         self.scheme_status = scheme.status_segments().await;
         self.scheme_panes = scheme.pane_lines().await;
+        self.sync_command_catalog();
     }
 
     fn pane_height(&self) -> u16 {
@@ -934,4 +1210,155 @@ fn markdown_text(text: &str, theme: Theme) -> Text<'static> {
         lines.push(Line::from(spans));
     }
     Text::from(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed_input(text: &str) -> TextField {
+        let mut input = TextField::new(Theme::default());
+        let cursor = Position::new(0, text.chars().count());
+        input.set_content(text, cursor);
+        input
+    }
+
+    fn command_popup() -> CommandPopup {
+        CommandPopup::new(
+            Theme::default(),
+            vec![
+                CommandSpec::new("model", "Choose a model"),
+                CommandSpec::new("mode", "Set modes"),
+                CommandSpec::new("help", "Show help"),
+            ],
+        )
+    }
+
+    #[test]
+    fn catalog_contains_builtins_and_scheme_commands() {
+        let merged = merge_commands(
+            builtin_commands(),
+            vec![CommandSpec::new("deploy", "Ship the current branch")],
+        );
+        let names: Vec<&str> = merged.iter().map(|command| command.name.as_str()).collect();
+        for expected in [
+            "help", "quit", "clear", "model", "provider", "abort", "tools", "skills", "session",
+            "recap", "deploy",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "catalog is missing {expected}: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheme_commands_replace_builtin_summaries_without_duplicating() {
+        let merged = merge_commands(
+            builtin_commands(),
+            vec![CommandSpec::new("model", "Scheme model picker")],
+        );
+        let models: Vec<&CommandSpec> = merged
+            .iter()
+            .filter(|command| command.name == "model")
+            .collect();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].summary, "Scheme model picker");
+    }
+
+    #[test]
+    fn tab_acceptance_inserts_the_command_once_and_closes_the_popup() {
+        let mut input = typed_input("/mo");
+        let mut popup = command_popup();
+        assert!(popup.sync_from_input(&input.content()));
+
+        assert!(handle_command_popup_input(
+            &mut input,
+            &mut popup,
+            Input::Tab
+        ));
+        assert_eq!(input.content(), "/model ");
+        assert_eq!(input.content().matches('/').count(), 1);
+        assert!(!popup.is_visible());
+    }
+
+    #[test]
+    fn enter_acceptance_does_not_submit_and_the_next_enter_does() {
+        let mut input = typed_input("/mo");
+        let mut popup = command_popup();
+        assert!(popup.sync_from_input(&input.content()));
+
+        assert!(handle_command_popup_input(
+            &mut input,
+            &mut popup,
+            Input::Enter
+        ));
+        assert_eq!(input.content(), "/model ");
+        assert!(!popup.is_visible());
+
+        assert_eq!(
+            input.input(Input::Enter),
+            TextFieldAction::Submit("/model ".to_string())
+        );
+    }
+
+    #[test]
+    fn navigation_keys_are_consumed_by_the_popup() {
+        let mut input = typed_input("/");
+        let mut popup = command_popup();
+        assert!(popup.sync_from_input(&input.content()));
+        let before = popup.popup().selected_index();
+
+        assert!(handle_command_popup_input(
+            &mut input,
+            &mut popup,
+            Input::Down
+        ));
+        assert_ne!(popup.popup().selected_index(), before);
+        assert_eq!(input.content(), "/");
+
+        assert!(handle_command_popup_input(
+            &mut input,
+            &mut popup,
+            Input::Esc
+        ));
+        assert!(!popup.is_visible());
+        assert_eq!(input.content(), "/");
+    }
+
+    #[test]
+    fn model_picker_marks_current_and_selects_the_navigated_id() {
+        let models = vec![
+            ModelChoice {
+                id: "mock/alpha".to_string(),
+                current: true,
+            },
+            ModelChoice {
+                id: "mock/beta".to_string(),
+                current: false,
+            },
+            ModelChoice {
+                id: "mock/gamma".to_string(),
+                current: false,
+            },
+        ];
+        let mut picker = model_picker(Theme::default(), models);
+        assert!(picker.is_open());
+        assert_eq!(picker.current(), Some(0));
+        assert_eq!(
+            model_selection_target(&picker),
+            Some("mock/alpha".to_string())
+        );
+
+        assert_eq!(picker.handle_input(Input::Down), PopupAction::None);
+        assert_eq!(
+            model_selection_target(&picker),
+            Some("mock/beta".to_string())
+        );
+        assert_eq!(picker.handle_input(Input::Enter), PopupAction::Accept(1));
+        assert_eq!(
+            model_selection_target(&picker),
+            Some("mock/beta".to_string())
+        );
+    }
 }
