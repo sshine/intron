@@ -43,7 +43,14 @@ impl SchemeRuntime {
         env.import(import_set).await.map_err(scheme_error)
     }
 
+    /// Call a procedure in the same image `eval` mutates.
+    ///
+    /// The lock is deliberate: status samplers, key bindings, hooks and tools
+    /// all reach one process-wide interpreter, and scheme-rs does not promise
+    /// that concurrent calls are safe. Taking it here means a slow hook can
+    /// delay a status sample, but never the UI, which samples on its own task.
     pub async fn call(&self, procedure: &Procedure, args: &[Value]) -> Result<Vec<Value>> {
+        let _env = self.env.lock().await;
         procedure
             .call(args, &mut ContBarrier::new())
             .await

@@ -56,6 +56,24 @@ pub fn init_file() -> PathBuf {
     config_dir().join("init.scm")
 }
 
+/// `$XDG_CONFIG_HOME/intron/plugins`, the user's Scheme plugin directory.
+///
+/// A plugin is a `.scm` file or a directory with a `plugin.scm`. They are
+/// loaded after `init.scm` so a plugin can use the user's helpers.
+pub fn plugins_dir() -> PathBuf {
+    config_dir().join("plugins")
+}
+
+/// Per-plugin options, as `{ "plugin-id": { "key": value, ... } }`.
+pub fn plugin_options_file() -> PathBuf {
+    config_dir().join("plugins.json")
+}
+
+/// Per-plugin persisted state. One JSON object per file, named by plugin id.
+pub fn plugin_state_dir() -> PathBuf {
+    state_dir().join("plugins")
+}
+
 pub fn projects_file() -> PathBuf {
     config_dir().join("projects.json")
 }
@@ -117,6 +135,24 @@ pub fn socket_path_for(session_id: &str) -> PathBuf {
 
 pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
+}
+
+/// Read a JSON file, or `None` when it is absent or unreadable.
+pub fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Write JSON atomically: a temporary sibling, then a rename.
+pub fn write_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    let temp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    std::fs::write(&temp, format!("{text}\n"))?;
+    std::fs::rename(temp, path)
 }
 
 /// The project registry is JSON in this rewrite. The Guile harness is retired,

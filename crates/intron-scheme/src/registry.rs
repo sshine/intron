@@ -12,17 +12,20 @@ use crate::runtime::SchemeRuntime;
 use crate::value::{json_to_value, value_to_json, value_to_string};
 
 pub struct CommandEntry {
+    pub plugin: String,
     pub name: String,
     pub summary: String,
     pub procedure: Procedure,
 }
 
 pub struct KeyEntry {
+    pub plugin: String,
     pub key: String,
     pub procedure: Procedure,
 }
 
 pub struct StatusEntry {
+    pub plugin: String,
     pub name: String,
     pub row: u8,
     pub side: String,
@@ -30,6 +33,7 @@ pub struct StatusEntry {
 }
 
 pub struct PaneEntry {
+    pub plugin: String,
     pub name: String,
     pub procedure: Procedure,
 }

@@ -140,6 +140,37 @@ On first boot, a Guile-style `init.scm` is moved to
 `init.scm.guile-<timestamp>` and replaced with the R6RS default. The Guile
 harness is retired, so nothing tries to read the old dialect.
 
+## Plugins
+
+A plugin is a Scheme file in `~/.config/intron/plugins`. It is loaded after
+`init.scm` and registers the same capabilities as the kernel plus events,
+screen regions, a spinner and composer edits. On first boot intron seeds
+[`spinner-blips.scm`](assets/plugins/spinner-blips.scm), the red Knight Rider
+spinner that gives the TUI its default animation.
+
+```scheme
+(define-plugin
+  "turn-timer"
+  "A live timer for the current turn"
+  (let ((started #f))
+    (register-event! "run-start"
+      (lambda (event) (set! started (host/millis))))
+    (register-slot! "composer" "turn-timer"
+      (lambda () (if started "⏱ running" "")))
+    (lambda () #f)))
+```
+
+```sh
+,plugins          # list loaded plugins and errors
+,plugins-reload   # re-read the directory and re-run every setup
+```
+
+Ports of the OpenCode plugins in `~/Projects/garden/agency` live in
+[`examples/plugins`](examples/plugins): cut-paste, turn-timer, session-activity,
+session-location, turn-brief, terminal-title, spinner-blips and a
+sessions-overview stand-in for subagent-meta. [`docs/plugins.md`](docs/plugins.md)
+documents the event table, slots, composer bridges, storage and model calls.
+
 ## Capture and visual validation
 
 ```sh

@@ -33,6 +33,24 @@ editing a dispatcher.
 - A Guile-style init.scm is moved to init.scm.guile-<timestamp> and replaced
   with the R6RS default on first boot.
 
+## Plugin rules
+
+- A plugin is a `.scm` file in `~/.config/intron/plugins` (or a directory with
+  `plugin.scm`). `define-plugin` declares it; setup registers capabilities and
+  returns a teardown.
+- Registrations belong in setup, not at file top level: the owner recorded on a
+  registration is the current plugin, and reload clears everything a plugin
+  owns.
+- `plugin/option` and `plugin/storage-*` are scoped by the current plugin.
+  `SchemeKernel::call_as` holds `plugin_scope` across the interpreter call;
+  never set `current_plugin` by hand.
+- Events are observed on an ordered task, away from the UI. Streaming deltas
+  are coalesced to 100 ms; structural events are never throttled.
+- The UI samples slots and drains composer actions. Never await Scheme from the
+  event loop or draw path.
+- Slot output is plain lines for the `footer` or `composer` region. A new region
+  is a deliberate UI change, not a plugin registration.
+
 ## TUI rules
 
 - promptui is a widget kit, not an app framework. The event loop lives in

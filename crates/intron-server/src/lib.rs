@@ -19,6 +19,7 @@ use intron_core::error::{Error, Result};
 use intron_core::event::AgentEvent;
 use intron_core::hooks::{AgentHooks, FinishTurn};
 use intron_core::message::Message;
+use intron_core::plugin::{TextGenerator, generate_request};
 use intron_core::project::ProjectRegistry;
 use intron_core::prompt::PromptSections;
 use intron_core::provider::{Provider, ProviderRequest};
@@ -167,6 +168,11 @@ impl Worker {
         }
         tracing::info!("worker: register eval");
         register_eval(&tools, scheme.clone());
+        tracing::info!("worker: load plugins");
+        for (path, error) in scheme.load_plugins().await {
+            tracing::warn!(path = %path.display(), %error, "plugin file failed");
+        }
+        scheme.run_plugins().await;
 
         tracing::info!("worker: provider");
         let provider_registry = ProviderRegistry::new();
@@ -197,7 +203,7 @@ impl Worker {
 
         tracing::info!("worker: broadcast");
         let (events, _) = broadcast::channel(512);
-        Ok(Self {
+        let worker = Self {
             inner: Arc::new(Inner {
                 session: Arc::new(Mutex::new(session)),
                 session_index,
@@ -220,7 +226,21 @@ impl Worker {
                 follow_up: Arc::new(Mutex::new(Vec::new())),
                 reads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             }),
-        })
+        };
+        // Plugins observe the same event stream as the TUI, on a task of their
+        // own: a slow event procedure must not delay a turn or the keyboard.
+        worker
+            .inner
+            .scheme
+            .host
+            .set_generator(Arc::new(WorkerGenerator {
+                worker: worker.clone(),
+            }));
+        intron_scheme::plugin::run_event_loop(
+            worker.inner.scheme.clone(),
+            worker.inner.events.subscribe(),
+        );
+        Ok(worker)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -486,6 +506,24 @@ impl Worker {
         Ok(selection)
     }
 
+    /// One-shot text generation for plugins. Like OpenCode's `generate.text`,
+    /// it uses the provider and credentials already configured, creates no
+    /// session, and appends nothing to the conversation.
+    pub async fn generate_text(&self, prompt: &str, model: Option<&str>) -> Result<String> {
+        let provider = self
+            .inner
+            .provider
+            .read()
+            .map_err(|_| Error::message("provider poisoned"))?
+            .clone();
+        let model = model.map(str::to_string).unwrap_or_else(|| self.model());
+        let request = generate_request(&model, &self.session_id(), prompt);
+        let future = intron_core::plugin::collect_text(provider.as_ref(), request);
+        tokio::time::timeout(std::time::Duration::from_secs(60), future)
+            .await
+            .map_err(|_| Error::message("plugin generation timed out after 60 s"))?
+    }
+
     /// List the current provider's models and mark the selected one. The TUI
     /// model picker will render this; it is not a transcript listing.
     pub async fn list_models(&self) -> Result<Vec<ModelChoice>> {
@@ -590,6 +628,18 @@ impl Worker {
             .read()
             .map(|skills| skills.clone())
             .unwrap_or_default()
+    }
+}
+
+/// The provider-backed [`TextGenerator`] a plugin sees.
+struct WorkerGenerator {
+    worker: Worker,
+}
+
+#[async_trait::async_trait]
+impl TextGenerator for WorkerGenerator {
+    async fn generate_text(&self, prompt: &str, model: Option<&str>) -> Result<String> {
+        self.worker.generate_text(prompt, model).await
     }
 }
 

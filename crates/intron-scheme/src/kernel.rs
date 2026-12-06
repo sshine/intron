@@ -29,6 +29,10 @@ pub const PRELUDE: &str = r#"
   (syntax-rules ()
     ((_ name summary body ...)
      (register-command! name summary (lambda (args) body ...)))))
+(define-syntax define-plugin
+  (syntax-rules ()
+    ((_ id description body ...)
+     (register-plugin! id description (lambda (context) body ...)))))
 "#;
 
 #[derive(Debug, Clone)]
@@ -237,6 +241,8 @@ impl SchemeKernel {
                 self.ok(keys.join("\n"))
             }
             "hooks" => self.ok(self.host.hook_names().join("\n")),
+            "plugins" => self.ok(self.plugin_lines()),
+            "plugins-reload" => self.comma_plugins_reload().await,
             "settings" | "set" => self.comma_set(rest).await,
             "r" => self.comma_reload(rest).await,
             "swap" => self.comma_swap().await,
@@ -345,6 +351,43 @@ impl SchemeKernel {
         }
     }
 
+    fn plugin_lines(&self) -> String {
+        let plugins = self.plugin_listing();
+        if plugins.is_empty() {
+            return "no plugins loaded; put .scm files in ~/.config/intron/plugins".to_string();
+        }
+        plugins
+            .iter()
+            .map(|plugin| {
+                let state = match (&plugin.error, plugin.loaded) {
+                    (Some(error), _) => format!("failed: {error}"),
+                    (None, true) => "loaded".to_string(),
+                    (None, false) => "declared".to_string(),
+                };
+                format!("{} — {} ({state})", plugin.id, plugin.description)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn comma_plugins_reload(&self) -> ReplResult {
+        let errors = self.reload_plugins().await;
+        let loaded = self.plugin_listing().len();
+        if errors.is_empty() {
+            self.ok(format!("reloaded {loaded} plugin(s)"))
+        } else {
+            self.fail(format!(
+                "reloaded {loaded} plugin(s), {} file(s) failed: {}",
+                errors.len(),
+                errors
+                    .iter()
+                    .map(|(path, error)| format!("{}: {error}", path.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        }
+    }
+
     async fn comma_reload(&self, rest: &str) -> ReplResult {
         let path = rest.trim().trim_matches('(').trim_matches(')').trim();
         if path.is_empty() {
@@ -382,6 +425,8 @@ impl SchemeKernel {
             ",tools                list registered tools",
             ",keys                 list registered keys",
             ",hooks                list registered hooks",
+            ",plugins              list Scheme plugins",
+            ",plugins-reload       re-read and re-run the plugin directory",
             ",settings             show settings",
             ",set KEY VALUE        change a setting",
             ",r PATH               re-evaluate a Scheme source file",
@@ -533,15 +578,15 @@ impl SchemeKernel {
     /// Run a Scheme-registered slash command. Returns `None` when no command
     /// with that name exists.
     pub async fn run_command(&self, name: &str, argument: &str) -> Option<Result<String>> {
-        let procedure = {
+        let (plugin, procedure) = {
             let commands = self.host.commands.read().ok()?;
             commands
                 .iter()
                 .find(|entry| entry.name == name)
-                .map(|entry| entry.procedure.clone())
+                .map(|entry| (entry.plugin.clone(), entry.procedure.clone()))
         }?;
         match self
-            .call(&procedure, &[Value::from(argument.to_string())])
+            .call_as(&plugin, &procedure, &[Value::from(argument.to_string())])
             .await
         {
             Ok(values) => Some(Ok(render_values(&values))),
@@ -551,13 +596,13 @@ impl SchemeKernel {
 
     /// Run a Scheme key binding. Returns `None` when the key is unbound.
     pub async fn run_key(&self, key: &str) -> Option<Result<String>> {
-        let procedure = {
+        let (plugin, procedure) = {
             let keys = self.host.keys.read().ok()?;
             keys.iter()
                 .find(|entry| entry.key == key)
-                .map(|entry| entry.procedure.clone())
+                .map(|entry| (entry.plugin.clone(), entry.procedure.clone()))
         }?;
-        match self.call(&procedure, &[]).await {
+        match self.call_as(&plugin, &procedure, &[]).await {
             Ok(values) => Some(Ok(render_values(&values))),
             Err(error) => Some(Err(error)),
         }
@@ -571,12 +616,19 @@ impl SchemeKernel {
             };
             status
                 .iter()
-                .map(|entry| (entry.row, entry.side.clone(), entry.procedure.clone()))
+                .map(|entry| {
+                    (
+                        entry.plugin.clone(),
+                        entry.row,
+                        entry.side.clone(),
+                        entry.procedure.clone(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let mut out = Vec::new();
-        for (row, side, procedure) in entries {
-            match self.call(&procedure, &[]).await {
+        for (plugin, row, side, procedure) in entries {
+            match self.call_as(&plugin, &procedure, &[]).await {
                 Ok(values) => out.push((row, side, render_values(&values))),
                 Err(error) => out.push((row, side, format!("!{error}"))),
             }
@@ -592,12 +644,18 @@ impl SchemeKernel {
             };
             panes
                 .iter()
-                .map(|entry| (entry.name.clone(), entry.procedure.clone()))
+                .map(|entry| {
+                    (
+                        entry.plugin.clone(),
+                        entry.name.clone(),
+                        entry.procedure.clone(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let mut out = Vec::new();
-        for (name, procedure) in entries {
-            let lines = match self.call(&procedure, &[]).await {
+        for (plugin, name, procedure) in entries {
+            let lines = match self.call_as(&plugin, &procedure, &[]).await {
                 Ok(values) => values_to_json(&values)
                     .as_array()
                     .map(|values| {

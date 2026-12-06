@@ -1,0 +1,218 @@
+# Scheme plugins
+
+A plugin is a Scheme file in `~/.config/intron/plugins`. On first boot intron
+creates that directory and seeds [`spinner-blips.scm`](../assets/plugins/spinner-blips.scm),
+which is also the default spinner. Delete or edit it to change the animation.
+
+A plugin is a `.scm` file or a directory with a `plugin.scm`. Files are loaded in
+name order after `init.scm`, so a plugin can use the helpers you already have.
+There is no build step and no restart: `,plugins-reload` tears every plugin
+down, clears its registrations and loads the directory again.
+
+```
+~/.config/intron/
+├── init.scm
+├── plugins.json          # per-plugin options
+└── plugins/
+    ├── spinner-blips.scm # seeded on first boot
+    └── my-plugin.scm
+```
+
+## A plugin
+
+```scheme
+(define-plugin
+  "turn-timer"
+  "A live timer for the current turn"
+  (let ((started #f))
+    (register-event! "run-start"
+      (lambda (event) (set! started (host/millis))))
+    (register-event! "run-end"
+      (lambda (event) #f))
+    (register-slot! "composer" "turn-timer"
+      (lambda ()
+        (if started
+            (string-append "⏱ " (number->string (host/millis)) " ms")
+            "")))
+    (lambda () #f)))  ; teardown
+```
+
+`define-plugin` expands to `(register-plugin! id description (lambda (context) ...))`.
+Setup runs once, receives an alist `((id . "turn-timer") (options . ...))`, and
+returns a teardown procedure or `#f`. The teardown runs on `,plugins-reload`
+and when the user reloads all extensions with `,swap`.
+
+`,plugins` lists what loaded and what failed:
+
+```text
+spinner-blips — A red Knight Rider blip that sweeps three times each way (loaded)
+```
+
+## Capabilities
+
+Everything is registered; adding a capability never means editing a
+dispatcher. The base kernel already provides tools, hooks, commands, keys,
+status segments and panes. Plugins add:
+
+| Registration | Effect |
+|---|---|
+| `(register-event! name proc)` | Observe an agent event. Any number may subscribe; `"*"` observes all. |
+| `(register-slot! region name proc)` | Contribute lines to the `footer` (below the transcript) or `composer` (above the prompt). |
+| `(register-spinner! frames interval-ms)` | Replace the status animation. Frames is a list of strings. |
+| `(spinner-frame-colors! flat-colors)` | Per-cell `#rrggbb` colours for every frame, as one flat list; the cell width comes from the frames. |
+| `(spinner-color! "#ff4d3d")` | The fallback colour for frames without per-cell colours. |
+| `(register-plugin! ...)` | Declare a plugin (usually via `define-plugin`). |
+
+The existing registrations work inside a plugin too, with the plugin recorded
+as their owner so reloads can remove them:
+
+```scheme
+(register-command! "brief" "Summarize the session" (lambda (args) ...))
+(register-key! "C-u" (lambda () (composer/kill-line-start!) #f))
+(register-status! "mode" 2 "left" (lambda () (host/mode)))
+(register-pane! "todo" (lambda () '("todo: 0/0")))
+```
+
+Status rows 1 and 2 are the existing two lines. Slots are sampled every 400 ms,
+so a timer updates a few times a second without a Scheme ticker. `footer` and
+`composer` are capped at six lines each.
+
+## Transcript activity
+
+The TUI groups each assistant turn's thoughts and tool calls into one
+`TurnActivity` from promptui. The collapsed line (`+ 3 commands, 2 thoughts, 1 read`) is clickable; expanding it lists the items, and expanding an item
+shows its output or reasoning. This is the same component the OpenCode plugins
+imitate by hand. Plugins observe the same `message-update`, `tool-start` and
+`tool-end` events that feed it.
+
+## Events
+
+The event names and payloads mirror OpenCode's session events where the
+concepts line up. Every payload is an alist; `(assoc "key" event)` returns a
+pair, or `#f`.
+
+| Name | Payload |
+|---|---|
+| `run-start` | `sessionId` |
+| `turn-start`, `turn-end` | `turn` |
+| `message-start`, `message-end` | `message` (the serialised message) |
+| `message-update` | `messageId`, `update` (`type` is `delta`, `thinkingDelta`, `toolCallStart`, ...) |
+| `tool-start` | `toolCallId`, `name`, `arguments` |
+| `tool-end` | `toolCallId`, `name`, `result`, `durationMs` |
+| `run-end` | `reason`, `turns`, `message`, `outcome` |
+| `limit-reached` | `turns`, `maxTurns`, `message`, `hint`, `outcome` |
+| `agent-end` | — |
+| `error` | `message` |
+
+`outcome` is `succeeded`, `failed` or `interrupted`, matching OpenCode's
+`session.execution.*` result. A turn that ends with `done`, `hook` or
+`terminated` succeeds; `aborted` is interrupted; an error or limit is failed.
+
+Event procedures run on their own ordered task, away from the keyboard and the
+draw loop. A procedure that calls the model can take its time; later events
+wait for it. This is deliberate: a timer and a brief see the same order the
+agent produced.
+
+Streaming `message-update` deltas are coalesced to one dispatch per 100 ms.
+They are an activity signal, not a token feed; a plugin that wants every token
+can read the session file with `session/transcript`. Every structural event
+(`run-start`, `tool-start`, `tool-end`, `run-end`, ...) is unthrottled.
+
+## Composer
+
+A key handler can read the composer and queue edits. The UI applies the edits
+through the same controller a physical key uses, so history, the kill ring and
+the clipboard agree.
+
+| Bridge | Meaning |
+|---|---|
+| `(composer/text)` | The current buffer. |
+| `(composer/cursor)` | `((row . n) (col . n))`. |
+| `(composer/selection)` | The selected text, or `#f`. |
+| `(composer/insert! text)` | Insert at the cursor. |
+| `(composer/set-text! text)` | Replace the buffer. |
+| `(composer/kill-line-start!)` | Cut to the start of the line (kill ring + clipboard). |
+| `(composer/kill-line-end!)` | Cut to the end of the line. |
+| `(composer/yank!)` | Paste the system clipboard, falling back to the kill ring. |
+| `(composer/clear!)` | Clear the buffer. |
+
+`examples/plugins/cut-paste.scm` is the Scheme version of OpenCode's
+`cut-paste`: `C-u`, `C-k` and `C-y`. A Scheme key binding wins over the native
+binding, so the plugin can replace it without a config flag.
+
+## Model, title and transcript
+
+| Bridge | Meaning |
+|---|---|
+| `(host/generate-text prompt [model])` | One stateless request through the configured provider. No session is created and nothing is added to the conversation. `model` is a `provider/model` id; `""` uses the current model. Raises on failure. |
+| `(host/try-generate-text prompt [model])` | The same request, but returns `((ok . #t) (text . "..."))` or `((ok . #f) (error . "..."))` instead of raising. Use this when a pending state has to be cleared. |
+| `(host/terminal-title! text)` | Set the terminal title on the next frame. Control characters are stripped and the text becomes one line. |
+| `(host/notify text)` | Add a system note to the transcript. |
+| `(session/id)` | The current session id. |
+| `(session/transcript max-chars)` | A compact transcript of the current turn: user prompts, assistant prose and one-line tool calls, truncated in the middle when long. |
+| `(session/list)` | All sessions from the index. |
+| `(session/messages id)` | One session's context messages. |
+| `(host/millis)`, `(host/now)` | Wall-clock milliseconds and an ISO timestamp. |
+| `(host/cwd)`, `(host/model)`, `(host/mode)` | The focused root, model and mode. |
+
+Set a model in `plugins.json`. There is no default, so a plugin never spends
+money unless you asked it to:
+
+```json
+{
+  "turn-brief": { "model": "opencode-go/claude-haiku-5-5" },
+  "terminal-title": { "model": "opencode-go/claude-haiku-5-5" }
+}
+```
+
+## State and options
+
+| Bridge | Meaning |
+|---|---|
+| `(plugin/id)` | The plugin whose procedure is running. |
+| `(plugin/option key)` | A value from `plugins.json` for this plugin. |
+| `(plugin/options)` | The whole option object. |
+| `(plugin/storage-get key)` | A persisted JSON value for this plugin, or `#f`. |
+| `(plugin/storage-set! key value)` | Persist a value under `~/.local/state/intron/plugins/<id>.json`. |
+
+`turn-timer.scm` keeps its clock in a lexical variable; `terminal-title.scm`
+keeps the rolling summary in storage, so the thread survives a restart.
+
+## Ports of the OpenCode plugins
+
+The seven plugins in `~/Projects/garden/agency/plugins/authored` map onto this
+surface. The working ports are in [`examples/plugins`](../examples/plugins):
+
+| OpenCode plugin | intron port | Notes |
+|---|---|---|
+| `cut-paste` | `cut-paste.scm` | Same keys. The native binding already exists; the Scheme binding overrides it. |
+| `turn-timer` | `turn-timer.scm` | Per-session turns collapse to the one live session. |
+| `session-activity` | `session-activity.scm` | Tool verbs and `Composing…` from the event stream. |
+| `session-location` | `session-location.scm` | cwd and git branch above the composer; refreshed at run boundaries. |
+| `turn-brief` | `turn-brief.scm` | `run-end` + `session/transcript` + `host/generate-text`; footer slot. |
+| `terminal-title` | `terminal-title.scm` | Rolling summary in plugin storage + `host/terminal-title!`. |
+| `spinner-blips` | `spinner-blips.scm` | The default spinner; seeded into the config dir. |
+| `subagent-meta` | `sessions-overview.scm` | intron has one live session and no subagents yet; the port shows the recent-session table the primitives support. |
+
+The OpenCode plugins sometimes inject nodes into host-owned renderables. intron
+does not expose its widget tree; the equivalent surface is the registered slot,
+status row and panel regions. A port uses a slot where OpenCode walks the
+render tree.
+
+## Limits
+
+- One process has one Scheme image. Plugins are serialized by the interpreter
+  lock; a runaway procedure blocks later plugin work but not the keyboard or
+  the draw loop.
+- Event procedures are awaited in order. A slow model call delays later events
+  (and the status sampler) for that turn.
+- `host/generate-text` has a 60-second timeout and no streaming. It uses the
+  current provider and the model you name.
+- Slots are plain single-style lines. There is no per-cell colour or custom
+  renderable injection.
+- intron has no subagent sessions yet, so `subagent-meta` has no exact
+  equivalent.
+- `,plugins-reload` clears plugin commands, keys, status segments, panes,
+  events and slots. A tool registered by a plugin that has since been removed
+  stays registered until the next process start; registering the same tool name
+  again replaces it.

@@ -12,6 +12,7 @@ pub mod event;
 pub mod hooks;
 pub mod jsonl;
 pub mod message;
+pub mod plugin;
 pub mod project;
 pub mod prompt;
 pub mod provider;

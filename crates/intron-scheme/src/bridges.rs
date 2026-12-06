@@ -313,6 +313,7 @@ pub fn register_command(
         .map_err(|_| Exception::error("commands poisoned"))?;
     commands.retain(|entry| entry.name != name);
     commands.push(CommandEntry {
+        plugin: host.current_plugin_name(),
         name: name.clone(),
         summary,
         procedure,
@@ -333,6 +334,7 @@ pub fn register_key(key: Value, procedure_value: Value) -> Result<Value, Excepti
         .map_err(|_| Exception::error("keys poisoned"))?;
     keys.retain(|entry| entry.key != key);
     keys.push(KeyEntry {
+        plugin: host.current_plugin_name(),
         key: key.clone(),
         procedure,
     });
@@ -358,6 +360,7 @@ pub fn register_status(
         .map_err(|_| Exception::error("status poisoned"))?;
     status.retain(|entry| entry.name != name);
     status.push(StatusEntry {
+        plugin: host.current_plugin_name(),
         name: name.clone(),
         row: row as u8,
         side,
@@ -379,6 +382,7 @@ pub fn register_pane(name: Value, procedure_value: Value) -> Result<Value, Excep
         .map_err(|_| Exception::error("panes poisoned"))?;
     panes.retain(|entry| entry.name != name);
     panes.push(PaneEntry {
+        plugin: host.current_plugin_name(),
         name: name.clone(),
         procedure,
     });

@@ -1,16 +1,37 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use scheme_rs::proc::Procedure;
+use serde_json::Value as Json;
 
+use intron_core::plugin::{
+    ComposerAction, ComposerSnapshot, PluginInfo, SpinnerSpec, TextGenerator,
+};
 use intron_core::provider::ProviderSpec;
 use intron_core::settings::Settings;
 use intron_core::tool::ToolRegistry;
 
 use crate::registry::{CommandEntry, KeyEntry, PaneEntry, PromptEntry, StatusEntry};
 use crate::runtime::SchemeRuntime;
+
+/// A Scheme procedure subscribed to an agent event.
+pub struct EventEntry {
+    pub plugin: String,
+    pub event: String,
+    pub procedure: Procedure,
+}
+
+/// A Scheme procedure contributing lines to a named TUI region.
+pub struct SlotEntry {
+    pub plugin: String,
+    pub name: String,
+    /// `footer` or `composer`. Status segments and panes keep their own
+    /// registries for compatibility.
+    pub region: String,
+    pub procedure: Procedure,
+}
 
 /// Process-global extension state. scheme-rs bridge functions are free
 /// functions, so the host they act on is a single process-wide value. One
@@ -31,6 +52,40 @@ pub struct HostState {
     pub panes: RwLock<Vec<PaneEntry>>,
     pub prompt_sections: RwLock<Vec<PromptEntry>>,
     pub providers: RwLock<Vec<ProviderSpec>>,
+    /// Event subscriptions from Scheme plugins. Hooks are one-per-name and
+    /// shape the agent; events are many-per-name and observe it.
+    pub events: RwLock<Vec<EventEntry>>,
+    /// TUI regions contributed by plugins.
+    pub slots: RwLock<Vec<SlotEntry>>,
+    /// Plugins and their setup/teardown procedures, in file order.
+    pub plugin_setups: RwLock<Vec<(String, Procedure)>>,
+    pub plugin_teardowns: RwLock<HashMap<String, Procedure>>,
+    /// Serializes plugin-scoped Scheme calls so `current_plugin` cannot leak
+    /// between two tasks. Taken before the interpreter lock, never the other
+    /// way around.
+    pub plugin_scope: tokio::sync::Mutex<()>,
+    /// The active plugin, used by `plugin/...` bridges. scheme-rs is one
+    /// interpreter serialized by the runtime lock, so a process-global
+    /// "current plugin" is unambiguous while `plugin_scope` is held.
+    pub current_plugin: RwLock<Option<String>>,
+    /// `plugins.json`: `{ "plugin-id": { ...options... } }`.
+    pub plugin_options: RwLock<Json>,
+    /// Per-plugin persisted state, cached and written on demand.
+    pub plugin_state: Mutex<HashMap<String, Json>>,
+    /// The loaded plugin list, for `/plugins`.
+    pub plugins: RwLock<Vec<PluginInfo>>,
+    pub spinner: RwLock<SpinnerSpec>,
+    pub composer: RwLock<ComposerSnapshot>,
+    pub composer_actions: Mutex<Vec<ComposerAction>>,
+    /// Notices a plugin wants in the transcript, drained by the UI.
+    pub notes: Mutex<Vec<String>>,
+    /// A terminal title a plugin asked for, applied by the UI on the next frame.
+    pub terminal_title: Mutex<Option<String>>,
+    pub generator: RwLock<Option<Arc<dyn TextGenerator>>>,
+    /// The last time a streaming delta was delivered to plugins. Deltas can
+    /// arrive thousands of times a second; a plugin that wants every token can
+    /// read the session instead.
+    pub last_delta: AtomicU64,
     generation: AtomicU64,
 }
 
@@ -61,8 +116,70 @@ impl HostState {
             panes: RwLock::new(Vec::new()),
             prompt_sections: RwLock::new(Vec::new()),
             providers: RwLock::new(Vec::new()),
+            events: RwLock::new(Vec::new()),
+            slots: RwLock::new(Vec::new()),
+            plugin_setups: RwLock::new(Vec::new()),
+            plugin_teardowns: RwLock::new(HashMap::new()),
+            plugin_scope: tokio::sync::Mutex::new(()),
+            current_plugin: RwLock::new(None),
+            plugin_options: RwLock::new(
+                intron_core::config::read_json(&intron_core::config::plugin_options_file())
+                    .unwrap_or(Json::Null),
+            ),
+            plugin_state: Mutex::new(HashMap::new()),
+            plugins: RwLock::new(Vec::new()),
+            spinner: RwLock::new(SpinnerSpec::default()),
+            composer: RwLock::new(ComposerSnapshot::default()),
+            composer_actions: Mutex::new(Vec::new()),
+            notes: Mutex::new(Vec::new()),
+            terminal_title: Mutex::new(None),
+            generator: RwLock::new(None),
+            last_delta: AtomicU64::new(0),
             generation: AtomicU64::new(0),
         }
+    }
+
+    pub fn current_plugin(&self) -> Option<String> {
+        self.current_plugin.read().ok().and_then(|id| id.clone())
+    }
+
+    /// The owner recorded on a registration. `init.scm` registrations are
+    /// owned by `init` and survive a plugin reload.
+    pub fn current_plugin_name(&self) -> String {
+        self.current_plugin().unwrap_or_else(|| "init".to_string())
+    }
+
+    pub fn set_generator(&self, generator: Arc<dyn TextGenerator>) {
+        if let Ok(mut slot) = self.generator.write() {
+            *slot = Some(generator);
+        }
+    }
+
+    pub fn take_notes(&self) -> Vec<String> {
+        self.notes
+            .lock()
+            .map(|mut notes| std::mem::take(&mut *notes))
+            .unwrap_or_default()
+    }
+
+    pub fn take_terminal_title(&self) -> Option<String> {
+        self.terminal_title
+            .lock()
+            .ok()
+            .and_then(|mut title| title.take())
+    }
+
+    pub fn set_composer(&self, snapshot: ComposerSnapshot) {
+        if let Ok(mut composer) = self.composer.write() {
+            *composer = snapshot;
+        }
+    }
+
+    pub fn take_composer_actions(&self) -> Vec<ComposerAction> {
+        self.composer_actions
+            .lock()
+            .map(|mut actions| std::mem::take(&mut *actions))
+            .unwrap_or_default()
     }
 
     pub fn bump(&self) -> u64 {
