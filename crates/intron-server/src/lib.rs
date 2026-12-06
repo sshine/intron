@@ -3,10 +3,11 @@
 //! The Unix socket server and the TUI are both thin clients over this type.
 
 pub mod serve;
+pub mod subagent;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -96,6 +97,9 @@ struct Inner {
     context_window: RwLock<Option<u64>>,
     /// The provider's model metadata, including reasoning-effort levels.
     model_metadata: RwLock<Vec<ModelChoice>>,
+    /// The background child manager. It is installed after `Inner` exists
+    /// because it holds a weak reference back to this struct.
+    subagents: OnceLock<Arc<subagent::SubagentManager>>,
 }
 
 impl Worker {
@@ -234,8 +238,16 @@ impl Worker {
                 reads: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 context_window: RwLock::new(None),
                 model_metadata: RwLock::new(Vec::new()),
+                subagents: OnceLock::new(),
             }),
         };
+        // The manager needs a weak edge back to the worker: installing it after
+        // `Inner` exists avoids an `Arc` cycle and keeps a child from pinning a
+        // dead parent.
+        let manager = Arc::new(subagent::SubagentManager::new(Arc::downgrade(
+            &worker.inner,
+        )));
+        let _ = worker.inner.subagents.set(manager);
         // Plugins observe the same event stream as the TUI, on a task of their
         // own: a slow event procedure must not delay a turn or the keyboard.
         worker
@@ -313,6 +325,11 @@ impl Worker {
 
     pub fn abort(&self) {
         self.inner.abort.store(true, Ordering::Relaxed);
+        // Cancelling the parent's tree is the only sensible policy: a result
+        // from a child the user just aborted must not start a fresh parent run.
+        if let Some(manager) = self.inner.subagents.get() {
+            manager.cancel_tree(&self.session_id());
+        }
     }
 
     /// The context a tool invocation gets: the focused project root, never the
@@ -326,6 +343,13 @@ impl Worker {
             abort: self.inner.abort.clone(),
             reads: self.inner.reads.clone(),
             cwd_override: Some(self.inner.runtime.cwd_override()),
+            subagents: self
+                .inner
+                .subagents
+                .get()
+                .map(|manager| manager.clone() as Arc<dyn intron_core::subagent::SubagentHost>),
+            subagent_depth: 0,
+            agent_id: self.session_id(),
         }
     }
 
@@ -380,6 +404,17 @@ impl Worker {
     }
 
     pub async fn prompt(&self, text: String) -> Result<PromptResult> {
+        let title = text.clone();
+        self.run_user(Message::user(text), Some(title)).await
+    }
+
+    /// Deliver a synthetic background result and run the parent. The message is
+    /// appended once and its title is not rewritten: an envelope is not a user
+    /// prompt. If the parent is busy, it joins the existing steering queue,
+    /// which already appends on consumption, so it is not duplicated. If the
+    /// busy run finishes before it drains that queue, [`drain_steering`] starts
+    /// the run the envelope needs instead of losing it.
+    pub async fn deliver_background(&self, text: String) -> Result<PromptResult> {
         if self
             .inner
             .busy
@@ -392,36 +427,102 @@ impl Worker {
             return Ok(PromptResult::Queued);
         }
         self.inner.abort.store(false, Ordering::Relaxed);
-        // Everything the model's `eval` tool registers belongs to this run and
-        // is removed when it ends, including on an error or an abort.
         self.inner.scheme.begin_turn();
-        let outcome = self.run(text).await;
+        let outcome = self.run(Some(Message::user(text)), None).await;
         self.inner.scheme.end_turn().await;
         self.inner.busy.store(false, Ordering::Relaxed);
+        self.drain_steering().await;
         outcome.map(|outcome| PromptResult::Ran(Box::new(outcome)))
     }
 
-    async fn run(&self, text: String) -> Result<RunOutcome> {
-        tracing::info!("worker: run start");
-        let user = Message::user(text.clone());
+    async fn run_user(&self, user: Message, title: Option<String>) -> Result<PromptResult> {
+        if self
+            .inner
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
         {
-            let mut session = self
-                .inner
-                .session
-                .lock()
-                .map_err(|_| Error::message("session poisoned"))?;
-            session.append_message(user.clone())?;
+            if let Ok(mut queue) = self.inner.steering.lock() {
+                queue.push(user);
+            }
+            return Ok(PromptResult::Queued);
         }
-        {
-            let mut index = self
-                .inner
-                .session_index
-                .lock()
-                .map_err(|_| Error::message("session index poisoned"))?;
-            index.touch(&self.session_id(), Some(&text));
-            let _ = index.save();
-        }
+        self.inner.abort.store(false, Ordering::Relaxed);
+        // Everything the model's `eval` tool registers belongs to this run and
+        // is removed when it ends, including on an error or an abort.
+        self.inner.scheme.begin_turn();
+        let outcome = self.run(Some(user), title.as_deref()).await;
+        self.inner.scheme.end_turn().await;
+        self.inner.busy.store(false, Ordering::Relaxed);
+        self.drain_steering().await;
+        outcome.map(|outcome| PromptResult::Ran(Box::new(outcome)))
+    }
 
+    /// Run whatever arrived after the agent's last steering check. A run owns
+    /// the queue while it is active; only the transition from busy to idle may
+    /// claim these leftovers. Appending happens here, exactly once, so a
+    /// background result cannot be silently dropped at the end of a run.
+    async fn drain_steering(&self) {
+        loop {
+            let messages = match self.inner.steering.lock() {
+                Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+                _ => return,
+            };
+            if self
+                .inner
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                // Another run already owns the queue and will consume it.
+                if let Ok(mut queue) = self.inner.steering.lock() {
+                    let mut restored = messages;
+                    restored.append(&mut *queue);
+                    *queue = restored;
+                }
+                return;
+            }
+            self.inner.abort.store(false, Ordering::Relaxed);
+            self.inner.scheme.begin_turn();
+            for message in &messages {
+                if let Ok(mut session) = self.inner.session.lock() {
+                    let _ = session.append_message(message.clone());
+                }
+            }
+            if let Ok(mut index) = self.inner.session_index.lock() {
+                index.touch(&self.session_id(), None);
+                let _ = index.save();
+            }
+            let outcome = self.run(None, None).await;
+            self.inner.scheme.end_turn().await;
+            self.inner.busy.store(false, Ordering::Relaxed);
+            if let Err(error) = outcome {
+                tracing::warn!(%error, "a queued steering run failed");
+            }
+        }
+    }
+
+    async fn run(&self, user: Option<Message>, title: Option<&str>) -> Result<RunOutcome> {
+        tracing::info!("worker: run start");
+        if let Some(user) = user {
+            {
+                let mut session = self
+                    .inner
+                    .session
+                    .lock()
+                    .map_err(|_| Error::message("session poisoned"))?;
+                session.append_message(user)?;
+            }
+            if let Some(title) = title {
+                let mut index = self
+                    .inner
+                    .session_index
+                    .lock()
+                    .map_err(|_| Error::message("session index poisoned"))?;
+                index.touch(&self.session_id(), Some(title));
+                let _ = index.save();
+            }
+        }
         let messages = self
             .inner
             .session
@@ -899,6 +1000,12 @@ impl Worker {
             "sessionFile": self.session_file().map(|path| path.display().to_string()),
             "cwd": self.inner.cwd.display().to_string(),
             "projectId": self.inner.project_id,
+            "subagentsRunning": self
+                .inner
+                .subagents
+                .get()
+                .map(|manager| manager.running())
+                .unwrap_or(0),
             "tableStyle": table_style.as_str(),
             "contextWindow": self.context_window(),
             "tools": self.inner.tools.names(),
@@ -941,6 +1048,16 @@ impl Worker {
 
     pub fn tools(&self) -> ToolRegistry {
         self.inner.tools.clone()
+    }
+
+    /// Install an already-built provider. The CLI's `build_provider` is the
+    /// normal path; tests use this to supply a deterministic, session-aware
+    /// provider without a CLI flag.
+    pub fn install_provider(&self, provider: Arc<dyn Provider>) {
+        self.inner.provider_registry.register(provider.clone());
+        if let Ok(mut slot) = self.inner.provider.write() {
+            *slot = provider;
+        }
     }
 
     pub fn skills(&self) -> SkillSet {

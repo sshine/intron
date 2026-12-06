@@ -69,10 +69,12 @@ fetches; see the [Tavily privacy policy](https://tavily.com/privacy).
   stop reasons and errors.
 - Agent loop with the two safety rules: a `length` stop runs no tool calls, and
   a batch ends the run only if every call asked to terminate.
-- `read`, `write`, `edit`, `bash`, `websearch`, `eval`, `skill_*`, `project_*`
-  and `session_*`; read-before-write; focused-project paths without chdir.
-  `websearch` uses Tavily and resolves `TAVILY_API_KEY` from the environment or
-  the system keyring.
+- `read`, `write`, `edit`, `bash`, `websearch`, `subagent`, `eval`, `skill_*`,
+  `project_*` and `session_*`; read-before-write; focused-project paths without
+  chdir. `websearch` uses Tavily and resolves `TAVILY_API_KEY` from the
+  environment or the system keyring. `subagent` starts a background child and
+  returns immediately; its answer arrives later as a `<background-result>`
+  message.
 - JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
   and `recap` entries; attach, serve and restart supervision.
 - promptui TUI with an OpenCode-style transparent layout: airy margins, a panel
@@ -340,6 +342,45 @@ line. `/effort` with no argument opens the same list for the current model;
 
 ![quit confirmation](docs/screenshot-quit.png)
 
+## Subagents
+
+`subagent` is a normal tool with an asynchronous contract. It creates a child
+session (a child index entry and a `SessionHeader` with `parentId`, `agent` and
+`description`), starts the child on a background task, and returns before the
+child has finished. The result is not the tool response. When the child goes
+idle, the parent session receives a synthetic user message:
+
+```text
+<background-result kind="subagent" sessionID="intr_…" state="completed" description="review parser">
+The child's final text.
+</background-result>
+```
+
+`state` is `completed` or `error`; a child that produced no prose reports
+`Subagent completed without a text response.` The parent then runs again and
+answers the result. If the parent was already busy, the envelope joins the
+steering queue and is appended exactly once when the parent drains it. The UI
+shows a compact `subagent started/completed/failed` line instead of a fake user
+bubble.
+
+The child starts with the parent's model and reasoning effort, plus a fresh
+message context and a prompt section naming the child and its task. Passing
+`model` overrides the model and resolves its advertised effort. `sessionID`
+continues an existing direct child and rejects a session that does not belong to
+the current parent. The child gets the same tools as its parent, minus
+`subagent` at the depth limit.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `subagentDepth` / `subagent-depth` (`maxDepth` is an alias) | `1` | Generations of nesting. The root is depth 0; a child at `subagentDepth` has no `subagent` tool. |
+| `subagentConcurrency` / `subagent-concurrency` | `4` | Children allowed to run at once. Extra spawns queue; every tool call still returns immediately. |
+
+Aborting the parent cancels its running child tree: each child records
+`run_end: aborted` and is marked cancelled instead of starting a new parent run.
+Child sessions appear in the session index for a future overview. Deferred: the
+agent overview and focus UI, recovery of interrupted children after a restart,
+and a shared rate-limit governor across parent and children.
+
 ## Persisted settings
 
 `/model`, `/provider`, `/model NAME`, `/model NAME EFFORT` and `/effort LEVEL`
@@ -372,7 +413,10 @@ settings, so both forms work and both persist:
 
 `modelEffort` is a map from full model id to level, written by `/effort` and
 `/model NAME EFFORT`. It is readable as a setting too; the keyboard commands
-are the supported way to write it.
+are the supported way to write it. `subagentDepth` and `subagentConcurrency`
+are persisted as counts; `,set subagentDepth 2` and
+`,set subagentConcurrency 1` take effect for the next spawn. A count may be
+written as an exact Scheme integer, which reaches JSON as `2.0`.
 
 Values are `#rrggbb` or `#rgb` and are validated on write. A live change rebuilds
 the theme: the composer, popups, status and the reply that is currently

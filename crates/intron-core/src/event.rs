@@ -87,4 +87,13 @@ pub enum AgentEvent {
     Error {
         message: String,
     },
+    /// A background child changed state. The parent transcript shows a compact
+    /// line instead of a fake user message.
+    Subagent {
+        session_id: String,
+        parent_session_id: String,
+        description: String,
+        /// `started`, `completed`, `cancelled` or `error`.
+        state: String,
+    },
 }

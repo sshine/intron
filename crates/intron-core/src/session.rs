@@ -20,6 +20,16 @@ pub struct SessionHeader {
     pub cwd: String,
     #[serde(rename = "providerSessionId")]
     pub provider_session_id: String,
+    /// The session that spawned this one. This is a child-session link, not
+    /// the message-tree `Entry.parent_id` used for forking.
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The subagent profile this session was started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The short label the parent gave this child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn session_kind() -> String {
@@ -36,7 +46,26 @@ impl SessionHeader {
             provider_session_id: id.clone(),
             id,
             cwd: cwd.into(),
+            parent_id: None,
+            agent: None,
+            description: None,
         }
+    }
+
+    /// A header for a child session. The parent link lives here, never in the
+    /// message tree.
+    pub fn child(
+        id: impl Into<String>,
+        cwd: impl Into<String>,
+        parent_id: impl Into<String>,
+        agent: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        let mut header = Self::new(id, cwd);
+        header.parent_id = Some(parent_id.into());
+        header.agent = Some(agent.into());
+        header.description = Some(description.into());
+        header
     }
 }
 
@@ -158,6 +187,27 @@ impl Session {
         id: impl Into<String>,
         cwd: impl Into<String>,
     ) -> Result<Self> {
+        Self::create_with_header(path, SessionHeader::new(id, cwd))
+    }
+
+    /// Create a child session file. Its header records the parent link, the
+    /// agent profile and the short description; the message tree still starts
+    /// empty.
+    pub fn create_child(
+        path: impl Into<PathBuf>,
+        id: impl Into<String>,
+        cwd: impl Into<String>,
+        parent_id: impl Into<String>,
+        agent: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Result<Self> {
+        Self::create_with_header(
+            path,
+            SessionHeader::child(id, cwd, parent_id, agent, description),
+        )
+    }
+
+    fn create_with_header(path: impl Into<PathBuf>, header: SessionHeader) -> Result<Self> {
         let path = path.into();
         if path.exists() {
             return Err(Error::message(format!(
@@ -168,7 +218,8 @@ impl Session {
         if let Some(parent) = path.parent() {
             crate::config::ensure_dir(parent)?;
         }
-        let mut session = Self::new(id, cwd);
+        let mut session = Self::new(header.id.clone(), header.cwd.clone());
+        session.header = header;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)

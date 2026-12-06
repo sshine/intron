@@ -1,5 +1,5 @@
 use intron_core::message::Message;
-use intron_core::session::Session;
+use intron_core::session::{Session, SessionHeader};
 
 #[test]
 fn append_fork_and_reopen_a_session_tree() {
@@ -30,4 +30,49 @@ fn append_fork_and_reopen_a_session_tree() {
         entries.last().map(|entry| entry.id.as_str()),
         Some(branch.id.as_str())
     );
+}
+
+#[test]
+fn a_child_session_records_its_parent_agent_and_description() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("child.jsonl");
+    let session = Session::create_child(
+        &path,
+        "child-1",
+        "/tmp",
+        "parent-1",
+        "general",
+        "review parser",
+    )
+    .expect("create child");
+    assert_eq!(session.header.parent_id.as_deref(), Some("parent-1"));
+    assert_eq!(session.header.agent.as_deref(), Some("general"));
+    assert_eq!(session.header.description.as_deref(), Some("review parser"));
+
+    let reopened = Session::open(&path).expect("reopen");
+    assert_eq!(reopened.header.parent_id.as_deref(), Some("parent-1"));
+    assert_eq!(reopened.header.agent.as_deref(), Some("general"));
+    assert_eq!(
+        reopened.header.description.as_deref(),
+        Some("review parser")
+    );
+}
+
+#[test]
+fn a_session_header_without_child_metadata_still_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("old.jsonl");
+    // The shape written before parentId, agent and description existed.
+    std::fs::write(
+        &path,
+        r#"{"type":"session","version":1,"id":"old","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","providerSessionId":"old"}
+"#,
+    )
+    .expect("write old header");
+    let session = Session::open(&path).expect("old session loads");
+    let header: &SessionHeader = &session.header;
+    assert_eq!(header.id, "old");
+    assert!(header.parent_id.is_none());
+    assert!(header.agent.is_none());
+    assert!(header.description.is_none());
 }

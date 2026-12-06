@@ -82,6 +82,30 @@ enum ArgumentKind {
     Efforts,
 }
 
+/// Compact lifecycle notes for background children. A replayed event for the
+/// same child and state must not add a second transcript line.
+#[derive(Default)]
+struct SubagentNotes {
+    states: HashMap<String, String>,
+}
+
+impl SubagentNotes {
+    fn note(&mut self, session_id: &str, description: &str, state: &str) -> Option<String> {
+        if self.states.get(session_id).map(String::as_str) == Some(state) {
+            return None;
+        }
+        self.states
+            .insert(session_id.to_string(), state.to_string());
+        let verb = match state {
+            "started" => "started",
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            _ => "failed",
+        };
+        Some(format!("subagent {verb}: {description}"))
+    }
+}
+
 /// The `/model` argument completion. `key` identifies the parsed tokens so a
 /// sync with the same query keeps the highlighted row, while new input resets
 /// the selection to the best match.
@@ -216,6 +240,8 @@ pub struct App {
     last_click: Option<(Instant, CellPos, u8)>,
     /// A transient status-row confirmation such as `Copied 42 chars`.
     flash: Option<(String, Instant)>,
+    /// The last lifecycle state noted per background child.
+    subagent_notes: SubagentNotes,
 }
 
 impl App {
@@ -334,6 +360,7 @@ impl App {
             selection: SelectionState::default(),
             last_click: None,
             flash: None,
+            subagent_notes: SubagentNotes::default(),
         };
         // Warm the model cache so `/model hai` can rank as soon as the first
         // key arrives. This never blocks the first frame.
@@ -2597,6 +2624,20 @@ impl App {
                 self.current_activity = None;
                 self.note(format!("error: {message}"));
             }
+            AgentEvent::Subagent {
+                session_id,
+                description,
+                state,
+                ..
+            } => {
+                // A child runs beside the parent transcript. Show one compact
+                // line and leave `busy` to the parent's own runs; a background
+                // result starts an ordinary parent response. A replayed event
+                // for the same state is not a second transition.
+                if let Some(note) = self.subagent_notes.note(&session_id, &description, &state) {
+                    self.note(note);
+                }
+            }
         }
     }
 
@@ -4371,5 +4412,31 @@ mod tests {
         // The model argument popup shares the same worker: its scheme host is
         // process-wide, and a second worker in this test binary would fail.
         model_argument_scenarios(worker).await;
+    }
+
+    #[test]
+    fn a_subagent_note_is_emitted_once_per_state_transition() {
+        let mut notes = SubagentNotes::default();
+        assert_eq!(
+            notes.note("child-1", "review parser", "started").as_deref(),
+            Some("subagent started: review parser")
+        );
+        // A replayed event for the same state is not a transition.
+        assert_eq!(notes.note("child-1", "review parser", "started"), None);
+        assert_eq!(
+            notes
+                .note("child-1", "review parser", "completed")
+                .as_deref(),
+            Some("subagent completed: review parser")
+        );
+        assert_eq!(notes.note("child-1", "review parser", "completed"), None);
+        assert_eq!(
+            notes.note("child-2", "write tests", "error").as_deref(),
+            Some("subagent failed: write tests")
+        );
+        assert_eq!(
+            notes.note("child-3", "probe", "cancelled").as_deref(),
+            Some("subagent cancelled: probe")
+        );
     }
 }
