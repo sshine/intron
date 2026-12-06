@@ -469,17 +469,12 @@ pub fn register_spinner(frames: Value, interval_ms: Value) -> Result<Value, Exce
         .as_f64()
         .unwrap_or(120.0)
         .max(16.0) as u64;
-    let mut spec = SpinnerSpec {
-        frames,
-        interval_ms,
-        color: None,
-        frame_colors: Vec::new(),
-    };
-    if let Ok(current) = host.spinner.read()
-        && spec.color.is_none()
-    {
-        spec.color = current.color.clone();
-    }
+    let previous = host
+        .spinner
+        .read()
+        .map(|spinner| spinner.clone())
+        .unwrap_or_default();
+    let spec = merge_spinner(&previous, frames, interval_ms);
     *host
         .spinner
         .write()
@@ -498,6 +493,26 @@ pub fn register_spinner(frames: Value, interval_ms: Value) -> Result<Value, Exce
 ///
 /// A flat list avoids the JSON object/array ambiguity in `value_to_json`: a
 /// list of lists would be read as an association list.
+/// A two-argument `register-spinner!` from an older plugin keeps the colours
+/// of a frame set it reproduces exactly.
+///
+/// The default blip plugin was seeded before per-cell colours existed. Without
+/// this merge, restarting with that file would replace the gradient with one
+/// flat colour; a custom frame set still starts with a clean slate.
+fn merge_spinner(previous: &SpinnerSpec, frames: Vec<String>, interval_ms: u64) -> SpinnerSpec {
+    let frame_colors = if previous.frames == frames {
+        previous.frame_colors.clone()
+    } else {
+        Vec::new()
+    };
+    SpinnerSpec {
+        frames,
+        interval_ms,
+        color: previous.color.clone(),
+        frame_colors,
+    }
+}
+
 #[bridge(name = "spinner-frame-colors!", lib = "(intron host)")]
 pub fn spinner_frame_colors(frames: Value) -> Result<Value, Exception> {
     let host = require_host()?;
@@ -932,4 +947,27 @@ pub fn session_messages(session_id: Value) -> Result<Value, Exception> {
         .map(|message| serde_json::to_value(message).unwrap_or(Json::Null))
         .collect();
     Ok(json_to_value(&Json::Array(messages)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_spinner;
+    use intron_core::plugin::SpinnerSpec;
+
+    #[test]
+    fn re_registering_the_same_frames_keeps_their_colours() {
+        let previous = SpinnerSpec::default();
+        let merged = merge_spinner(&previous, previous.frames.clone(), 80);
+        assert_eq!(merged.frame_colors, previous.frame_colors);
+        assert_eq!(merged.color, previous.color);
+        assert_eq!(merged.interval_ms, 80);
+    }
+
+    #[test]
+    fn a_different_frame_set_starts_without_colours() {
+        let previous = SpinnerSpec::default();
+        let merged = merge_spinner(&previous, vec!["A".to_string()], 40);
+        assert!(merged.frame_colors.is_empty());
+        assert_eq!(merged.interval_ms, 40);
+    }
 }
