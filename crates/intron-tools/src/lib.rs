@@ -2,6 +2,7 @@
 //! lives; everything here is filesystem, process or network work.
 
 pub mod runtime;
+pub mod subagent;
 pub mod websearch;
 
 use std::path::{Path, PathBuf};
@@ -453,6 +454,7 @@ pub fn register_defaults(registry: &ToolRegistry, cwd: &Path) -> SkillTools {
     registry.register(Arc::new(WriteTool));
     registry.register(Arc::new(EditTool));
     registry.register(Arc::new(BashTool));
+    registry.register(Arc::new(subagent::SubagentTool));
     registry.register(Arc::new(websearch::WebSearchTool));
     let state = SkillTools {
         skills: Arc::new(std::sync::RwLock::new(SkillSet::discover(cwd))),

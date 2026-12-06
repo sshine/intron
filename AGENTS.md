@@ -94,6 +94,54 @@ editing a dispatcher.
   first, then score, then catalog order. The UI builds its popup from the cached
   `ModelChoice` list; do not block a key on a fresh `/models` request.
 
+## Background subagents
+
+- `subagent` is asynchronous by contract. It creates a child session and starts
+  a background task; it never awaits the child and never returns the child's
+  answer. The parent receives a synthetic user message
+  `<background-result kind="subagent" sessionID="…" state="completed|error" description="…">…</background-result>` when the child goes idle. Do not
+  sleep, poll, or make the tool wait in tests.
+- A child session is linked by `SessionHeader.parent_id` and
+  `SessionInfo.parent_id` (`parentId`), not by `Entry.parent_id`, which belongs
+  to the message tree and forking. `agent` and `description` are metadata with
+  serde defaults; an old header or index loads unchanged.
+- The manager holds `Weak<Inner>` and `Inner` owns `Arc<SubagentManager>`.
+  Do not replace the weak edge with a strong one: it would form a cycle and a
+  child would pin its dead parent.
+- Delivery goes through the parent `Worker` when the parent is the root, and
+  through a per-session delivery lock for a nested parent. If the parent is
+  busy, the envelope joins the existing steering queue; every run ends by
+  draining leftover steering so a result cannot be lost at the finishing edge.
+  Append the envelope exactly once.
+- Depth comes from `ToolContext.subagent_depth` (root 0). At
+  `Settings.subagent_depth` the child registry is
+  `parent_tools.without(&["subagent"])`; the tool also rejects a spawn at the
+  limit with an actionable message. `Settings.subagent_concurrency` bounds
+  running children through a dynamic limiter; spawns beyond it queue.
+- The child inherits the parent's model and effective effort; an explicit
+  `model` resolves its advertised effort from cached metadata. The child prompt
+  is the parent prompt plus a `subagent` section naming the child and task.
+- An explicit parent abort cancels the child tree. Each cancelled child records
+  `run_end: aborted` and is marked cancelled instead of starting a fresh parent
+  run. A child that fails on its own delivers `state="error"`.
+- Scheme registries are process-wide. A child's `Agent(child session id)` scope
+  is cleared when its run ends; turn-scoped eval registrations still use the
+  root host session, which is a known limitation. Do not block the UI or await
+  Scheme from the draw path for subagent events; emit `AgentEvent::Subagent`
+  and let the TUI print one line per state transition.
+- Deferred: an agent overview/focus UI, recovery of interrupted children after
+  restart, and a shared rate-limit governor across parent and children.
+- Mock-test matrix (each test binary owns one Worker; the fake provider is
+  `intron-server/tests/common/mod.rs`). The gates are oneshots and channels, not
+  sleeps: `subagents_contract` proves return-before-completion, exact envelope,
+  parent follow-up, empty text, failure, metadata, model/effort, depth and
+  continue/reject; `subagents_busy` proves steering delivery exactly once;
+  `subagents_concurrency` proves queueing with a released permit;
+  `subagents_cancel` proves the abort tree and `run_end: aborted`;
+  `subagents_depth` proves one nested generation and the no-tool boundary. The
+  tool unit tests cover a missing host and the pre-spawn depth check; the UI
+  unit test proves one note per state transition.
+
 ## Plugin rules
 
 - A plugin is a `.scm` file in `~/.config/intron/plugins` (or a directory with

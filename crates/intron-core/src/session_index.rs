@@ -18,6 +18,15 @@ pub struct SessionInfo {
     pub title: String,
     #[serde(rename = "startDirectory")]
     pub start_directory: PathBuf,
+    /// The session that spawned this one, for a child session.
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The subagent profile, when this session is a child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The short label the parent gave this child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// The navigation index, separate from the transcript files.
@@ -56,6 +65,38 @@ impl SessionIndex {
             updated_at: now,
             title: "new session".to_string(),
             start_directory,
+            parent_id: None,
+            agent: None,
+            description: None,
+        };
+        self.sessions.push(info.clone());
+        info
+    }
+
+    /// Add a child session to the index. The parent link is stored alongside
+    /// the title so a later overview can group children without opening every
+    /// transcript.
+    pub fn create_child(
+        &mut self,
+        project_id: impl Into<String>,
+        start_directory: PathBuf,
+        parent_id: impl Into<String>,
+        agent: impl Into<String>,
+        description: impl Into<String>,
+        title: impl Into<String>,
+    ) -> SessionInfo {
+        let id = crate::util::new_session_id();
+        let now = now_iso8601();
+        let info = SessionInfo {
+            id,
+            project_id: project_id.into(),
+            created_at: now.clone(),
+            updated_at: now,
+            title: title.into(),
+            start_directory,
+            parent_id: Some(parent_id.into()),
+            agent: Some(agent.into()),
+            description: Some(description.into()),
         };
         self.sessions.push(info.clone());
         info

@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::subagent::SubagentHost;
+
 /// The declaration the model is shown for one tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -525,17 +527,29 @@ pub struct ToolContext {
     /// A dynamic working directory for project focus. Tools resolve relative
     /// paths through this at invocation time, never through the process cwd.
     pub cwd_override: Option<Arc<dyn Fn() -> PathBuf + Send + Sync>>,
+    /// The background child host, when this process can spawn one.
+    pub subagents: Option<Arc<dyn SubagentHost>>,
+    /// The nesting depth of the agent running this tool. The root is 0; a
+    /// child of the root is 1.
+    pub subagent_depth: u32,
+    /// The agent this context belongs to: the root session id, or the child
+    /// session id for a subagent.
+    pub agent_id: String,
 }
 
 impl ToolContext {
     pub fn new(cwd: impl Into<PathBuf>, session_id: impl Into<String>) -> Self {
+        let session_id = session_id.into();
         Self {
             cwd: cwd.into(),
-            session_id: session_id.into(),
+            session_id: session_id.clone(),
             project_id: "scratchpad".to_string(),
             abort: Arc::new(AtomicBool::new(false)),
             reads: Arc::new(Mutex::new(HashMap::new())),
             cwd_override: None,
+            subagents: None,
+            subagent_depth: 0,
+            agent_id: session_id,
         }
     }
 
@@ -668,6 +682,31 @@ impl ToolRegistry {
             inner.generation += 1;
         }
         removed
+    }
+
+    /// A registry view that shares the same tool instances but omits the named
+    /// tools. Disabled groups and schema diagnostics are copied. The child
+    /// manager uses this to remove `subagent` at the depth limit without
+    /// mutating the parent's registry.
+    pub fn without(&self, names: &[&str]) -> ToolRegistry {
+        let inner = self.inner.read().expect("tool registry poisoned");
+        let tools: Vec<Arc<dyn ToolExecutor>> = inner
+            .tools
+            .iter()
+            .filter(|tool| !names.contains(&tool.spec().name.as_str()))
+            .cloned()
+            .collect();
+        let filtered = RegistryInner {
+            tools,
+            disabled: inner.disabled.clone(),
+            invalid: inner.invalid.clone(),
+            warnings: inner.warnings.clone(),
+            generation: inner.generation,
+        };
+        Self {
+            inner: Arc::new(RwLock::new(filtered)),
+            calls: self.calls.clone(),
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn ToolExecutor>> {
@@ -1012,5 +1051,31 @@ mod tests {
         assert_eq!(invalid[0].0, "bad");
         assert_eq!(invalid[0].1.path(), "required");
         assert!(invalid[0].1.reason.contains("missing"), "{:?}", invalid);
+    }
+
+    #[test]
+    fn without_shares_the_tool_instances_and_keeps_disabled_groups() {
+        let tools = ToolRegistry::new();
+        let read: Arc<dyn ToolExecutor> = Arc::new(Stub {
+            spec: ToolSpec::new("read", "read", empty_parameters()),
+        });
+        let subagent: Arc<dyn ToolExecutor> = Arc::new(Stub {
+            spec: ToolSpec::new("subagent", "spawn", empty_parameters()).group("agents"),
+        });
+        tools.register(read.clone());
+        tools.register(subagent);
+        tools.set_group_enabled("agents", false);
+
+        let filtered = tools.without(&["subagent"]);
+        assert_eq!(filtered.names(), vec!["read".to_string()]);
+        let filtered_read = filtered.get("read").expect("read survives the filter");
+        assert!(Arc::ptr_eq(&filtered_read, &read));
+        assert!(!filtered.group_enabled("agents"));
+        // The parent still has both tools and its own disabled set.
+        assert_eq!(
+            tools.names(),
+            vec!["read".to_string(), "subagent".to_string()]
+        );
+        assert!(!tools.group_enabled("agents"));
     }
 }

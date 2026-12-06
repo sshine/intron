@@ -41,6 +41,30 @@ pub struct Settings {
     /// absent here starts at its advertised default.
     #[serde(rename = "modelEffort", default)]
     pub model_effort: BTreeMap<String, String>,
+    /// How many generations of subagents may nest. The root is depth 0 and may
+    /// spawn when `max_depth >= 1`; a child at `max_depth` gets no `subagent`
+    /// tool. Defaults to one level.
+    #[serde(
+        rename = "subagentDepth",
+        alias = "maxDepth",
+        default = "default_subagent_depth"
+    )]
+    pub subagent_depth: u32,
+    /// How many child agents may run at once. Extra spawns queue; the tool
+    /// still returns immediately. Defaults to four.
+    #[serde(
+        rename = "subagentConcurrency",
+        default = "default_subagent_concurrency"
+    )]
+    pub subagent_concurrency: usize,
+}
+
+fn default_subagent_depth() -> u32 {
+    1
+}
+
+fn default_subagent_concurrency() -> usize {
+    4
 }
 
 fn default_orange() -> Rgb {
@@ -77,6 +101,8 @@ impl Default for Settings {
             color_blue: default_blue(),
             color_purple: default_purple(),
             model_effort: BTreeMap::new(),
+            subagent_depth: default_subagent_depth(),
+            subagent_concurrency: default_subagent_concurrency(),
         }
     }
 }
@@ -185,29 +211,45 @@ impl Settings {
                 serde_json::to_value(&self.model_effort)
                     .unwrap_or(Value::Object(Default::default())),
             ),
+            "subagent-depth" | "subagentDepth" | "max-depth" | "maxDepth" => {
+                Some(Value::from(self.subagent_depth))
+            }
+            "subagent-concurrency" | "subagentConcurrency" => {
+                Some(Value::from(self.subagent_concurrency))
+            }
             _ => None,
         }
     }
 
     pub fn set(&mut self, key: &str, value: Value) -> Result<()> {
         let value_error = || Error::message(format!("bad value for setting {key}: {value}"));
+        // A Scheme exact integer reaches JSON as `1.0`, so a count setting must
+        // accept an integral float as well as a u64.
+        let as_count = |value: &Value| -> Option<u64> {
+            value.as_u64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|number| number.is_finite() && *number >= 0.0 && number.fract() == 0.0)
+                    .map(|number| number as u64)
+            })
+        };
         match key {
             "model" => self.model = value.as_str().ok_or_else(value_error)?.to_string(),
             "provider" => self.provider = value.as_str().ok_or_else(value_error)?.to_string(),
             "max-tokens" | "maxTokens" => {
-                self.max_tokens = u32::try_from(value.as_u64().ok_or_else(value_error)?)
+                self.max_tokens = u32::try_from(as_count(&value).ok_or_else(value_error)?)
                     .map_err(|_| value_error())?
             }
             "max-turns" | "maxTurns" => {
-                self.max_turns = u32::try_from(value.as_u64().ok_or_else(value_error)?)
+                self.max_turns = u32::try_from(as_count(&value).ok_or_else(value_error)?)
                     .map_err(|_| value_error())?
             }
             "temperature" => self.temperature = value.as_f64().ok_or_else(value_error)?,
             "tool-timeout-ms" | "toolTimeoutMs" => {
-                self.tool_timeout_ms = value.as_u64().ok_or_else(value_error)?
+                self.tool_timeout_ms = as_count(&value).ok_or_else(value_error)?
             }
             "eval-time-limit" | "evalTimeLimit" => {
-                self.eval_time_limit = value.as_u64().ok_or_else(value_error)?
+                self.eval_time_limit = as_count(&value).ok_or_else(value_error)?
             }
             "auto-persist" | "autoPersist" => {
                 self.auto_persist = value.as_bool().ok_or_else(value_error)?
@@ -252,6 +294,16 @@ impl Settings {
                     efforts.insert(model.clone(), level.to_string());
                 }
                 self.model_effort = efforts;
+            }
+            "subagent-depth" | "subagentDepth" | "max-depth" | "maxDepth" => {
+                self.subagent_depth = u32::try_from(as_count(&value).ok_or_else(value_error)?)
+                    .map_err(|_| value_error())?
+            }
+            "subagent-concurrency" | "subagentConcurrency" => {
+                self.subagent_concurrency =
+                    usize::try_from(as_count(&value).ok_or_else(value_error)?)
+                        .map_err(|_| value_error())?
+                        .max(1)
             }
             _ => return Err(Error::message(format!("unknown setting: {key}"))),
         }
@@ -360,6 +412,61 @@ mod tests {
         let settings = Settings::load_from(&path).expect("load");
         assert_eq!(settings.palette(), Palette::default());
         assert!(settings.model_effort.is_empty());
+        assert_eq!(settings.subagent_depth, 1);
+        assert_eq!(settings.subagent_concurrency, 4);
+    }
+
+    #[test]
+    fn subagent_depth_and_concurrency_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings
+            .set("subagentDepth", Value::from(2))
+            .expect("depth");
+        settings
+            .set("subagent-concurrency", Value::from(1))
+            .expect("concurrency");
+        assert_eq!(settings.get("subagentDepth"), Some(Value::from(2)));
+        assert_eq!(settings.get("subagentConcurrency"), Some(Value::from(1)));
+        settings.save_to(&path).expect("save");
+        let loaded = Settings::load_from(&path).expect("load");
+        assert_eq!(loaded.subagent_depth, 2);
+        assert_eq!(loaded.subagent_concurrency, 1);
+
+        // A Scheme exact integer reaches JSON as `2.0`; a count setting accepts
+        // an integral float.
+        let mut settings = Settings::default();
+        settings
+            .set("subagentConcurrency", Value::from(2.0))
+            .expect("an integral float is a count");
+        assert_eq!(settings.subagent_concurrency, 2);
+        let error = settings
+            .set("subagentConcurrency", Value::from(1.5))
+            .expect_err("a fraction is not a count");
+        assert!(error.to_string().contains("subagentConcurrency"), "{error}");
+
+        // `maxDepth` is an accepted alias for a hand-written file.
+        std::fs::write(
+            &path,
+            r#"{
+                "model": "mock/scripted",
+                "provider": "mock",
+                "maxTokens": 8192,
+                "maxTurns": 150,
+                "temperature": 1.0,
+                "toolTimeoutMs": 120000,
+                "evalTimeLimit": 10,
+                "autoPersist": true,
+                "recapAfterRun": true,
+                "subagentConcurrency": 0,
+                "maxDepth": 3
+            }"#,
+        )
+        .expect("write");
+        let loaded = Settings::load_from(&path).expect("load alias");
+        assert_eq!(loaded.subagent_depth, 3);
+        assert_eq!(loaded.subagent_concurrency, 0);
     }
 
     #[test]
