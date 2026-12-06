@@ -23,6 +23,7 @@ pub struct Agent {
     pub settings: Settings,
     pub session_id: String,
     pub model: String,
+    pub effort: Option<String>,
     pub messages: Vec<Message>,
     pub prompt: PromptSections,
     pub tool_context: ToolContext,
@@ -222,6 +223,7 @@ impl Agent {
         request.tools = request_tool_schemas(&self.tools);
         request.temperature = Some(self.settings.temperature);
         request.max_tokens = Some(self.settings.max_tokens);
+        request.effort = self.effort.clone();
         request.abort = Some(self.abort.clone());
         self.hooks.prepare_request(&mut request).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

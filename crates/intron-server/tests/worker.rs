@@ -44,6 +44,10 @@ async fn mock_model_listing_and_provider_switching_stay_coherent() {
     assert_eq!(choices.len(), 1);
     assert_eq!(choices[0].id, "mock/scripted");
     assert!(choices[0].current);
+    assert_eq!(choices[0].efforts, vec!["low", "medium", "high"]);
+    assert_eq!(choices[0].default_effort.as_deref(), Some("medium"));
+    assert_eq!(choices[0].effort.as_deref(), Some("medium"));
+    assert_eq!(worker.effort().as_deref(), Some("medium"));
 
     let selection = worker.select_model("mock/other").expect("select model");
     let persisted = intron_core::settings::Settings::load();
@@ -57,8 +61,34 @@ async fn mock_model_listing_and_provider_switching_stay_coherent() {
         vec![intron_core::selection::ModelChoice {
             id: "mock/scripted".to_string(),
             current: false,
+            efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            default_effort: Some("medium".to_string()),
+            effort: Some("medium".to_string()),
         }]
     );
+
+    // A stored level survives a round trip; a model's advertised default is
+    // used when no level is stored.
+    let selection = worker.select_model("mock/scripted").expect("select model");
+    assert_eq!(selection.effort.as_deref(), Some("medium"));
+    let selection = worker.select_effort("high").expect("advertised level");
+    assert_eq!(selection.effort.as_deref(), Some("high"));
+    assert_eq!(worker.effort().as_deref(), Some("high"));
+    assert_eq!(
+        intron_core::settings::Settings::load().effort_for("mock/scripted"),
+        Some("high")
+    );
+    let selection = worker.select_model("mock/other").expect("select model");
+    assert_eq!(selection.effort, None);
+    let selection = worker.select_model("mock/scripted").expect("select model");
+    assert_eq!(selection.effort.as_deref(), Some("high"));
+    let error = worker
+        .select_effort("max")
+        .expect_err("max is not advertised by the mock");
+    assert!(error.to_string().contains("advertised"), "{error}");
+
+    // The status row and next request see the stored level.
+    assert_eq!(worker.state_json()["effort"], "high");
 
     let error = worker
         .select_provider("opencode-go")
@@ -68,7 +98,7 @@ async fn mock_model_listing_and_provider_switching_stay_coherent() {
         "{error}"
     );
     assert_eq!(worker.provider_name(), "mock");
-    assert_eq!(worker.model(), "mock/other");
+    assert_eq!(worker.model(), "mock/scripted");
 
     // `,set` reaches the same host settings the TUI samples, and state_json
     // reports the value the UI will use.
