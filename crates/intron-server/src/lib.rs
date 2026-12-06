@@ -329,7 +329,7 @@ impl Worker {
     }
 
     /// Run a shell command in the focused project root and return what the
-    /// `bash` tool would have returned. This is the composer's `!` prefix: the
+    /// `bash` tool would have returned. This is what shell mode submits: the
     /// command is not part of the transcript the model sees, and it costs no
     /// tokens.
     pub async fn run_shell(&self, command: &str) -> ToolResult {

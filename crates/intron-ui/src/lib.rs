@@ -4,6 +4,7 @@ mod activity;
 mod clipboard;
 mod log;
 mod markdown;
+mod shell_block;
 mod theme;
 mod transcript;
 
@@ -52,6 +53,7 @@ use promptui_core::widgets::text_field::TextField;
 use promptui_core::widgets::turn_activity::{
     ActivityItem, ActivityKind, ActivityStatus, TurnActivity,
 };
+use shell_block::ShellBlock;
 use transcript::Transcript;
 
 pub struct App {
@@ -70,6 +72,9 @@ pub struct App {
     /// A `!` line is running through the bash tool. Kept apart from `busy` so
     /// ^C can abort it without pretending the model is thinking.
     shell_running: bool,
+    /// The composer is in shell mode: the invisible `!` has been pressed and
+    /// the buffer is a command, not a prompt.
+    shell_mode: bool,
     should_quit: bool,
     activity: String,
     model: String,
@@ -88,6 +93,10 @@ pub struct App {
     activities: RefCell<HashMap<usize, TurnActivity>>,
     /// Where each activity was last drawn, for click handling.
     activity_areas: RefCell<HashMap<usize, activity::ActivityArea>>,
+    /// Compact `!` output panels, stored beside placeholder blocks in the
+    /// message list. A shell command deliberately does not create a
+    /// `TurnActivity`.
+    shell_blocks: RefCell<HashMap<usize, ShellBlock>>,
     /// The activity block for the current phase (prose segment). It survives
     /// tool-only turns so a long tool loop reads as one summary.
     current_activity: Option<usize>,
@@ -176,7 +185,7 @@ impl App {
         let mut messages = MessageList::new(theme);
         messages.push(UiMessage::plain(
             Role::System,
-            "intron · type a prompt, /help for commands, ,expr for Scheme, !cmd for a shell command",
+            "intron · type a prompt, /help for commands, ,expr for Scheme, ! at an empty composer for a shell command",
         ));
         Self {
             events: worker.subscribe(),
@@ -190,6 +199,7 @@ impl App {
             spinner_started: std::time::Instant::now(),
             busy: false,
             shell_running: false,
+            shell_mode: false,
             should_quit: false,
             activity: "ready".to_string(),
             model,
@@ -203,6 +213,7 @@ impl App {
             table_style: TableStyle::default(),
             activities: RefCell::new(HashMap::new()),
             activity_areas: RefCell::new(HashMap::new()),
+            shell_blocks: RefCell::new(HashMap::new()),
             current_activity: None,
             activity_turn: None,
             current_turn: 0,
@@ -561,6 +572,7 @@ impl App {
             let transcript = Transcript::new(
                 &self.messages,
                 &self.activities,
+                &self.shell_blocks,
                 &self.activity_areas,
                 self.theme,
                 self.theme.secondary,
@@ -895,11 +907,50 @@ impl App {
                 return;
             }
         }
+        // Escape and Backspace at the very start leave shell mode. The mode
+        // has no visible `!`, so Backspace is the gesture that backs out of it;
+        // the key is consumed rather than editing a command that is not there.
+        if self.shell_mode
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    self.leave_shell_mode();
+                    self.sync_composer_snapshot();
+                    return;
+                }
+                KeyCode::Backspace if shell_backspace_exits(self.input.cursor()) => {
+                    self.leave_shell_mode();
+                    self.sync_composer_snapshot();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // `!` is a mode trigger only at the start of an empty, unselected
+        // composer. Everywhere else it is an ordinary character.
+        if !self.shell_mode
+            && shell_trigger_key(key)
+            && self.input.content().is_empty()
+            && !self.input.has_selection()
+        {
+            self.enter_shell_mode();
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
-                    if self.busy || self.shell_running {
+                    // A shell command owns its abort flag, separately from a
+                    // model run; ^C must reach whichever is actually running.
+                    if self.shell_running {
+                        self.worker.abort_shell();
+                    }
+                    if self.busy {
                         self.worker.abort();
+                    }
+                    if self.busy || self.shell_running {
                         self.activity = "aborting".to_string();
                     } else {
                         self.quit_modal = true;
@@ -955,8 +1006,12 @@ impl App {
                 // The controller already cleared the field and recorded the
                 // sent command; `submit` only dispatches it.
                 self.sync_command_popup();
+                if self.shell_mode {
+                    self.submit_shell(text);
+                } else {
+                    self.submit(text);
+                }
                 self.refresh_input_color();
-                self.submit(text);
             }
             InputOutcome::Edited | InputOutcome::HistoryBrowsing(_) => {
                 self.sync_command_popup();
@@ -1063,12 +1118,42 @@ impl App {
 
     fn refresh_input_color(&mut self) {
         let content = self.input.content();
-        let color = composer_color(
+        let color = composer_border(
             self.theme,
+            self.shell_mode,
             &content,
             self.input_state.history.current_is_sent(),
         );
         self.input.set_border_color(color);
+    }
+
+    /// `!` at an empty composer enters shell mode. The marker is not inserted:
+    /// the buffer is the command, and the accent border is the only mode
+    /// indicator.
+    fn enter_shell_mode(&mut self) {
+        self.shell_mode = true;
+        self.sync_command_popup();
+        self.refresh_input_color();
+        self.sync_composer_snapshot();
+    }
+
+    /// Leaving the mode is not a submit. Any command text stays in the
+    /// composer, where it reads as a prompt draft.
+    fn leave_shell_mode(&mut self) {
+        self.shell_mode = false;
+        self.refresh_input_color();
+    }
+
+    /// Enter in shell mode runs the command even when it starts with `/`, `,`,
+    /// `@` or `!`. An empty Enter just leaves the mode: there is nothing to
+    /// run, and a note would repeat that the panel never appeared.
+    fn submit_shell(&mut self, command: String) {
+        self.leave_shell_mode();
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        self.shell(command);
     }
 
     /// Route a key to whichever overlay is visible. Returns whether it was
@@ -1172,7 +1257,7 @@ impl App {
     }
 
     fn sync_command_popup(&mut self) {
-        if self.model_picker.is_some() {
+        if self.shell_mode || self.model_picker.is_some() {
             self.command_popup.popup_mut().close();
             return;
         }
@@ -1205,10 +1290,6 @@ impl App {
         }
         if text.starts_with(',') {
             self.eval_scheme(text);
-            return;
-        }
-        if let Some(command) = text.strip_prefix('!') {
-            self.shell(command.trim().to_string());
             return;
         }
         self.messages
@@ -1259,57 +1340,35 @@ impl App {
         self.messages.push(UiMessage::plain(Role::System, shown));
     }
 
-    /// Run a `!` line through the `bash` tool. The block is pushed before the
-    /// command starts so the transcript shows what is running, and the reply
-    /// overwrites it in place, the way a model's tool call does.
+    /// Run a shell command through the `bash` tool. The panel is pushed before
+    /// the command starts so the transcript shows what is running, and the
+    /// `ShellOutcome` fills its body in place. This is not a model tool call,
+    /// so it never becomes a `TurnActivity`.
     fn shell(&mut self, command: String) {
         if command.is_empty() {
-            self.note("! needs a command");
             return;
         }
-        let block = self.push_activity();
-        let item = self.push_activity_item(
-            block,
-            ActivityItem::new(ActivityKind::Command, format!("!{command}"))
-                .with_status(ActivityStatus::Running),
-        );
+        let block = self.push_shell_block(command.clone());
         self.follow_if_following();
         self.shell_running = true;
-        self.activity = format!("running !{command}");
+        // The status row is one line too; name the command's first line.
+        let summary = command.lines().next().unwrap_or_default();
+        self.activity = format!("running {summary}");
         let worker = self.worker.clone();
         let tx = self.shell_tx.clone();
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
             let result = worker.run_shell(&command).await;
-            let _ = tx.send(ShellOutcome {
-                block,
-                item,
-                result,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
+            let _ = tx.send(ShellOutcome { block, result });
         });
     }
 
     fn on_shell_done(&mut self, outcome: ShellOutcome) {
-        let status = if outcome.result.is_error {
-            ActivityStatus::Error
-        } else {
-            ActivityStatus::Done
-        };
-        // `!` is a direct command, not a model tool call: show its output
-        // instead of making the user expand it. The exit status JSON is noise
-        // here; a failure already says "exit status N" in the output.
-        let details = clip_details(&outcome.result.content);
-        let duration = Duration::from_millis(outcome.duration_ms);
-        self.update_activity_item(outcome.block, outcome.item, |item| {
-            item.details = details;
-            item.duration = Some(duration);
-            item.status = status;
-        });
-        if let Some(activity) = self.activities.borrow_mut().get_mut(&outcome.block)
-            && activity.expanded_item() != Some(outcome.item)
-        {
-            activity.toggle_item(outcome.item);
+        // The exit status JSON is noise here; a failure already says
+        // "exit status N" in the output. Clip it like activity details so one
+        // chatty command cannot dominate the transcript.
+        let output = clip_details(&outcome.result.content);
+        if let Some(block) = self.shell_blocks.borrow_mut().get_mut(&outcome.block) {
+            block.finish(output, outcome.result.is_error);
         }
         self.shell_running = false;
         if !self.busy {
@@ -1351,12 +1410,13 @@ impl App {
             "help" => self.note(
                 "/help /quit /clear /model [NAME] /provider NAME /abort /tools /skills /session /recap\n\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
-                 !command runs a shell command in the focused project root",
+                 ! at an empty composer enters shell mode; Enter runs the command in the focused project root",
             ),
             "clear" => {
                 self.messages = MessageList::new(self.theme);
                 self.activities.borrow_mut().clear();
                 self.activity_areas.borrow_mut().clear();
+                self.shell_blocks.borrow_mut().clear();
                 self.current_activity = None;
                 self.activity_turn = None;
                 self.current_turn = 0;
@@ -1689,6 +1749,18 @@ impl App {
             }
             MessageUpdate::StopReason { .. } | MessageUpdate::Unknown { .. } => {}
         }
+    }
+
+    /// Push a shell-output placeholder into the block order and create its
+    /// compact panel.
+    fn push_shell_block(&mut self, command: String) -> usize {
+        self.messages
+            .push(UiMessage::plain(Role::System, String::new()));
+        let index = self.messages.len().saturating_sub(1);
+        self.shell_blocks
+            .borrow_mut()
+            .insert(index, ShellBlock::new(command));
+        index
     }
 
     /// Push an activity placeholder into the block order and create its widget.
@@ -2287,7 +2359,8 @@ impl ClipboardSink for KillSink {
 }
 
 /// The border colour of the composer, which says where the line will go: a
-/// slash command, a Scheme form, a shell command, or a prompt to the model.
+/// slash command, a Scheme form, or a prompt to the model. Shell mode is a mode
+/// rather than a content prefix, so it is decided by [`composer_border`].
 /// `sent_history` is true only while a recalled sent entry is shown, so the
 /// unsent draft keeps the normal prompt colour.
 fn composer_color(theme: Theme, content: &str, sent_history: bool) -> Color {
@@ -2295,13 +2368,38 @@ fn composer_color(theme: Theme, content: &str, sent_history: bool) -> Color {
         theme.secondary
     } else if content.starts_with(',') {
         theme.info
-    } else if content.starts_with('!') {
-        theme.accent
     } else if sent_history {
         darken(theme.primary)
     } else {
         theme.primary
     }
+}
+
+/// Shell mode wins over the content prefixes: while it is active the buffer is
+/// a command, so `/` and `,` are ordinary characters even though a normal
+/// composer would colour them as entry points.
+fn composer_border(theme: Theme, shell_mode: bool, content: &str, sent_history: bool) -> Color {
+    if shell_mode {
+        theme.accent
+    } else {
+        composer_color(theme, content, sent_history)
+    }
+}
+
+/// `!`, shifted or not, is the shell-mode trigger. An explicit Control, Alt or
+/// Super chord is a different key and never reaches the composer as text.
+fn shell_trigger_key(key: crossterm::event::KeyEvent) -> bool {
+    key.code == KeyCode::Char('!')
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
+
+/// Backspace exits shell mode when there is nothing before the cursor. With an
+/// empty command that is the natural "back out of the mode" gesture; the key
+/// is consumed, not passed to an empty buffer.
+fn shell_backspace_exits(cursor: Position) -> bool {
+    cursor.row == 0 && cursor.col == 0
 }
 
 /// Decrements the outstanding-copy count even if a clipboard worker panics,
@@ -2336,12 +2434,10 @@ struct SchemeSnapshot {
     title: Option<String>,
 }
 
-/// A finished `!` line, addressed back to the transcript block it created.
+/// A finished shell command, addressed back to the panel it created.
 struct ShellOutcome {
     block: usize,
-    item: usize,
     result: ToolResult,
-    duration_ms: u64,
 }
 
 impl Drop for PendingCopy {
@@ -2738,20 +2834,52 @@ mod tests {
     #[test]
     fn the_composer_border_says_where_the_line_will_go() {
         let theme = Theme::default();
-        // Commands, Scheme, shell: each prefix has its own colour, in that
-        // order, and none of them is the prompt colour.
+        // Commands and Scheme: each prefix has its own colour, and neither is
+        // the prompt colour.
         assert_eq!(composer_color(theme, "/model", false), theme.secondary);
         assert_eq!(composer_color(theme, ",(host/now)", false), theme.info);
-        assert_eq!(composer_color(theme, "!ls -la", false), theme.accent);
-        assert_eq!(composer_color(theme, "! ls", false), theme.accent);
+        // A literal `!` is ordinary text now. Shell mode is a mode, not a
+        // content prefix, so the border does not react to the character.
+        assert_eq!(composer_color(theme, "!ls -la", false), theme.primary);
         assert_eq!(composer_color(theme, "hello", false), theme.primary);
         // Browsing history darkens the prompt colour but never overrides a
         // prefix: a recalled `/model` still reads as a command.
         assert_eq!(composer_color(theme, "hello", true), darken(theme.primary));
-        assert_eq!(composer_color(theme, "!ls", true), theme.accent);
-        // A bare `!` is a shell line that will complain about the command.
-        assert_eq!(composer_color(theme, "!", false), theme.accent);
+        assert_eq!(composer_color(theme, "!ls", true), darken(theme.primary));
         assert_eq!(composer_color(theme, " ≠ ", false), theme.primary);
+    }
+
+    #[test]
+    fn shell_mode_owns_the_accent_border_regardless_of_content() {
+        let theme = Theme::default();
+        assert_eq!(composer_border(theme, true, "", false), theme.accent);
+        assert_eq!(composer_border(theme, true, "pwd", false), theme.accent);
+        assert_eq!(composer_border(theme, false, "", false), theme.primary);
+    }
+
+    #[test]
+    fn bang_is_only_a_mode_trigger_outside_modified_chords() {
+        let bang = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT);
+        assert!(shell_trigger_key(bang));
+        assert!(shell_trigger_key(KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::NONE
+        )));
+        assert!(!shell_trigger_key(KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::ALT
+        )));
+        assert!(!shell_trigger_key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn backspace_at_the_start_of_the_command_leaves_shell_mode() {
+        assert!(shell_backspace_exits(Position::new(0, 0)));
+        assert!(!shell_backspace_exits(Position::new(0, 1)));
+        assert!(!shell_backspace_exits(Position::new(1, 0)));
     }
 
     #[test]

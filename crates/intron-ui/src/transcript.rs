@@ -32,6 +32,8 @@ const PANEL_PAD_Y: u16 = 1;
 pub struct Transcript<'a> {
     messages: &'a MessageList,
     activities: &'a RefCell<HashMap<usize, TurnActivity>>,
+    /// Compact `!` output panels, keyed by their placeholder block.
+    shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
     /// Where each activity block was drawn last; the app uses it for clicks.
     activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
     theme: Theme,
@@ -48,6 +50,7 @@ impl<'a> Transcript<'a> {
     pub fn new(
         messages: &'a MessageList,
         activities: &'a RefCell<HashMap<usize, TurnActivity>>,
+        shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
         activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
         theme: Theme,
         user_rail: ratatui::style::Color,
@@ -55,6 +58,7 @@ impl<'a> Transcript<'a> {
         Self {
             messages,
             activities,
+            shell_blocks,
             activity_areas,
             theme,
             user_rail,
@@ -63,6 +67,9 @@ impl<'a> Transcript<'a> {
     }
 
     fn block_height(&self, index: usize, block: &ContentBlock, width: u16) -> u16 {
+        if let Some(shell) = self.shell_blocks.borrow().get(&index) {
+            return crate::shell_block::height(shell, width);
+        }
         if let Some(activity) = self.activities.borrow().get(&index) {
             return crate::activity::height(activity, width);
         }
@@ -180,6 +187,10 @@ impl Scrollable for Transcript<'_> {
                 width: area.width,
                 height: screen_height,
             };
+            if let Some(shell) = self.shell_blocks.borrow().get(&index) {
+                crate::shell_block::render(shell, rect, buf, skip, self.theme);
+                continue;
+            }
             if let Some(activity) = self.activities.borrow().get(&index) {
                 let area = crate::activity::render(activity, rect, buf, skip, self.theme);
                 self.activity_areas.borrow_mut().insert(index, area);
