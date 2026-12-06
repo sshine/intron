@@ -14,12 +14,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use futures::StreamExt;
@@ -54,7 +54,7 @@ use promptui_core::widgets::turn_activity::{
     ActivityItem, ActivityKind, ActivityStatus, TurnActivity,
 };
 use shell_block::ShellBlock;
-use transcript::Transcript;
+use transcript::{CellPos, Selection, SelectionState, Transcript, TranscriptSnapshot};
 
 pub struct App {
     worker: Worker,
@@ -142,6 +142,16 @@ pub struct App {
     /// Outstanding clipboard writes. A yank waits for them so a ^U that was
     /// just issued is visible in the system clipboard before it is read back.
     clipboard_pending: Arc<(Mutex<usize>, Condvar)>,
+    /// The transcript as last painted. Mouse cells map onto this snapshot, so
+    /// a copy returns the visible text rather than a Markdown reconstruction.
+    transcript_snapshot: RefCell<TranscriptSnapshot>,
+    /// Drag-to-select state. Scrolling cancels it, so a highlight never lies
+    /// about the text that a release would copy.
+    selection: SelectionState,
+    /// The previous left click, for double- and triple-click detection.
+    last_click: Option<(Instant, CellPos, u8)>,
+    /// A transient status-row confirmation such as `Copied 42 chars`.
+    flash: Option<(String, Instant)>,
 }
 
 impl App {
@@ -246,6 +256,10 @@ impl App {
             clipboard_tx,
             clipboard_rx,
             clipboard_pending: Arc::new((Mutex::new(0), Condvar::new())),
+            transcript_snapshot: RefCell::new(TranscriptSnapshot::default()),
+            selection: SelectionState::default(),
+            last_click: None,
+            flash: None,
         }
     }
 
@@ -343,8 +357,17 @@ impl App {
                 }
                 _ = ticker.tick() => {
                     // The spinner frame is derived from its start time, so a
-                    // tick only asks for a redraw while a turn is running.
-                    if self.busy {
+                    // tick only asks for a redraw while a turn is running. A
+                    // status flash needs one more frame to disappear.
+                    if self.busy || self.flash.is_some() {
+                        changed = true;
+                    }
+                    if self
+                        .flash
+                        .as_ref()
+                        .is_some_and(|(_, started)| started.elapsed() >= FLASH_DURATION)
+                    {
+                        self.flash = None;
                         changed = true;
                     }
                 }
@@ -574,11 +597,13 @@ impl App {
                 &self.activities,
                 &self.shell_blocks,
                 &self.activity_areas,
+                &self.transcript_snapshot,
                 self.theme,
                 self.theme.secondary,
             );
             self.scroll
                 .render(chunks[0], frame.buffer_mut(), &transcript);
+            self.paint_selection(frame.buffer_mut());
             if pane_height > 0 {
                 self.render_panes(chunks[1], frame.buffer_mut());
             }
@@ -772,6 +797,13 @@ impl App {
                     *started = true;
                 }
             };
+        // A copy confirmation borrows the status row for a moment. It is not
+        // a permanent segment, so an idle status bar stays quiet.
+        if let Some(flash) = self.flash_text() {
+            push_status_span(&mut spans, " ", theme.success, &mut remaining);
+            push_status_span(&mut spans, flash, theme.success, &mut remaining);
+            started = true;
+        }
         if !scheme_left2.is_empty() {
             separator(&mut spans, &mut remaining, &mut started);
             push_status_span(&mut spans, &scheme_left2, base, &mut remaining);
@@ -827,42 +859,140 @@ impl App {
 
     /// The wheel scrolls the transcript. Mouse capture is on, so the terminal
     /// does not turn the wheel into Up/Down and into composer history.
+    ///
+    /// Scrolling cancels a selection. The highlight is painted in screen
+    /// coordinates, so leaving it behind after the text moves would promise a
+    /// copy of whatever happened to be under it afterwards.
     fn on_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll.scroll_up(MOUSE_SCROLL_LINES),
-            MouseEventKind::ScrollDown => self.scroll.scroll_down(MOUSE_SCROLL_LINES),
-            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                // A click toggles a turn summary or an activity item. The areas
-                // and row targets come from the last draw, so they match what
-                // is on screen.
-                let areas: Vec<(usize, activity::ActivityArea)> = self
-                    .activity_areas
-                    .borrow()
-                    .iter()
-                    .map(|(index, area)| (*index, area.clone()))
-                    .collect();
-                for (index, area) in areas {
-                    if mouse.column < area.rect.x
-                        || mouse.column >= area.rect.x.saturating_add(area.rect.width)
-                        || mouse.row < area.rect.y
-                        || mouse.row >= area.rect.y.saturating_add(area.rect.height)
-                    {
-                        continue;
-                    }
-                    let row = usize::from(mouse.row.saturating_sub(area.rect.y));
-                    let hit = area.hits.get(row).copied().flatten();
-                    if let Some(activity) = self.activities.borrow_mut().get_mut(&index) {
-                        match hit {
-                            Some(ActivityHit::Summary) => activity.toggle_summary(),
-                            Some(ActivityHit::Item(item)) => activity.toggle_item(item),
-                            None => {}
-                        }
-                    }
-                    break;
-                }
+            MouseEventKind::ScrollUp => {
+                self.selection.cancel();
+                self.scroll.scroll_up(MOUSE_SCROLL_LINES);
             }
+            MouseEventKind::ScrollDown => {
+                self.selection.cancel();
+                self.scroll.scroll_down(MOUSE_SCROLL_LINES);
+            }
+            MouseEventKind::Down(MouseButton::Left) => self.on_mouse_press(mouse),
+            MouseEventKind::Drag(MouseButton::Left) => self.on_mouse_drag(mouse),
+            MouseEventKind::Up(MouseButton::Left) => self.on_mouse_release(mouse),
             _ => {}
         }
+    }
+
+    /// A left press either starts a click on an activity header or a drag
+    /// selection. The click is not acted on until release, so a press that
+    /// turns into a drag never toggles anything.
+    fn on_mouse_press(&mut self, mouse: MouseEvent) {
+        let snapshot = self.transcript_snapshot.borrow();
+        let Some(pos) = snapshot.position(mouse.column, mouse.row) else {
+            self.selection.cancel();
+            return;
+        };
+        let count = next_click(&mut self.last_click, pos);
+        if mouse.modifiers.contains(KeyModifiers::SHIFT)
+            && let Some(selection) = self.selection.selection()
+        {
+            self.selection
+                .press_selected(Selection::new(selection.anchor, pos));
+            return;
+        }
+        match count {
+            2 => match snapshot.word_selection(pos) {
+                Some(selection) => self.selection.press_selected(selection),
+                None => self.selection.press(pos),
+            },
+            3 => match snapshot.block_selection(pos) {
+                Some(selection) => self.selection.press_selected(selection),
+                None => self.selection.press(pos),
+            },
+            _ => self.selection.press(pos),
+        }
+    }
+
+    fn on_mouse_drag(&mut self, mouse: MouseEvent) {
+        let snapshot = self.transcript_snapshot.borrow();
+        let Some(pos) = snapshot.clamp(mouse.column, mouse.row) else {
+            return;
+        };
+        self.selection.drag(pos);
+    }
+
+    /// A real drag copies its selection as soon as the button is released. A
+    /// click without movement keeps the existing activity-header toggle.
+    fn on_mouse_release(&mut self, mouse: MouseEvent) {
+        if let Some(selection) = self.selection.release() {
+            let text = self.transcript_snapshot.borrow().selection_text(selection);
+            if !text.is_empty() {
+                self.copy_to_clipboard(&text);
+            }
+            return;
+        }
+        self.toggle_activity_at(mouse.column, mouse.row);
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str) {
+        // The composer's sink: OSC 52 for terminals behind SSH, plus one
+        // arboard write on a worker, sharing the outstanding-write counter
+        // with a yank. No second clipboard handle is opened.
+        self.kill_sink().copy(text);
+        self.flash = Some((
+            format!("Copied {} chars", text.chars().count()),
+            Instant::now(),
+        ));
+    }
+
+    fn paint_selection(&self, buf: &mut Buffer) {
+        let Some(selection) = self.selection.selection() else {
+            return;
+        };
+        // The selection background comes from the theme, with the element
+        // background as the text colour so it stays legible on the accent.
+        let style = Style::default()
+            .fg(self.theme.element_bg)
+            .bg(self.theme.secondary);
+        self.transcript_snapshot
+            .borrow()
+            .paint_selection(selection, buf, style);
+    }
+
+    /// A click toggles a turn summary or an activity item. The areas and row
+    /// targets come from the last draw, so they match what is on screen.
+    fn toggle_activity_at(&mut self, column: u16, row: u16) {
+        let areas: Vec<(usize, activity::ActivityArea)> = self
+            .activity_areas
+            .borrow()
+            .iter()
+            .map(|(index, area)| (*index, area.clone()))
+            .collect();
+        for (index, area) in areas {
+            if column < area.rect.x
+                || column >= area.rect.x.saturating_add(area.rect.width)
+                || row < area.rect.y
+                || row >= area.rect.y.saturating_add(area.rect.height)
+            {
+                continue;
+            }
+            let row = usize::from(row.saturating_sub(area.rect.y));
+            let hit = area.hits.get(row).copied().flatten();
+            if let Some(activity) = self.activities.borrow_mut().get_mut(&index) {
+                match hit {
+                    Some(ActivityHit::Summary) => activity.toggle_summary(),
+                    Some(ActivityHit::Item(item)) => activity.toggle_item(item),
+                    None => {}
+                }
+            }
+            break;
+        }
+    }
+
+    /// The status flash only while it is fresh. The row itself is permanent;
+    /// the flash shares it for a moment instead of adding a row.
+    fn flash_text(&self) -> Option<&str> {
+        self.flash
+            .as_ref()
+            .filter(|(_, started)| started.elapsed() < FLASH_DURATION)
+            .map(|(text, _)| text.as_str())
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -981,10 +1111,12 @@ impl App {
         let input = Input::from(key);
         match input {
             Input::PageUp => {
+                self.selection.cancel();
                 self.scroll.page_up();
                 return;
             }
             Input::PageDown => {
+                self.selection.cancel();
                 self.scroll.page_down();
                 return;
             }
@@ -1294,6 +1426,7 @@ impl App {
         }
         self.messages
             .push(UiMessage::plain(Role::User, text.clone()));
+        self.selection.cancel();
         self.scroll.scroll_to_bottom();
         self.busy = true;
         self.spinner_started = std::time::Instant::now();
@@ -2414,6 +2547,12 @@ const MAX_EVENTS_PER_FRAME: usize = 128;
 /// scrolling from feeling like a crawl.
 const MOUSE_SCROLL_LINES: u16 = 3;
 
+/// How long a second or third click still counts as multi-click.
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+/// How long a status-row confirmation such as `Copied 42 chars` stays up.
+const FLASH_DURATION: Duration = Duration::from_secs(2);
+
 /// Minimum gap between transcript renders while events are arriving. Input and
 /// explicit redraws bypass it; the spinner still moves at its own tick rate.
 const FRAME_INTERVAL: Duration = Duration::from_millis(50);
@@ -2454,6 +2593,29 @@ fn lock_pending(counter: &Mutex<usize>) -> std::sync::MutexGuard<'_, usize> {
     counter
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Track double- and triple-click runs. The same cell (or a neighbour, since a
+/// terminal may jitter by one column) within the window advances the count; a
+/// fourth click starts a new run.
+fn next_click(last: &mut Option<(Instant, CellPos, u8)>, pos: CellPos) -> u8 {
+    let now = Instant::now();
+    let count = match *last {
+        Some((at, previous, count))
+            if now.duration_since(at) <= DOUBLE_CLICK_WINDOW
+                && previous.row == pos.row
+                && previous.col.abs_diff(pos.col) <= 1 =>
+        {
+            if count >= 3 {
+                1
+            } else {
+                count + 1
+            }
+        }
+        _ => 1,
+    };
+    *last = Some((now, pos, count));
+    count
 }
 
 fn key_name(key: crossterm::event::KeyEvent) -> Option<String> {
@@ -2805,6 +2967,41 @@ mod tests {
                 .as_slice(),
             ["killed"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_drag_release_copies_the_visible_transcript_once() {
+        let area = Rect::new(0, 0, 12, 2);
+        let mut buffer = Buffer::empty(area);
+        buffer.set_string(0, 0, "hello world", Style::default());
+        buffer.set_string(0, 1, "second line", Style::default());
+        let snapshot = TranscriptSnapshot::capture(area, &buffer);
+
+        let mut state = SelectionState::default();
+        state.press(CellPos::new(0, 6));
+        assert!(state.drag(CellPos::new(1, 5)));
+        let selection = state.release().expect("a drag is a selection");
+        let text = snapshot.selection_text(selection);
+        assert_eq!(text, "world\nsecond");
+
+        let backend = Arc::new(FakeClipboard::default());
+        let pending = Arc::new((Mutex::new(0), Condvar::new()));
+        let sink = KillSink {
+            backend: backend.clone(),
+            pending: Arc::clone(&pending),
+        };
+        sink.copy(&text);
+        wait_for_pending(&pending).await;
+
+        assert_eq!(
+            backend
+                .copied
+                .lock()
+                .expect("fake clipboard mutex")
+                .as_slice(),
+            ["world\nsecond"]
+        );
+        assert_eq!(state.release(), None, "release copies exactly once");
     }
 
     #[test]

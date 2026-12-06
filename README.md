@@ -126,7 +126,9 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 The composer matches irciii spacing and darkens its border only while a sent
 history entry is shown (the unsent composer draft keeps the normal primary
 colour). It supports bracketed paste and mouse-wheel scrolling over the
-transcript; hold Shift while dragging to select text in most terminals.
+transcript. Drag to select transcript text: releasing copies it immediately.
+Double-click copies a word, triple-click copies the wrapped line or block, and
+Shift+click extends the selection. Wheel and page keys cancel it.
 `^U`/`^Y` use arboard plus an OSC 52 fallback.
 
 The composer's border says where the line will go: blue for `/` commands, a

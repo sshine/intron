@@ -72,6 +72,9 @@ editing a dispatcher.
   them to a promptui `Theme`; do not hardcode hex in widgets. Red is the
   semantic failure colour and deliberately stays outside the palette. The
   seeded spinner reads `(host/palette)` when it loads.
+- Transcript selection copies the rendered buffer snapshot taken during draw,
+  never a Markdown re-render. A press/release without movement stays a click;
+  only a drag copies once, so activity headers remain togglable.
 - Capture screenshots with the `agentic-tui-capture-nix` skill and open them.
   A behavior test can pass while the screen is broken.
 - Popups render above the status/input rows; the quit modal owns the keyboard
