@@ -137,7 +137,6 @@ ansi="$out/intron-$size.ansi"
 capture >"$text"
 tmux -L "$socket" capture-pane -e -p -t "$session" >"$ansi"
 
-grep -Fq 'intron · type a prompt' "$text" || die "banner missing; see $text"
 grep -Fq 'mock provider (0)' "$text" || die "reply missing; see $text"
 if grep -Fq 'done after' "$text"; then
 	die "the old done-after-turn status widget is still visible; see $text"

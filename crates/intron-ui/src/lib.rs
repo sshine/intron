@@ -245,11 +245,7 @@ impl App {
             theme,
             merge_commands(builtin_commands(), scheme_commands(&worker)),
         );
-        let mut messages = MessageList::new(theme);
-        messages.push(UiMessage::plain(
-            Role::System,
-            "intron · type a prompt, /help for commands, ,expr for Scheme, ! at an empty composer for a shell command",
-        ));
+        let messages = MessageList::new(theme);
         let mut app = Self {
             events: worker.subscribe(),
             worker,
@@ -4164,12 +4160,18 @@ mod tests {
         app.on_agent_event(AgentEvent::MessageEnd { message });
         app.on_agent_event(AgentEvent::TurnEnd { turn: 1 });
 
-        assert_eq!(block_kinds(&app), ["system", "activity", "assistant"]);
+        let kinds = block_kinds(&app);
+        assert_eq!(
+            &kinds[kinds.len() - 2..],
+            ["activity", "assistant"],
+            "{kinds:?}"
+        );
+        let activity = kinds.len() - 2;
         {
             let activities = app.activities.borrow();
             let items = activities
-                .get(&1)
-                .expect("the thought activity is the second block")
+                .get(&activity)
+                .expect("the thought activity is the block before the answer")
                 .items();
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].kind, ActivityKind::Thought);
@@ -4194,11 +4196,13 @@ mod tests {
         app.on_agent_event(AgentEvent::MessageEnd { message });
         app.on_agent_event(AgentEvent::TurnEnd { turn: 1 });
 
-        assert_eq!(block_kinds(&app), ["system", "activity"]);
+        let kinds = block_kinds(&app);
+        assert_eq!(&kinds[kinds.len() - 1..], ["activity"], "{kinds:?}");
+        let activity = kinds.len() - 1;
         {
             let activities = app.activities.borrow();
             let items = activities
-                .get(&1)
+                .get(&activity)
                 .expect("the tool-only turn activity")
                 .items();
             assert_eq!(items.len(), 2);
@@ -4223,7 +4227,12 @@ mod tests {
             name: "bash".to_string(),
         });
 
-        assert_eq!(block_kinds(&app), ["system", "assistant", "activity"]);
+        let kinds = block_kinds(&app);
+        assert_eq!(
+            &kinds[kinds.len() - 2..],
+            ["assistant", "activity"],
+            "{kinds:?}"
+        );
 
         // The model argument popup shares the same worker: its scheme host is
         // process-wide, and a second worker in this test binary would fail.
