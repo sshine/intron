@@ -65,9 +65,8 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     let result = tool.execute(&ctx, "call-1", serde_json::json!({})).await;
     assert_eq!(result.content, "ok");
 
-    // A Scheme empty list in `(properties)` becomes JSON null. ToolSpec must
-    // normalize it to `{}`, or strict providers reject the whole tool list. The
-    // repair is reported with the tool name and path, not hidden.
+    // `(properties)` is Scheme's empty list; the schema-aware bridge turns it
+    // into an empty object, so the tool registers without a normalization note.
     kernel
         .eval(
             r#"(define-tool "git"
@@ -78,15 +77,119 @@ async fn eval_and_register_a_tool_in_the_live_image() {
         .await
         .expect("define-tool with empty properties");
     let git = tools.get("git").expect("git tool");
-    assert_eq!(git.spec().parameters["properties"], serde_json::json!({}));
-    assert_eq!(git.spec().parameters["required"], serde_json::json!([]));
+    assert_eq!(
+        git.spec().parameters,
+        serde_json::json!({"type": "object", "properties": {}, "required": []})
+    );
     assert!(
-        kernel
+        git.spec().schema_warnings.is_empty(),
+        "{:?}",
+        git.spec().schema_warnings
+    );
+    assert!(
+        !kernel
             .host
             .take_notes()
             .iter()
-            .any(|note| note.contains("git") && note.contains("properties")),
-        "the normalization must reach the user as a note naming the tool"
+            .any(|note| note.contains("git")),
+        "an empty properties object must not need a normalization note"
+    );
+
+    // The shorthand alist from the bug report must land as the exact schema
+    // the author wrote, not as a wrapped array or an object-shaped required.
+    kernel
+        .eval(
+            r#"(define-tool "repo-status"
+                 (description "Show the short git status")
+                 (parameters '((type . "object") (properties)))
+                 (execute (lambda (args call-id) "status")))"#,
+        )
+        .await
+        .expect("repo-status");
+    kernel
+        .eval(
+            r#"(define-tool "shout"
+                 (description "Shout text")
+                 (parameters '((type . "object")
+                               (properties (("text" . (("type" . "string")))))
+                               (required ("text"))))
+                 (execute (lambda (args call-id) "shout")))"#,
+        )
+        .await
+        .expect("shout");
+    let repo_status = tools.get("repo-status").expect("repo-status tool");
+    assert_eq!(
+        repo_status.spec().parameters,
+        serde_json::json!({"type": "object", "properties": {}, "required": []})
+    );
+    let shout = tools.get("shout").expect("shout tool");
+    assert_eq!(
+        shout.spec().parameters,
+        serde_json::json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"]
+        })
+    );
+    assert!(
+        repo_status.spec().schema_warnings.is_empty() && shout.spec().schema_warnings.is_empty(),
+        "{:?} {:?}",
+        repo_status.spec().schema_warnings,
+        shout.spec().schema_warnings
+    );
+    assert!(
+        tools
+            .schema_warnings()
+            .iter()
+            .all(|(name, _)| name != "repo-status" && name != "shout"),
+        "{:?}",
+        tools.schema_warnings()
+    );
+    assert!(
+        !kernel
+            .host
+            .take_notes()
+            .iter()
+            .any(|note| note.contains("repo-status") || note.contains("shout")),
+        "the bug-report fixtures must not emit normalization notes"
+    );
+
+    // Nested object properties and a multi-name required list keep their own
+    // shape at both levels.
+    kernel
+        .eval(
+            r#"(define-tool "nested-args"
+                 (description "Nested arguments")
+                 (parameters '((type . "object")
+                               (properties (("text" . (("type" . "string")))
+                                            ("options" . (("type" . "object")
+                                                          (properties (("depth" . (("type" . "integer")))))
+                                                          (required ("depth"))))))
+                               (required ("text" "options"))))
+                 (execute (lambda (args call-id) "nested")))"#,
+        )
+        .await
+        .expect("nested-args");
+    let nested = tools.get("nested-args").expect("nested-args tool");
+    assert_eq!(
+        nested.spec().parameters,
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "options": {
+                    "type": "object",
+                    "properties": {"depth": {"type": "integer"}},
+                    "required": ["depth"]
+                }
+            },
+            "required": ["text", "options"]
+        })
+    );
+    assert!(
+        nested.spec().schema_warnings.is_empty(),
+        "{:?}",
+        nested.spec().schema_warnings
     );
 
     // An invalid schema after normalization must not register. The exception
@@ -104,6 +207,37 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     assert!(message.contains("bad"), "{message}");
     assert!(message.contains("required"), "{message}");
     assert!(!tools.names().iter().any(|name| name == "bad"));
+
+    // Malformed shapes that normalization cannot repair still fail with the
+    // dotted path, not only the tool name.
+    let error = kernel
+        .eval(
+            r#"(define-tool "bad-type"
+                 (description "bad")
+                 (parameters '((type . "map")))
+                 (execute (lambda (args id) "ok")))"#,
+        )
+        .await
+        .expect_err("an unknown type must not register");
+    let message = format!("{error}");
+    assert!(message.contains("bad-type"), "{message}");
+    assert!(message.contains("type"), "{message}");
+    assert!(!tools.names().iter().any(|name| name == "bad-type"));
+
+    let error = kernel
+        .eval(
+            r#"(define-tool "bad-items"
+                 (description "bad")
+                 (parameters '((type . "object")
+                               (properties (("tags" . (("type" . "array") (items)))))))
+                 (execute (lambda (args id) "ok")))"#,
+        )
+        .await
+        .expect_err("null items must not register");
+    let message = format!("{error}");
+    assert!(message.contains("bad-items"), "{message}");
+    assert!(message.contains("properties.tags.items"), "{message}");
+    assert!(!tools.names().iter().any(|name| name == "bad-items"));
 
     let help = kernel.run_comma(",help").await;
     assert!(help.ok);

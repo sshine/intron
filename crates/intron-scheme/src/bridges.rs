@@ -8,7 +8,7 @@ use scheme_rs::proc::Procedure;
 use scheme_rs::records::Embedded;
 use scheme_rs::registry::bridge;
 use scheme_rs::value::{UnpackedValue, Value};
-use serde_json::Value as Json;
+use serde_json::{Map, Value as Json};
 
 use intron_core::message::now_iso8601;
 use intron_core::tool::ToolSpec;
@@ -55,6 +55,193 @@ fn alist_get(value: &Value, key: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// A string or symbol used as an alist key.
+fn schema_key(value: &Value) -> Option<String> {
+    match Embedded::<String>::try_from(value) {
+        Ok(key) => Some((*key).clone()),
+        Err(_) => match value.clone().unpack() {
+            UnpackedValue::Symbol(symbol) => Some(symbol.to_str().to_string()),
+            _ => None,
+        },
+    }
+}
+
+/// The elements of a proper list, or `None` for a scalar or dotted pair.
+fn proper_list(value: &Value) -> Option<Vec<Value>> {
+    let mut items = Vec::new();
+    let mut cursor = value.clone();
+    loop {
+        match cursor.clone().unpack() {
+            UnpackedValue::Null => return Some(items),
+            UnpackedValue::Pair(pair) => {
+                let (car, cdr) = pair.into();
+                items.push(car);
+                cursor = cdr;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The value of one alist entry. In `(key value)` the cdr is a one-element
+/// list, while in `(key . value)` it is the value itself; unwrap the former.
+fn entry_value(cdr: Value) -> Value {
+    match proper_list(&cdr) {
+        Some(mut items) if items.len() == 1 => items.remove(0),
+        _ => cdr,
+    }
+}
+
+/// Split `(key . value)` or `(key value)` into a key and its value.
+fn entry_parts(item: &Value) -> Option<(String, Value)> {
+    let UnpackedValue::Pair(pair) = item.clone().unpack() else {
+        return None;
+    };
+    let (car, cdr) = pair.into();
+    Some((schema_key(&car)?, entry_value(cdr)))
+}
+
+/// One schema entry. `properties`, `required` and the combinators know their
+/// own shape; every other key uses the ordinary JSON conversion.
+fn schema_entry_to_json(key: &str, value: &Value) -> Json {
+    match key {
+        "properties" => properties_to_json(value),
+        "required" => required_to_json(value),
+        "items" | "additionalProperties" => schema_to_json(value),
+        "enum" => enum_to_json(value),
+        "oneOf" | "anyOf" | "allOf" => schemas_to_json(value),
+        _ => value_to_json(value),
+    }
+}
+
+fn schema_to_json(value: &Value) -> Json {
+    if value.is_null() {
+        return Json::Null;
+    }
+    match value.clone().unpack() {
+        UnpackedValue::Pair(_) => schema_object_to_json(value),
+        _ => value_to_json(value),
+    }
+}
+
+fn schema_object_to_json(value: &Value) -> Json {
+    let mut object = Map::new();
+    if let Some((key, entry)) = entry_parts(value) {
+        object.insert(key.clone(), schema_entry_to_json(&key, &entry));
+        return Json::Object(object);
+    }
+    let Some(items) = proper_list(value) else {
+        return value_to_json(value);
+    };
+    for item in items {
+        let Some((key, entry)) = entry_parts(&item) else {
+            return value_to_json(value);
+        };
+        object.insert(key.clone(), schema_entry_to_json(&key, &entry));
+    }
+    Json::Object(object)
+}
+
+/// `properties` is an object even though Scheme has no empty object. An empty
+/// list is `{}`, and a list of pairs (or of one-element wrappers around them)
+/// is the object. Anything else is left for validation and normalization.
+fn properties_to_json(value: &Value) -> Json {
+    if value.is_null() {
+        return Json::Object(Map::new());
+    }
+    if let Some(object) = property_object(value) {
+        return object;
+    }
+    value_to_json(value)
+}
+
+fn property_object(value: &Value) -> Option<Json> {
+    let mut object = Map::new();
+    if let Some((name, schema)) = property_entry(value) {
+        object.insert(name, schema_to_json(&schema));
+        return Some(Json::Object(object));
+    }
+    let items = proper_list(value)?;
+    for item in items {
+        let (name, schema) = property_entry(&item)?;
+        object.insert(name, schema_to_json(&schema));
+    }
+    Some(Json::Object(object))
+}
+
+fn property_entry(item: &Value) -> Option<(String, Value)> {
+    if let Some(parts) = entry_parts(item) {
+        return Some(parts);
+    }
+    // `(properties (("text" . schema)))` adds one wrapper around the entry.
+    let members = proper_list(item)?;
+    match members.first() {
+        Some(only) if members.len() == 1 => property_entry(only),
+        _ => None,
+    }
+}
+
+/// `required` is a flat array of names. A one-element entry may arrive as the
+/// name itself after the proper-list wrapper is removed.
+fn required_to_json(value: &Value) -> Json {
+    if value.is_null() {
+        return Json::Array(Vec::new());
+    }
+    if let Some(name) = schema_key(value) {
+        return Json::Array(vec![Json::String(name)]);
+    }
+    let Some(items) = proper_list(value) else {
+        return value_to_json(value);
+    };
+    let mut names = Vec::new();
+    for item in items {
+        if let Some(name) = schema_key(&item) {
+            names.push(Json::String(name));
+            continue;
+        }
+        // A one-element nested list is the same wrapper one level deeper.
+        let Some(members) = proper_list(&item) else {
+            return value_to_json(value);
+        };
+        let Some(name) = members.first().and_then(schema_key) else {
+            return value_to_json(value);
+        };
+        if members.len() != 1 {
+            return value_to_json(value);
+        }
+        names.push(Json::String(name));
+    }
+    Json::Array(names)
+}
+
+fn enum_to_json(value: &Value) -> Json {
+    match proper_list(value) {
+        Some(items) => Json::Array(items.iter().map(value_to_json).collect()),
+        None => Json::Array(vec![value_to_json(value)]),
+    }
+}
+
+fn schemas_to_json(value: &Value) -> Json {
+    let Some(items) = proper_list(value) else {
+        return Json::Array(vec![schema_to_json(value)]);
+    };
+    // A dotted one-element list can arrive unwrapped as the one schema.
+    if !items.is_empty() && items.iter().all(|item| entry_parts(item).is_some()) {
+        return Json::Array(vec![schema_object_to_json(value)]);
+    }
+    Json::Array(items.iter().map(schema_to_json).collect())
+}
+
+/// Convert tool `parameters` at the dynamic boundary. A bare `()` is a valid
+/// empty array elsewhere, so the schema-aware conversion belongs here rather
+/// than in `value_to_json`.
+fn parameters_to_json(value: &Value) -> Json {
+    if value.is_null() {
+        return Json::Null;
+    }
+    schema_to_json(value)
 }
 
 #[bridge(name = "host/now", lib = "(intron host)")]
@@ -261,8 +448,9 @@ pub fn register_tool(name: Value, options_value: Value) -> Result<Value, Excepti
         .and_then(|value| value.as_str())
         .unwrap_or("base")
         .to_string();
-    let parameters = option(&options, "parameters")
-        .cloned()
+    let parameters = alist_get(&options_value, "parameters")
+        .as_ref()
+        .map(parameters_to_json)
         .unwrap_or_else(intron_core::tool::empty_parameters);
     let execute = alist_get(&options_value, "execute")
         .ok_or_else(|| Exception::error("register-tool!: missing execute procedure"))?;

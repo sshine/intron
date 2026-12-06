@@ -96,21 +96,51 @@ so a timer updates a few times a second without a Scheme ticker. `footer` and
 ```
 
 A tool with no arguments should omit `parameters`; `register-tool!` supplies
-the empty object schema strict providers expect:
+the empty object schema strict providers expect. An explicit empty object is
+`(parameters '((type . "object")))`.
+
+`properties` is an object. Scheme has one empty sequence, so an empty object is
+written as the empty list:
 
 ```scheme
-(define-tool "repo-status"
-  (description "Show the short git status")
-  (execute (lambda (args call-id) (host/cwd))))
+(parameters '((type . "object") (properties)))
 ```
 
-Do not write `(parameters '((type . "object") (properties)))`: Scheme has one
-empty sequence, so `(properties)` becomes JSON `null`, not `{}`. intron repairs
-that to an empty object and reports a normalization note naming the tool and
-path, but omitting `parameters` is quieter and clearer.
+The bridge knows the key, converts that `()` to `{}`, and adds an empty
+`required` array without a normalization warning. `required` is a flat list of
+property names, not an alist, and a property schema is a nested alist:
 
-For arguments, a quoted alist works for simple schemas, and
-`host/json-parse` avoids alist ambiguity for anything nested:
+```scheme
+(define-tool "read-config"
+  (description "Read one config key")
+  (parameters
+    '((type . "object")
+      (properties (("key" . (("type" . "string")))))
+      (required ("key"))))
+  (execute (lambda (args call-id) ...)))
+```
+
+This registers
+`{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}`.
+A nested object keeps its own `properties` and `required`:
+
+```scheme
+(parameters
+  '((type . "object")
+    (properties (("options" . (("type" . "object")
+                               (properties (("depth" . (("type" . "integer")))))
+                               (required ("depth"))))))
+    (required ("options"))))
+```
+
+The bridge accepts the shorthand above as well as `(required . ("key"))`; a
+one-element wrapper such as `(required ("key"))` becomes `["key"]`, never
+`[["key"]]`, and the extra parentheses in `(properties (("key" . schema)))` do
+not turn the object into an array. Omitting `type`, `properties` or `required`
+and using `()` for the two container keys are benign defaults: they are logged
+at debug level and do not warn. Replacing a value of the wrong JSON kind is
+lossy and remains visible. For deeply nested or unusual schemas,
+`host/json-parse` is still the unambiguous escape hatch:
 
 ```scheme
 (define-tool "read-config"
