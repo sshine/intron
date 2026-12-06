@@ -85,6 +85,51 @@ Status rows 1 and 2 are the existing two lines. Slots are sampled every 400 ms,
 so a timer updates a few times a second without a Scheme ticker. `footer` and
 `composer` are capped at six lines each.
 
+## Tools
+
+`define-tool` registers a Scheme procedure as a model tool:
+
+```scheme
+(define-tool "repo-status"
+  (description "Show the short git status")
+  (execute (lambda (args call-id) (host/cwd))))
+```
+
+A tool with no arguments should omit `parameters`; `register-tool!` supplies
+the empty object schema strict providers expect:
+
+```scheme
+(define-tool "repo-status"
+  (description "Show the short git status")
+  (execute (lambda (args call-id) (host/cwd))))
+```
+
+Do not write `(parameters '((type . "object") (properties)))`: Scheme has one
+empty sequence, so `(properties)` becomes JSON `null`, not `{}`. intron repairs
+that to an empty object and reports a normalization note naming the tool and
+path, but omitting `parameters` is quieter and clearer.
+
+For arguments, a quoted alist works for simple schemas, and
+`host/json-parse` avoids alist ambiguity for anything nested:
+
+```scheme
+(define-tool "read-config"
+  (description "Read one config key")
+  (parameters
+    (host/json-parse "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}"))
+  (execute (lambda (args call-id) ...)))
+```
+
+`parameters` is validated after normalization. The root must be an object with
+`type: "object"` when `type` is present; `properties` must map names to schema
+objects; `required` must name properties that exist; `enum` must be non-empty;
+`items` must be a schema object; `additionalProperties` is a boolean or schema;
+`oneOf`/`anyOf`/`allOf` are non-empty arrays of schemas. A failure raises from
+`define-tool` with the tool name and a dotted path such as
+`properties.options.properties`, so a plugin fails at setup and shows the
+reason in `,plugins` instead of breaking the next model request. `,tools` marks
+a Rust tool whose schema failed validation with `!! name: invalid schema at ...`.
+
 ### Registration scopes
 
 Every registration records an owner, and the owner decides what clears it:

@@ -147,6 +147,15 @@ impl SchemeKernel {
         }
         if !errors.is_empty() && !migrated {
             // A Guile init that did not advertise itself can still fail to read.
+            // Record why before replacing it: a silent reset hides a real
+            // extension mistake (for example an invalid tool schema).
+            let problems = errors.join("; ");
+            tracing::error!(
+                %problems,
+                path = %self.init_path.display(),
+                "init.scm failed; moving it aside and writing the default"
+            );
+            self.host.push_note(format!("init.scm failed: {problems}"));
             backup_init(&self.init_path)?;
             std::fs::write(&self.init_path, DEFAULT_INIT)?;
             errors.clear();
@@ -289,7 +298,11 @@ impl SchemeKernel {
             "help" => self.ok(self.help()),
             "tools" => {
                 let host = self.host.clone();
-                self.ok(host.tools.names().join("\n"))
+                let mut lines = host.tools.names();
+                for (name, problem) in host.tools.invalid_tools() {
+                    lines.push(format!("!! {name}: invalid schema at {problem}"));
+                }
+                self.ok(lines.join("\n"))
             }
             "keys" => {
                 let keys = self

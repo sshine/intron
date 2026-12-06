@@ -269,6 +269,25 @@ pub fn register_tool(name: Value, options_value: Value) -> Result<Value, Excepti
     let execute = procedure(&execute)?;
     let mut spec = ToolSpec::new(name.clone(), description, parameters);
     spec.group = group;
+    // A Scheme value is untyped, so this boundary repairs what it can and
+    // reports every repair by tool name and path. The registry logs the same
+    // warnings; the note is what reaches a user watching the transcript.
+    for warning in &spec.schema_warnings {
+        host.push_note(format!(
+            "tool {name}: parameter schema normalized at {}: {}",
+            warning.path(),
+            warning.reason
+        ));
+    }
+    // Refuse a tool that would break the next request. `define-tool` and an
+    // init.scm form both surface this exception instead of registering it.
+    if let Some(problem) = spec.schema_problem() {
+        return Err(Exception::error(format!(
+            "register-tool!: tool \"{name}\" has an invalid parameters schema at {}: {}",
+            problem.path(),
+            problem.reason
+        )));
+    }
     host.tools.register(Arc::new(SchemeTool::new(
         spec,
         execute,
