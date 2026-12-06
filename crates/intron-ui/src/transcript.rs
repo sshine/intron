@@ -18,6 +18,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use promptui_core::theme::Theme;
 
@@ -28,12 +29,417 @@ const PANEL_INSET: u16 = 2;
 /// Vertical padding above and below the text inside a user panel.
 const PANEL_PAD_Y: u16 = 1;
 
+/// A cell in the transcript viewport, in absolute screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CellPos {
+    pub row: u16,
+    pub col: u16,
+}
+
+impl CellPos {
+    pub fn new(row: u16, col: u16) -> Self {
+        Self { row, col }
+    }
+}
+
+/// An inclusive selection between two transcript cells. `anchor` is where the
+/// drag began and `cursor` is where it ended, in either order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: CellPos,
+    pub cursor: CellPos,
+}
+
+impl Selection {
+    pub fn new(anchor: CellPos, cursor: CellPos) -> Self {
+        Self { anchor, cursor }
+    }
+
+    /// The selection in reading order, so a drag upwards copies the same text
+    /// as the equivalent drag downwards.
+    fn normalized(self) -> (CellPos, CellPos) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+/// The visible transcript, captured from the frame buffer during draw.
+///
+/// A row is one entry per display cell. [`CellText::Continuation`] marks the
+/// second (or later) column of a wide glyph, so a column in the middle of `中`
+/// still maps back to the whole glyph. Copying therefore returns exactly what
+/// was painted: soft wraps, panel padding and all, with Markdown never
+/// reconstructed.
+#[derive(Debug, Default, Clone)]
+pub struct TranscriptSnapshot {
+    area: Rect,
+    rows: Vec<Vec<CellText>>,
+    /// Visible row ranges (relative, inclusive) of the blocks drawn last. A
+    /// triple click uses this to select a whole wrapped message or activity.
+    blocks: Vec<(usize, usize)>,
+}
+
+/// One captured display cell. Spaces are a separate variant so sampling a
+/// full transcript frame does not allocate a `String` for every blank cell.
+#[derive(Debug, Clone)]
+enum CellText {
+    Glyph(String),
+    Space,
+    Continuation,
+}
+
+impl CellText {
+    fn symbol(&self) -> Option<&str> {
+        match self {
+            Self::Glyph(symbol) => Some(symbol),
+            Self::Space => Some(" "),
+            Self::Continuation => None,
+        }
+    }
+}
+
+impl TranscriptSnapshot {
+    /// Sample the cells of `area` after the transcript has been rendered.
+    pub fn capture(area: Rect, buf: &Buffer) -> Self {
+        let mut rows = Vec::with_capacity(usize::from(area.height));
+        for y in area.y..area.bottom() {
+            let mut row = Vec::with_capacity(usize::from(area.width));
+            let mut x = area.x;
+            while x < area.right() {
+                let symbol = buf.cell((x, y)).map_or(" ", |cell| cell.symbol());
+                let width = UnicodeWidthStr::width(symbol).max(1);
+                row.push(if symbol == " " {
+                    CellText::Space
+                } else {
+                    CellText::Glyph(symbol.to_string())
+                });
+                for _ in 1..width {
+                    if x + 1 >= area.right() {
+                        break;
+                    }
+                    row.push(CellText::Continuation);
+                    x += 1;
+                }
+                x += 1;
+            }
+            rows.push(row);
+        }
+        Self {
+            area,
+            rows,
+            blocks: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.area.is_empty() || self.rows.is_empty()
+    }
+
+    /// A cell only if the mouse is inside the rendered transcript. The
+    /// scrollbar is outside `area` because `ScrollBox` reserves it first.
+    pub fn position(&self, column: u16, row: u16) -> Option<CellPos> {
+        if column < self.area.x
+            || column >= self.area.right()
+            || row < self.area.y
+            || row >= self.area.bottom()
+        {
+            return None;
+        }
+        Some(CellPos::new(row, column))
+    }
+
+    /// A cell clamped to the transcript, so a drag beyond an edge keeps
+    /// extending along that edge instead of stopping at the last event inside.
+    pub fn clamp(&self, column: u16, row: u16) -> Option<CellPos> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(CellPos::new(
+            row.clamp(self.area.y, self.area.bottom() - 1),
+            column.clamp(self.area.x, self.area.right() - 1),
+        ))
+    }
+
+    /// The plain text under a selection: partial first and last lines, full
+    /// lines in between, joined with `\n`. Trailing spaces are dropped and the
+    /// leading indentation is kept.
+    pub fn selection_text(&self, selection: Selection) -> String {
+        let (start, end) = selection.normalized();
+        let (Some(first), Some(last)) = (self.row_index(start.row), self.row_index(end.row)) else {
+            return String::new();
+        };
+        let mut lines = Vec::with_capacity(last - first + 1);
+        for index in first..=last {
+            let row = &self.rows[index];
+            let (from, to) = self.columns(row, index, first, last, start, end);
+            let mut text = String::new();
+            for (col, width, symbol) in char_spans(row) {
+                if col < to && col.saturating_add(width) > from {
+                    text.push_str(symbol);
+                }
+            }
+            lines.push(text.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
+
+    /// The word under a double click. Runs of letters and digits (including
+    /// `_`) are one word; whitespace and punctuation form their own runs.
+    pub fn word_selection(&self, pos: CellPos) -> Option<Selection> {
+        let row = self.rows.get(self.row_index(pos.row)?)?;
+        let col = self.column_offset(pos.col);
+        let spans = char_spans(row);
+        let index = spans
+            .iter()
+            .position(|(start, width, _)| *start <= col && col < start + width)?;
+        let class = classify(spans[index].2);
+        let mut first = index;
+        while first > 0 && classify(spans[first - 1].2) == class {
+            first -= 1;
+        }
+        let mut last = index;
+        while last + 1 < spans.len() && classify(spans[last + 1].2) == class {
+            last += 1;
+        }
+        let start = spans[first].0;
+        let end = spans[last].0 + spans[last].1 - 1;
+        Some(Selection::new(
+            CellPos::new(pos.row, self.area.x + start as u16),
+            CellPos::new(pos.row, self.area.x + end as u16),
+        ))
+    }
+
+    /// The whole rendered block (a wrapped message or activity) under a triple
+    /// click, or the visible line when the block range is unknown. Panel
+    /// padding is blank and therefore excluded; the accent rail is chrome, not
+    /// text, so the selection starts at the prose.
+    pub fn block_selection(&self, pos: CellPos) -> Option<Selection> {
+        let index = self.row_index(pos.row)?;
+        let Some((first, last)) = self
+            .blocks
+            .iter()
+            .find(|(first, last)| index >= *first && index <= *last)
+            .copied()
+        else {
+            return self.line_selection(pos);
+        };
+        let Some(first) = (first..=last).find(|row| !self.row_is_blank(*row)) else {
+            return self.line_selection(pos);
+        };
+        let Some(last) = (first..=last).rev().find(|row| !self.row_is_blank(*row)) else {
+            return self.line_selection(pos);
+        };
+        let first_row = self.rows.get(first)?;
+        let last_row = self.rows.get(last)?;
+        let start = if first_row.first().and_then(CellText::symbol) == Some("┃") {
+            usize::from(PANEL_INSET)
+        } else {
+            0
+        };
+        let start = start.min(first_row.len().saturating_sub(1));
+        Some(Selection::new(
+            CellPos::new(self.area.y + first as u16, self.area.x + start as u16),
+            CellPos::new(
+                self.area.y + last as u16,
+                self.area.x + last_row.len().saturating_sub(1) as u16,
+            ),
+        ))
+    }
+
+    /// The whole visible line under a triple click, ignoring block ranges.
+    pub fn line_selection(&self, pos: CellPos) -> Option<Selection> {
+        let row = self.rows.get(self.row_index(pos.row)?)?;
+        let start = if row.first().and_then(CellText::symbol) == Some("┃") {
+            usize::from(PANEL_INSET)
+        } else {
+            0
+        };
+        let start = start.min(row.len().saturating_sub(1));
+        Some(Selection::new(
+            CellPos::new(pos.row, self.area.x + start as u16),
+            CellPos::new(pos.row, self.area.x + row.len().saturating_sub(1) as u16),
+        ))
+    }
+
+    fn row_is_blank(&self, index: usize) -> bool {
+        let Some(row) = self.rows.get(index) else {
+            return true;
+        };
+        let chrome = if row.first().and_then(CellText::symbol) == Some("┃") {
+            usize::from(PANEL_INSET)
+        } else {
+            0
+        };
+        char_spans(row)
+            .iter()
+            .all(|(col, _, symbol)| *col < chrome || symbol.chars().all(char::is_whitespace))
+    }
+
+    /// Paint the selection background over the cells under `selection`. A wide
+    /// glyph is painted by its span, so both of its columns are highlighted.
+    pub fn paint_selection(&self, selection: Selection, buf: &mut Buffer, style: Style) {
+        let (start, end) = selection.normalized();
+        let (Some(first), Some(last)) = (self.row_index(start.row), self.row_index(end.row)) else {
+            return;
+        };
+        for index in first..=last {
+            let row = &self.rows[index];
+            let (from, to) = self.columns(row, index, first, last, start, end);
+            let y = self.area.y + index as u16;
+            for (col, width, _) in char_spans(row) {
+                if col < to && col.saturating_add(width) > from {
+                    for offset in 0..width {
+                        let x = self.area.x + (col + offset) as u16;
+                        if x >= self.area.right() {
+                            break;
+                        }
+                        if let Some(cell) = buf.cell_mut((x, y)) {
+                            cell.set_style(style);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn row_index(&self, row: u16) -> Option<usize> {
+        let index = usize::from(row.checked_sub(self.area.y)?);
+        (index < self.rows.len()).then_some(index)
+    }
+
+    fn column_offset(&self, col: u16) -> usize {
+        usize::from(col.saturating_sub(self.area.x))
+    }
+
+    fn columns(
+        &self,
+        row: &[CellText],
+        index: usize,
+        first: usize,
+        last: usize,
+        start: CellPos,
+        end: CellPos,
+    ) -> (usize, usize) {
+        let mut from = if index == first {
+            self.column_offset(start.col)
+        } else {
+            0
+        };
+        let to = if index == last {
+            self.column_offset(end.col).saturating_add(1)
+        } else {
+            row.len()
+        };
+        // A row drawn with the user-panel rail starts with chrome, not text.
+        // Skipping it on every row keeps a multi-row selection from copying a
+        // column of `┃` when the selection touches the panel edge.
+        if from == 0 && row.first().and_then(CellText::symbol) == Some("┃") {
+            from = usize::from(PANEL_INSET).min(to);
+        }
+        (from, to.min(row.len()))
+    }
+}
+
+/// One visible glyph and its display columns in a captured row.
+fn char_spans(row: &[CellText]) -> Vec<(usize, usize, &str)> {
+    let mut spans = Vec::new();
+    let mut x = 0;
+    while x < row.len() {
+        if let Some(symbol) = row[x].symbol() {
+            let width = UnicodeWidthStr::width(symbol).max(1);
+            spans.push((x, width, symbol));
+            x += width;
+        } else {
+            x += 1;
+        }
+    }
+    spans
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Other,
+}
+
+fn classify(symbol: &str) -> CharClass {
+    let Some(ch) = symbol.chars().next() else {
+        return CharClass::Other;
+    };
+    if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else if ch.is_whitespace() {
+        CharClass::Space
+    } else {
+        CharClass::Other
+    }
+}
+
+/// A drag from press to release. A press alone is still a click: the activity
+/// toggle is only ruled out once the mouse has moved to another cell.
+#[derive(Debug, Default)]
+pub struct SelectionState {
+    origin: Option<CellPos>,
+    selection: Option<Selection>,
+}
+
+impl SelectionState {
+    /// Begin a plain click. Any previous highlight is cleared; whether this
+    /// becomes a selection is decided on the first drag event.
+    pub fn press(&mut self, pos: CellPos) {
+        self.origin = Some(pos);
+        self.selection = None;
+    }
+
+    /// Begin a press that already has a selection, such as a double click on a
+    /// word or a Shift+click extension.
+    pub fn press_selected(&mut self, selection: Selection) {
+        self.origin = Some(selection.anchor);
+        self.selection = Some(selection);
+    }
+
+    /// Extend the press into a selection. Returns whether a selection now
+    /// exists.
+    pub fn drag(&mut self, pos: CellPos) -> bool {
+        let Some(origin) = self.origin else {
+            return false;
+        };
+        if pos != origin || self.selection.is_some() {
+            self.selection = Some(Selection::new(origin, pos));
+        }
+        self.selection.is_some()
+    }
+
+    /// End the press. A real drag returns its selection exactly once for the
+    /// caller to copy; a click returns `None` so the activity toggle can run.
+    /// The selection itself is kept so the highlight remains after the copy.
+    pub fn release(&mut self) -> Option<Selection> {
+        self.origin.take()?;
+        self.selection
+    }
+
+    pub fn cancel(&mut self) {
+        self.origin = None;
+        self.selection = None;
+    }
+
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection
+    }
+}
+
 /// A scrollable view over [`MessageList`].
 pub struct Transcript<'a> {
     messages: &'a MessageList,
     activities: &'a RefCell<HashMap<usize, TurnActivity>>,
     /// Where each activity block was drawn last; the app uses it for clicks.
     activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
+    /// The frame buffer is sampled here after painting, for mouse selection.
+    snapshot: &'a RefCell<TranscriptSnapshot>,
     theme: Theme,
     /// The accent rail on a user message. Kept separate from `theme.secondary`
     /// so tool borders can be muted without dulling the user panel.
@@ -49,6 +455,7 @@ impl<'a> Transcript<'a> {
         messages: &'a MessageList,
         activities: &'a RefCell<HashMap<usize, TurnActivity>>,
         activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
+        snapshot: &'a RefCell<TranscriptSnapshot>,
         theme: Theme,
         user_rail: ratatui::style::Color,
     ) -> Self {
@@ -56,6 +463,7 @@ impl<'a> Transcript<'a> {
             messages,
             activities,
             activity_areas,
+            snapshot,
             theme,
             user_rail,
             cache: std::cell::RefCell::new(HashMap::new()),
@@ -145,6 +553,7 @@ impl Scrollable for Transcript<'_> {
 
     fn render_scrolled(&self, area: Rect, buf: &mut Buffer, scroll_offset: u16) {
         if area.width == 0 || area.height == 0 {
+            *self.snapshot.borrow_mut() = TranscriptSnapshot::default();
             return;
         }
         let total = self.total_height(area.width);
@@ -155,6 +564,7 @@ impl Scrollable for Transcript<'_> {
         let bottom = top.saturating_add(area.height);
 
         let mut y = 0u16;
+        let mut blocks = Vec::new();
         for (index, block) in self.messages.blocks().iter().enumerate() {
             let height = self.cached_height(index, block, area.width);
             if height == 0 {
@@ -173,6 +583,11 @@ impl Scrollable for Transcript<'_> {
             if screen_height == 0 {
                 continue;
             }
+            let screen_offset = usize::from(screen_top.saturating_sub(area.y));
+            blocks.push((
+                screen_offset,
+                screen_offset + usize::from(screen_height) - 1,
+            ));
             let skip = visible_top.saturating_sub(block_top);
             let rect = Rect {
                 x: area.x,
@@ -213,6 +628,11 @@ impl Scrollable for Transcript<'_> {
                 }
             }
         }
+        // Snapshot what was actually painted, before the selection overlay is
+        // applied. Copying then returns the visible text, wraps included.
+        let mut snapshot = TranscriptSnapshot::capture(area, buf);
+        snapshot.blocks = blocks;
+        *self.snapshot.borrow_mut() = snapshot;
     }
 }
 
@@ -338,4 +758,143 @@ fn render_muted_line(buf: &mut Buffer, rect: Rect, text: &str, theme: Theme) {
     )))
     .style(Style::default().bg(theme.bg))
     .render(Rect { height: 1, ..rect }, buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a snapshot the same way the draw path does: paint rows into a
+    /// buffer and sample it. This exercises the wide-glyph continuation
+    /// handling rather than constructing cells by hand.
+    fn snapshot(rows: &[&str], width: u16) -> TranscriptSnapshot {
+        let area = Rect::new(0, 0, width, rows.len() as u16);
+        let mut buf = Buffer::empty(area);
+        for (index, row) in rows.iter().enumerate() {
+            buf.set_string(0, index as u16, *row, Style::default());
+        }
+        TranscriptSnapshot::capture(area, &buf)
+    }
+
+    #[test]
+    fn selection_text_keeps_partial_first_and_last_lines() {
+        let snapshot = snapshot(&["hello world", "second line", "third"], 20);
+        let text = snapshot.selection_text(Selection::new(CellPos::new(0, 3), CellPos::new(1, 5)));
+        assert_eq!(text, "lo world\nsecond");
+    }
+
+    #[test]
+    fn selection_text_is_order_independent() {
+        let snapshot = snapshot(&["hello world", "second line"], 20);
+        let forwards =
+            snapshot.selection_text(Selection::new(CellPos::new(0, 3), CellPos::new(1, 5)));
+        let backwards =
+            snapshot.selection_text(Selection::new(CellPos::new(1, 5), CellPos::new(0, 3)));
+        assert_eq!(forwards, backwards);
+        assert_eq!(forwards, "lo world\nsecond");
+    }
+
+    #[test]
+    fn selection_text_does_not_split_a_wide_glyph() {
+        let snapshot = snapshot(&["a中b"], 10);
+        // 中 occupies columns 1 and 2. Touching either half copies the glyph.
+        assert_eq!(
+            snapshot.selection_text(Selection::new(CellPos::new(0, 1), CellPos::new(0, 1))),
+            "中"
+        );
+        assert_eq!(
+            snapshot.selection_text(Selection::new(CellPos::new(0, 2), CellPos::new(0, 2))),
+            "中"
+        );
+        assert_eq!(
+            snapshot.selection_text(Selection::new(CellPos::new(0, 1), CellPos::new(0, 3))),
+            "中b"
+        );
+    }
+
+    #[test]
+    fn selection_text_trims_trailing_spaces_and_keeps_indentation() {
+        let snapshot = snapshot(&["hi    ", "  there  "], 12);
+        let text = snapshot.selection_text(Selection::new(CellPos::new(0, 0), CellPos::new(1, 9)));
+        assert_eq!(text, "hi\n  there");
+    }
+
+    #[test]
+    fn a_selection_of_only_spaces_or_outside_the_view_is_empty() {
+        let snapshot = snapshot(&["hi    "], 8);
+        assert_eq!(
+            snapshot.selection_text(Selection::new(CellPos::new(0, 3), CellPos::new(0, 6))),
+            ""
+        );
+        assert_eq!(
+            snapshot.selection_text(Selection::new(CellPos::new(9, 0), CellPos::new(9, 9))),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_triple_click_line_selection_skips_the_user_panel_rail() {
+        let snapshot = snapshot(&["┃ hello there"], 20);
+        let selection = snapshot
+            .line_selection(CellPos::new(0, 5))
+            .expect("the row exists");
+        assert_eq!(snapshot.selection_text(selection), "hello there");
+    }
+
+    #[test]
+    fn a_triple_click_selects_the_whole_wrapped_block() {
+        let mut snapshot = snapshot(
+            &[
+                "┃        ",
+                "┃ first line",
+                "┃ second line",
+                "┃        ",
+                "",
+                "next block",
+            ],
+            20,
+        );
+        // Two rendered blocks. The first includes the user panel's blank
+        // padding rows, which must not become empty lines in the copy.
+        snapshot.blocks = vec![(0, 3), (5, 5)];
+        let selection = snapshot
+            .block_selection(CellPos::new(1, 5))
+            .expect("the row is inside a block");
+        assert_eq!(
+            snapshot.selection_text(selection),
+            "first line\nsecond line"
+        );
+    }
+
+    #[test]
+    fn a_click_without_movement_produces_no_copy() {
+        let mut state = SelectionState::default();
+        state.press(CellPos::new(2, 3));
+        assert_eq!(state.release(), None);
+    }
+
+    #[test]
+    fn press_drag_release_produces_exactly_one_copy() {
+        let mut state = SelectionState::default();
+        let anchor = CellPos::new(2, 3);
+        let cursor = CellPos::new(2, 8);
+        state.press(anchor);
+        assert!(state.drag(cursor));
+        assert_eq!(
+            state.release(),
+            Some(Selection::new(anchor, cursor)),
+            "release hands the selection to the copy path once"
+        );
+        assert_eq!(state.release(), None, "a second release copies nothing");
+    }
+
+    #[test]
+    fn a_drag_that_returns_to_its_origin_still_selects_the_origin_cell() {
+        let mut state = SelectionState::default();
+        let origin = CellPos::new(1, 1);
+        state.press(origin);
+        assert!(state.drag(CellPos::new(1, 5)));
+        assert!(state.drag(origin));
+        assert_eq!(state.release(), Some(Selection::new(origin, origin)));
+    }
 }
