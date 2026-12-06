@@ -173,15 +173,26 @@ projects are an optional overlay: `project_focus` switches the root and
 `project_list` shows them, but tools and shell-mode commands never fall back to
 an implicit scratchpad directory.
 
-The second status row shows the running activity on the left. On the right it
-shows the session context, for example `123.4K (24%)` from the last assistant
-usage and the model's advertised context window, followed by plugin segments
-such as the turn timer (`⏱ 6m 55s`). The first row's right side names the model
-and its reasoning effort, for example `opencode-go/claude-haiku-5-5 · high`.
-Idle shows no "ready" label, no per-turn output-token count, and no app name.
+The row below the composer is assembled from status items. By default the
+spinner is the only thing on the left; everything else is right-aligned:
+`~/project · ses_… · 123.4K (24%) · ⏱ 6m 55s`. The path, session id, context
+total and plugin items are all status items, and a plugin can override any of
+them by id. The line inside the composer is
+`Build · thinking · model · provider · effort`.
+
+Built-in below items are `path` (right, order 10), `session` (right, 20),
+`context` (right, 30) and `follow` (right, 40; it only emits
+`PgDn to follow` while follow mode is paused). Built-in composer items are
+`agent` (10), `activity` (20), `model` (30), `provider` (40) and `effort` (50).
+The spinner is not a text item: it stays pinned to the left and reserves its
+widest frame. On a narrow terminal the right block keeps its rightmost items:
+the path drops first, then the session, rather than clipping the context and
+plugin timers.
+
 The activity colour follows the state: orange while the model is thinking,
 green when idle or done, purple while a `!` line runs, and blue while follow
-mode is paused.
+mode is paused. A `Copied N chars` confirmation is a transient centred toast
+over the status row, not a left-hand status item.
 
 ## Scripting
 
@@ -196,10 +207,20 @@ mode is paused.
 
 (register-command! "clear" "clear the transcript" (lambda (args) #f))
 (register-key! "C-x" (lambda () #f))
-(register-status! "mode" 2 "left" (lambda () (host/mode)))
+(register-status-item! "below" "mode" "right" 50 (lambda () (host/mode)))
 (register-pane! "todo" (lambda () '("todo: 0/0")))
 (register-prompt-section! "project" 80 "project facts here")
 ```
+
+`register-status-item!` addresses a status item by region (`"below"` or
+`"composer"`), side (`"left"` or `"right"`; ignored for composer items) and
+order. Registering a built-in id such as `path`, `context` or `model` overrides
+that item; an empty text hides it. `(unregister-status! "path")` removes the
+current plugin's override, so the built-in default returns. An override belongs
+to the plugin that registered it and disappears on `,plugins-reload`. The older
+`(register-status! name row side proc)` still works: it lands in the below
+region, keeps `row` for compatibility, honours `side`, and takes the next
+registration order after the built-ins.
 
 A comma line in the TUI evaluates in the live image. Registrations it makes
 belong to the current agent (the root conversation), so `,scope clear agent`
@@ -246,8 +267,8 @@ screen regions, a spinner and composer edits. On first boot intron seeds
 [`spinner-blips.scm`](assets/plugins/spinner-blips.scm), the orange firework
 spinner that reads its colour from the palette, and
 [`turn-timer.scm`](assets/plugins/turn-timer.scm), the live
-`⏱` segment in the second status row. A `.seeded` marker means a plugin you
-delete stays deleted.
+`⏱` segment on the right of the row below the composer. A `.seeded` marker
+means a plugin you delete stays deleted.
 
 ```scheme
 (define-plugin

@@ -10,6 +10,7 @@ use intron_core::settings::Settings;
 use intron_core::tool::ToolRegistry;
 
 use crate::host::{HostState, install};
+use crate::registry::StatusSegment;
 use crate::runtime::SchemeRuntime;
 use crate::scope::Scope;
 use crate::value::{json_to_value, value_to_json, values_to_json};
@@ -750,8 +751,10 @@ impl SchemeKernel {
         }
     }
 
-    /// Call every registered status segment and return `(row, side, text)`.
-    pub async fn status_segments(&self) -> Vec<(u8, String, String)> {
+    /// Call every registered status item and return its addressable fields.
+    ///
+    /// The UI merges these into the built-in defaults by `(name, region)`.
+    pub async fn status_segments(&self) -> Vec<StatusSegment> {
         let entries = {
             let Ok(status) = self.host.status.read() else {
                 return Vec::new();
@@ -761,19 +764,30 @@ impl SchemeKernel {
                 .map(|entry| {
                     (
                         entry.plugin.clone(),
-                        entry.row,
+                        entry.name.clone(),
+                        entry.region.clone(),
                         entry.side.clone(),
+                        entry.order,
+                        entry.row,
                         entry.procedure.clone(),
                     )
                 })
                 .collect::<Vec<_>>()
         };
         let mut out = Vec::new();
-        for (plugin, row, side, procedure) in entries {
-            match self.call_as(&plugin, &procedure, &[]).await {
-                Ok(values) => out.push((row, side, render_values(&values))),
-                Err(error) => out.push((row, side, format!("!{error}"))),
-            }
+        for (plugin, name, region, side, order, row, procedure) in entries {
+            let text = match self.call_as(&plugin, &procedure, &[]).await {
+                Ok(values) => render_values(&values),
+                Err(error) => format!("!{error}"),
+            };
+            out.push(StatusSegment {
+                name,
+                region,
+                side,
+                order,
+                row,
+                text,
+            });
         }
         out
     }

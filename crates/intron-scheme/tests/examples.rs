@@ -101,11 +101,9 @@ async fn every_example_plugin_loads_and_contributes() {
     assert!(!lines.iter().any(|line| line.starts_with("⏱")), "{lines:?}");
     assert!(lines.iter().any(|line| line == "Thinking…"), "{lines:?}");
     assert!(
-        kernel
-            .status_segments()
-            .await
-            .iter()
-            .any(|(row, side, text)| *row == 2 && side == "right" && text.starts_with('⏱')),
+        kernel.status_segments().await.iter().any(|segment| {
+            segment.row == 2 && segment.side == "right" && segment.text.starts_with('⏱')
+        }),
         "the timer is a right-hand status segment"
     );
 
@@ -155,11 +153,9 @@ async fn every_example_plugin_loads_and_contributes() {
         .collect::<Vec<_>>();
     assert!(!lines.iter().any(|line| line == "Composing…"), "{lines:?}");
     assert!(
-        kernel
-            .status_segments()
-            .await
-            .iter()
-            .any(|(row, side, text)| *row == 2 && side == "right" && text.starts_with('⏱')),
+        kernel.status_segments().await.iter().any(|segment| {
+            segment.row == 2 && segment.side == "right" && segment.text.starts_with('⏱')
+        }),
         "the final duration stays in the status row"
     );
 

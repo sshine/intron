@@ -130,7 +130,7 @@ async fn first_boot_seeds_and_loads_the_red_blip_spinner() {
             .status_segments()
             .await
             .iter()
-            .any(|(_, _, text)| text.starts_with('⏱'))
+            .any(|segment| segment.text.starts_with('⏱'))
     );
     kernel
         .dispatch_event(&AgentEvent::AgentStart {
@@ -138,11 +138,9 @@ async fn first_boot_seeds_and_loads_the_red_blip_spinner() {
         })
         .await;
     assert!(
-        kernel
-            .status_segments()
-            .await
-            .iter()
-            .any(|(row, side, text)| *row == 2 && side == "right" && text.starts_with('⏱')),
+        kernel.status_segments().await.iter().any(|segment| {
+            segment.row == 2 && segment.side == "right" && segment.text.starts_with('⏱')
+        }),
         "the seeded timer should render in the status row"
     );
 }
