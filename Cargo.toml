@@ -31,15 +31,21 @@ promptui-core = { git = "https://github.com/sshine/promptui.git", rev = "e9741b1
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
-# Syntax highlighting for fenced code. `regex-fancy` is the pure-Rust regex
-# engine: default-onig would drag oniguruma, a C library, into the Nix build.
-# Only the syntax grammars are needed; `default-themes` and `html` stay off
-# because the UI maps scopes to the palette instead of importing an RGB theme.
-syntect = { version = "5", default-features = false, features = [
-  "default-syntaxes",
-  "regex-fancy",
-  "yaml-load",
-] }
+# Syntax highlighting for fenced code. The runtime and every grammar share the
+# same ABI window (tree-sitter 0.27 accepts language versions 13 through 15);
+# see `crates/intron-ui/src/syntax.rs` for the per-language crates and why a
+# grammar with no matching runtime is omitted. Grammars are compiled in now and
+# can be feature-gated or lazily loaded later.
+tree-sitter = "0.27.2"
+tree-sitter-highlight = "0.27.2"
+tree-sitter-bash = "0.25.1"
+tree-sitter-json = "0.24.8"
+tree-sitter-md = "0.5.4"
+tree-sitter-nix = "0.3.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-scheme = "0.25.0"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-yaml = "0.7.2"
 
 # Scripting. Pinned to the commit that compiles on current stable; crates.io
 # 0.2.0 hits a `pin!` type error with rustc 1.99.
