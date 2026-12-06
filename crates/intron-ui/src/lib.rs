@@ -731,9 +731,6 @@ impl App {
                 Constraint::Length(1),
                 Constraint::Length(footer_height),
                 Constraint::Length(composer_height),
-                // One blank breathing row so the composer does not touch the
-                // bottom edge.
-                Constraint::Length(1),
             ])
             .split(area);
             let panel_area = chunks[2];
@@ -1544,13 +1541,23 @@ impl App {
     /// Route a key to whichever overlay is visible. Returns whether it was
     /// consumed; unhandled keys fall through to normal text editing.
     fn handle_overlay_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        // Some terminals (and tmux) send LF for Enter, which crossterm reports
+        // as Ctrl+J. A visible overlay must treat that as Enter; otherwise the
+        // command popup ignores the key and leaves `/model` in the composer.
+        let lf_enter =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('j');
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+            && !lf_enter
         {
             return false;
         }
-        let input = Input::from(key);
+        let input = if lf_enter {
+            Input::Enter
+        } else {
+            Input::from(key)
+        };
         if self.model_picker.is_some() {
             return self.handle_model_picker_key(input);
         }
@@ -3647,6 +3654,20 @@ mod tests {
     #[test]
     fn enter_acceptance_completes_and_submits_the_command() {
         let mut input = typed_input("/mo");
+        let mut popup = command_popup();
+        assert!(popup.sync_from_input(&input.content()));
+
+        assert_eq!(
+            handle_command_popup_input(&mut input, &mut popup, Input::Enter),
+            CommandPopupResponse::Submit("/model ".to_string())
+        );
+        assert_eq!(input.content(), "/model ");
+        assert!(!popup.is_visible());
+    }
+
+    #[test]
+    fn enter_on_the_exact_command_still_submits() {
+        let mut input = typed_input("/model");
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
 
