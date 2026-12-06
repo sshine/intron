@@ -15,6 +15,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
+use crate::transcript::SelectionMask;
+
 /// Leave a gap before the scrollbar instead of touching it, matching the
 /// activity details boxes.
 const RIGHT_GAP: u16 = 2;
@@ -101,14 +103,20 @@ pub(crate) fn height(block: &ShellBlock, width: u16) -> u16 {
 }
 
 /// Render the visible slice of a shell block. `skip` is the number of rows
-/// scrolled off the top of the block.
+/// scrolled off the top of the block; `mask_row` is the index of `area.y` in
+/// the transcript's selection mask.
 pub(crate) fn render(
     block: &ShellBlock,
     area: Rect,
     buf: &mut Buffer,
     skip: u16,
     theme: Theme,
+    mask: &mut SelectionMask,
+    mask_row: usize,
 ) -> Rect {
+    let Some(box_width) = box_width(area.width) else {
+        return area;
+    };
     let rows = rows(block, area.width);
     let color = border_color(block, theme);
     for (offset, row) in rows
@@ -120,23 +128,33 @@ pub(crate) fn render(
         let y = area
             .y
             .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+        let row_index = mask_row.saturating_add(offset);
         let rect = Rect {
             y,
             height: 1,
             ..area
         };
         match row {
-            Row::Top(text) => render_line(
-                Line::from(Span::styled(text.clone(), Style::default().fg(color))),
-                rect,
-                buf,
-                theme,
-            ),
-            Row::Body(text) => render_body(text, area.width, rect, buf, color, theme),
+            Row::Top(text) => {
+                // The top rule carries `$ command`; the command stays visible
+                // but is chrome, not output.
+                mask.exclude_row(row_index);
+                render_line(
+                    Line::from(Span::styled(text.clone(), Style::default().fg(color))),
+                    rect,
+                    buf,
+                    theme,
+                );
+            }
+            Row::Body(text) => {
+                // `│ ` and ` │` are the border and one cell of padding on each
+                // side. Everything between is output and stays selectable.
+                mask.exclude_range(row_index, 0, 2);
+                mask.exclude_range(row_index, box_width.saturating_sub(2), box_width);
+                render_body(text, area.width, rect, buf, color, theme);
+            }
             Row::Bottom => {
-                let Some(box_width) = box_width(area.width) else {
-                    continue;
-                };
+                mask.exclude_row(row_index);
                 render_line(
                     Line::from(Span::styled(
                         format!("╰{}╯", "─".repeat(usize::from(box_width.saturating_sub(2)))),

@@ -66,7 +66,9 @@ use shell_block::ShellBlock;
 use statusline::{
     STATUS_SEPARATOR, below_left, below_right, fit_composer_statusline, spinner_width,
 };
-use transcript::{CellPos, Selection, SelectionState, Transcript, TranscriptSnapshot};
+use transcript::{
+    CellPos, Selection, SelectionMask, SelectionState, Transcript, TranscriptSnapshot,
+};
 
 /// Why a model list was requested. The cache is warmed at boot; the full
 /// picker only opens when the user asks for it.
@@ -160,6 +162,9 @@ pub struct App {
     /// A `TurnActivity` stored beside a placeholder block in the message list.
     /// The placeholder keeps activity and prose in one ordered sequence.
     activities: RefCell<HashMap<usize, TurnActivity>>,
+    /// Markdown table and code-panel chrome, keyed by assistant block. Stored
+    /// beside the rendered `Text` because a `ContentBlock` carries no mask.
+    markdown_masks: RefCell<HashMap<usize, SelectionMask>>,
     /// Where each activity was last drawn, for click handling.
     activity_areas: RefCell<HashMap<usize, activity::ActivityArea>>,
     /// Compact `!` output panels, stored beside placeholder blocks in the
@@ -314,6 +319,7 @@ impl App {
             assistant_width: 0,
             table_style: TableStyle::default(),
             activities: RefCell::new(HashMap::new()),
+            markdown_masks: RefCell::new(HashMap::new()),
             activity_areas: RefCell::new(HashMap::new()),
             shell_blocks: RefCell::new(HashMap::new()),
             current_activity: None,
@@ -757,6 +763,7 @@ impl App {
                 &self.messages,
                 &self.activities,
                 &self.shell_blocks,
+                &self.markdown_masks,
                 &self.activity_areas,
                 &self.transcript_snapshot,
                 self.theme,
@@ -2344,6 +2351,7 @@ impl App {
             "clear" => {
                 self.messages = MessageList::new(self.theme);
                 self.activities.borrow_mut().clear();
+                self.markdown_masks.borrow_mut().clear();
                 self.activity_areas.borrow_mut().clear();
                 self.shell_blocks.borrow_mut().clear();
                 self.current_activity = None;
@@ -2850,16 +2858,19 @@ impl App {
         if self.assistant_index.is_none() {
             self.start_assistant();
         }
-        if let Some(index) = self.assistant_index
-            && let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index)
-        {
-            *content = markdown_text(
-                &display_text(text),
-                self.palette,
-                self.assistant_width.max(1),
-                self.table_style,
-            );
+        let Some(index) = self.assistant_index else {
+            return;
+        };
+        let output = markdown_text(
+            &display_text(text),
+            self.palette,
+            self.assistant_width.max(1),
+            self.table_style,
+        );
+        if let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index) {
+            *content = output.text;
         }
+        self.markdown_masks.borrow_mut().insert(index, output.mask);
     }
 
     /// Re-lay out the assistant block when the content width changes. The

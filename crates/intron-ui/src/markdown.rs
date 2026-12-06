@@ -25,6 +25,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::code_panel;
 use crate::theme::{CodeSurface, code_surface, theme_from_palette};
+use crate::transcript::SelectionMask;
+
+/// Rendered Markdown plus the selection mask for its table rules, separators
+/// and code-panel chrome. Mask rows line up one-for-one with `text.lines`.
+#[derive(Debug, Clone)]
+pub struct MarkdownOutput {
+    pub text: Text<'static>,
+    pub mask: SelectionMask,
+}
 
 /// Border and spacing options for a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,10 +227,11 @@ pub fn markdown_text(
     palette: Palette,
     width: u16,
     table_style: TableStyle,
-) -> Text<'static> {
+) -> MarkdownOutput {
     let theme = theme_from_palette(palette);
     let surface = code_surface(palette);
     let mut lines = Vec::new();
+    let mut mask = SelectionMask::default();
     let raw: Vec<&str> = text.lines().collect();
     let mut in_code = false;
     let mut code_lines: Vec<String> = Vec::new();
@@ -234,6 +244,7 @@ pub fn markdown_text(
             if in_code {
                 flush_code(
                     &mut lines,
+                    &mut mask,
                     &code_lines,
                     width,
                     theme,
@@ -259,22 +270,27 @@ pub fn markdown_text(
             continue;
         }
         if let Some((table, next)) = parse_table(&raw, index) {
-            lines.extend(layout_table(&table, width, table_style, theme));
+            let (table_lines, table_mask) = layout_table(&table, width, table_style, theme);
+            lines.extend(table_lines);
+            mask.append(&table_mask);
             index = next;
             continue;
         }
         if let Some(heading) = trimmed.strip_prefix("### ") {
             lines.push(heading_line(heading, theme));
+            mask.push_row();
             index += 1;
             continue;
         }
         if let Some(heading) = trimmed.strip_prefix("## ") {
             lines.push(heading_line(heading, theme));
+            mask.push_row();
             index += 1;
             continue;
         }
         if let Some(heading) = trimmed.strip_prefix("# ") {
             lines.push(heading_line(heading, theme));
+            mask.push_row();
             index += 1;
             continue;
         }
@@ -283,11 +299,13 @@ pub fn markdown_text(
             Style::default().fg(theme.text),
             Style::default().fg(theme.success),
         )));
+        mask.push_row();
         index += 1;
     }
     if in_code {
         flush_code(
             &mut lines,
+            &mut mask,
             &code_lines,
             width,
             theme,
@@ -295,20 +313,37 @@ pub fn markdown_text(
             code_language.take(),
         );
     }
-    Text::from(lines)
+    MarkdownOutput {
+        text: Text::from(lines),
+        mask,
+    }
 }
 
 /// Draw a fenced code block as the rail-and-surface panel. An unclosed fence
 /// renders the lines seen so far, so the panel grows while the reply streams.
+/// The mask records the rail, the padding and the whole language label as
+/// chrome; the code characters stay selectable.
 fn flush_code(
     lines: &mut Vec<Line<'static>>,
+    mask: &mut SelectionMask,
     code: &[String],
     width: u16,
     theme: Theme,
     surface: CodeSurface,
     language: Option<String>,
 ) {
+    let start = lines.len();
     code_panel::render(lines, code, width, theme, surface, language.as_deref());
+    for line in &lines[start..] {
+        let row = mask.push_row();
+        match code_panel::classify(line) {
+            Some(code_panel::LineKind::Label) => mask.exclude_row(row),
+            Some(code_panel::LineKind::Code) => {
+                mask.exclude_range(row, 0, code_panel::TEXT_INSET);
+            }
+            None => {}
+        }
+    }
 }
 
 fn heading_line(text: &str, theme: Theme) -> Line<'static> {
@@ -443,10 +478,10 @@ fn layout_table(
     width: u16,
     style: TableStyle,
     theme: Theme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, SelectionMask) {
     let columns = table.headers.len();
     if columns == 0 {
-        return Vec::new();
+        return (Vec::new(), SelectionMask::default());
     }
     let available = (width as usize).max(1);
 
@@ -482,6 +517,7 @@ fn layout_table(
 
     let segment_width = |index: usize| widths.get(index).copied().unwrap_or(0) + padding * 2;
     let mut lines = Vec::new();
+    let mut mask = SelectionMask::default();
 
     if glyphs.outer_top {
         let mut spans = vec![border_span(theme, glyphs.header.top_left)];
@@ -498,10 +534,10 @@ fn layout_table(
             };
             spans.push(border_span(theme, join));
         }
-        lines.push(Line::from(spans));
+        push_rule(&mut lines, &mut mask, Line::from(spans));
     }
 
-    lines.extend(table_row(
+    table_row(
         &headers,
         &widths,
         &table.alignments,
@@ -511,14 +547,16 @@ fn layout_table(
         &glyphs,
         glyphs.header.vertical,
         theme,
-    ));
+        &mut lines,
+        &mut mask,
+    );
 
     if glyphs.solid_header_rule {
-        lines.push(Line::from(border_run(
-            theme,
-            glyphs.header.horizontal,
-            total_width,
-        )));
+        push_rule(
+            &mut lines,
+            &mut mask,
+            Line::from(border_run(theme, glyphs.header.horizontal, total_width)),
+        );
     } else {
         let mut spans = vec![border_span(theme, glyphs.header.left_tee)];
         for index in 0..columns {
@@ -534,11 +572,11 @@ fn layout_table(
             };
             spans.push(border_span(theme, join));
         }
-        lines.push(Line::from(spans));
+        push_rule(&mut lines, &mut mask, Line::from(spans));
     }
 
     for row in &rows {
-        lines.extend(table_row(
+        table_row(
             row,
             &widths,
             &table.alignments,
@@ -548,7 +586,9 @@ fn layout_table(
             &glyphs,
             glyphs.body.vertical,
             theme,
-        ));
+            &mut lines,
+            &mut mask,
+        );
     }
 
     if glyphs.outer_bottom {
@@ -566,17 +606,24 @@ fn layout_table(
             };
             spans.push(border_span(theme, join));
         }
-        lines.push(Line::from(spans));
+        push_rule(&mut lines, &mut mask, Line::from(spans));
     }
 
     if total_width > available {
-        lines
+        lines = lines
             .into_iter()
             .map(|line| clamp_line(line, available))
-            .collect()
-    } else {
-        lines
+            .collect();
     }
+    (lines, mask)
+}
+
+/// Push a rule line that is entirely chrome: the mask excludes every column so
+/// a selection across the table cannot copy `─`, `┌` or `┼`.
+fn push_rule(lines: &mut Vec<Line<'static>>, mask: &mut SelectionMask, line: Line<'static>) {
+    let row = mask.push_row();
+    mask.exclude_row(row);
+    lines.push(line);
 }
 
 fn choose_chrome(
@@ -848,7 +895,9 @@ fn table_row(
     glyphs: &TableBorders,
     vertical: char,
     theme: Theme,
-) -> Vec<Line<'static>> {
+    lines: &mut Vec<Line<'static>>,
+    mask: &mut SelectionMask,
+) {
     let columns = widths.len();
     let wrapped: Vec<Vec<Vec<Span<'static>>>> = widths
         .iter()
@@ -860,49 +909,64 @@ fn table_row(
         .collect();
     let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
 
-    (0..height)
-        .map(|line_index| {
-            let mut spans = Vec::new();
-            if glyphs.separators {
-                spans.push(border_span(theme, vertical));
+    for line_index in 0..height {
+        // Every span is tagged with whether it is cell content. Borders,
+        // padding, alignment space and the gap between columns are chrome; the
+        // mask records exactly those spans, never a guess from a glyph.
+        let mut segments: Vec<(Span<'static>, bool)> = Vec::new();
+        if glyphs.separators {
+            segments.push((border_span(theme, vertical), false));
+        }
+        for (index, &width) in widths.iter().enumerate() {
+            let content = wrapped
+                .get(index)
+                .and_then(|lines| lines.get(line_index))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let content_width = spans_width(content);
+            let remaining = width.saturating_sub(content_width);
+            let alignment = alignments.get(index).copied().unwrap_or(CellAlign::Left);
+            let (left, right) = alignment_padding(remaining, alignment);
+            if padding > 0 {
+                segments.push((Span::styled(" ".repeat(padding), base), false));
             }
-            for (index, &width) in widths.iter().enumerate() {
-                let content = wrapped
-                    .get(index)
-                    .and_then(|lines| lines.get(line_index))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let content_width = spans_width(content);
-                let remaining = width.saturating_sub(content_width);
-                let alignment = alignments.get(index).copied().unwrap_or(CellAlign::Left);
-                let (left, right) = alignment_padding(remaining, alignment);
-                if padding > 0 {
-                    spans.push(Span::styled(" ".repeat(padding), base));
-                }
-                if left > 0 {
-                    spans.push(Span::styled(" ".repeat(left), base));
-                }
-                spans.extend(content.iter().cloned());
-                if right > 0 {
-                    spans.push(Span::styled(" ".repeat(right), base));
-                }
-                if padding > 0 {
-                    spans.push(Span::styled(" ".repeat(padding), base));
-                }
-                if index + 1 < columns {
-                    if glyphs.separators {
-                        spans.push(border_span(theme, vertical));
-                    } else if gap > 0 {
-                        spans.push(Span::styled(" ".repeat(gap), base));
-                    }
+            if left > 0 {
+                segments.push((Span::styled(" ".repeat(left), base), false));
+            }
+            segments.extend(content.iter().cloned().map(|span| (span, true)));
+            if right > 0 {
+                segments.push((Span::styled(" ".repeat(right), base), false));
+            }
+            if padding > 0 {
+                segments.push((Span::styled(" ".repeat(padding), base), false));
+            }
+            if index + 1 < columns {
+                if glyphs.separators {
+                    segments.push((border_span(theme, vertical), false));
+                } else if gap > 0 {
+                    segments.push((Span::styled(" ".repeat(gap), base), false));
                 }
             }
-            if glyphs.separators {
-                spans.push(border_span(theme, vertical));
+        }
+        if glyphs.separators {
+            segments.push((border_span(theme, vertical), false));
+        }
+
+        let row = mask.push_row();
+        let mut spans = Vec::with_capacity(segments.len());
+        let mut column = 0usize;
+        for (span, selectable) in segments {
+            let width = span.content.as_ref().width();
+            if !selectable && width > 0 {
+                let from = u16::try_from(column).unwrap_or(u16::MAX);
+                let to = u16::try_from(column.saturating_add(width)).unwrap_or(u16::MAX);
+                mask.exclude_range(row, from, to);
             }
-            Line::from(spans)
-        })
-        .collect()
+            column = column.saturating_add(width);
+            spans.push(span);
+        }
+        lines.push(Line::from(spans));
+    }
 }
 
 fn alignment_padding(remaining: usize, alignment: CellAlign) -> (usize, usize) {
@@ -964,8 +1028,10 @@ mod tests {
         plain_lines(&markdown_text(text, palette(), width, style))
     }
 
-    fn plain_lines(text: &Text<'static>) -> Vec<String> {
-        text.lines
+    fn plain_lines(output: &MarkdownOutput) -> Vec<String> {
+        output
+            .text
+            .lines
             .iter()
             .map(|line| {
                 line.spans
@@ -1390,6 +1456,50 @@ mod tests {
     }
 
     #[test]
+    fn a_table_mask_excludes_rules_and_separators_but_not_cells() {
+        let output = markdown_text(table_text(), palette(), 80, TableStyle::default());
+        let mask = output.mask;
+        // Rounded table: top rule, header, header rule, body row, bottom rule.
+        for rule in [0, 2, 4] {
+            assert!(
+                !mask.is_selectable(rule, 0),
+                "rule row {rule} must be excluded"
+            );
+        }
+        // Header row: border, padding, separator and padding are chrome; A and
+        // B are content.
+        for column in [0, 1, 3, 4, 5, 7, 8] {
+            assert!(!mask.is_selectable(1, column), "column {column} is chrome");
+        }
+        for column in [2, 6] {
+            assert!(
+                mask.is_selectable(1, column),
+                "column {column} is cell text"
+            );
+        }
+        assert!(mask.is_selectable(3, 2), "body cell 1 is selectable");
+        assert!(mask.is_selectable(3, 6), "body cell 2 is selectable");
+    }
+
+    #[test]
+    fn a_code_panel_mask_excludes_the_rail_padding_and_label() {
+        let output = markdown_text(
+            "```rust\nfn main() {}\n```",
+            palette(),
+            40,
+            TableStyle::default(),
+        );
+        let mask = output.mask;
+        // The label row is entirely chrome.
+        assert!(!mask.is_selectable(0, 2), "the language label is chrome");
+        // Code rows keep the rail and one padding cell out; the code text
+        // starts at TEXT_INSET.
+        assert!(!mask.is_selectable(1, 0), "the rail is chrome");
+        assert!(!mask.is_selectable(1, 1), "the padding is chrome");
+        assert!(mask.is_selectable(1, 2), "the code text is selectable");
+    }
+
+    #[test]
     fn a_language_label_is_not_part_of_the_code_text() {
         let text = markdown_text(
             "```scheme\n(define (f x) x)\n```",
@@ -1397,17 +1507,17 @@ mod tests {
             40,
             TableStyle::default(),
         );
-        let first = &text.lines[0];
+        let first = &text.text.lines[0];
         assert_eq!(
             crate::code_panel::classify(first),
             Some(crate::code_panel::LineKind::Label)
         );
         assert_eq!(
-            crate::code_panel::classify(&text.lines[1]),
+            crate::code_panel::classify(&text.text.lines[1]),
             Some(crate::code_panel::LineKind::Code)
         );
         assert!(
-            text.lines[0]
+            text.text.lines[0]
                 .spans
                 .iter()
                 .any(|span| span.content.contains("scheme"))
