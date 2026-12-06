@@ -556,7 +556,11 @@ impl App {
         // width.
         let screen = terminal.backend().size()?;
         let margin = if screen.width >= 100 { 3 } else { 1 };
-        self.ensure_assistant_layout(screen.width.saturating_sub(margin * 2));
+        // The transcript's scroll box steals its rightmost column when the
+        // content overflows vertically. Reserve that column up front so a table
+        // laid out here never runs under the scrollbar and wraps at the edge.
+        let content_width = screen.width.saturating_sub(margin * 2).saturating_sub(1);
+        self.ensure_assistant_layout(content_width);
         terminal.draw(|frame| {
             let screen_area = frame.area();
             // OpenCode's airy edge: a few columns of terminal background on
