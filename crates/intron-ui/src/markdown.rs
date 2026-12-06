@@ -14,12 +14,16 @@
 //! one screen row, which keeps the borders aligned and the streaming layout
 //! stable. There is no background panel behind a table.
 
+use intron_core::palette::Palette;
 use intron_core::table::TableBorderStyle;
 use promptui_core::theme::Theme;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::code_panel;
+use crate::theme::{CodeSurface, code_surface, theme_from_palette};
 
 /// Border and spacing options for a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,10 +214,12 @@ struct ParsedTable {
 /// give the block; table layout never emits a wider line.
 pub fn markdown_text(
     text: &str,
-    theme: Theme,
+    palette: Palette,
     width: u16,
     table_style: TableStyle,
 ) -> Text<'static> {
+    let theme = theme_from_palette(palette);
+    let surface = code_surface(palette);
     let mut lines = Vec::new();
     let raw: Vec<&str> = text.lines().collect();
     let mut in_code = false;
@@ -225,7 +231,14 @@ pub fn markdown_text(
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             if in_code {
-                flush_code(&mut lines, &code_lines, width, theme, code_language.take());
+                flush_code(
+                    &mut lines,
+                    &code_lines,
+                    width,
+                    theme,
+                    surface,
+                    code_language.take(),
+                );
                 code_lines.clear();
                 in_code = false;
             } else {
@@ -272,81 +285,29 @@ pub fn markdown_text(
         index += 1;
     }
     if in_code {
-        flush_code(&mut lines, &code_lines, width, theme, code_language.take());
+        flush_code(
+            &mut lines,
+            &code_lines,
+            width,
+            theme,
+            surface,
+            code_language.take(),
+        );
     }
     Text::from(lines)
 }
 
-/// A code panel is a different nuance from the user's message panel: a dark
-/// blue-grey surface with a blue border and green code.
-const CODE_BG: Color = Color::Rgb(16, 20, 26);
-/// Leave a small gap before the scrollbar.
-const CODE_RIGHT_GAP: u16 = 2;
-
-/// Draw a fenced code block as a bordered panel. An unclosed fence renders the
-/// lines seen so far, so the panel grows while the reply streams.
+/// Draw a fenced code block as the rail-and-surface panel. An unclosed fence
+/// renders the lines seen so far, so the panel grows while the reply streams.
 fn flush_code(
     lines: &mut Vec<Line<'static>>,
     code: &[String],
     width: u16,
     theme: Theme,
+    surface: CodeSurface,
     language: Option<String>,
 ) {
-    let box_width = width.saturating_sub(CODE_RIGHT_GAP).max(4);
-    let inner = usize::from(box_width.saturating_sub(4));
-    let border = Style::default().fg(theme.secondary).bg(CODE_BG);
-    let text_style = Style::default().fg(theme.success).bg(CODE_BG);
-
-    let label = language
-        .map(|language| format!(" {language} "))
-        .unwrap_or_default();
-    let label_width = label.width();
-    let mut top = vec![Span::styled("╭", border)];
-    if label.is_empty() || label_width + 3 > usize::from(box_width) {
-        top.push(Span::styled(
-            "─".repeat(usize::from(box_width.saturating_sub(2))),
-            border,
-        ));
-    } else {
-        top.push(Span::styled("─", border));
-        top.push(Span::styled(
-            label,
-            Style::default().fg(theme.text_muted).bg(CODE_BG),
-        ));
-        top.push(Span::styled(
-            "─".repeat(usize::from(box_width) - 3 - label_width),
-            border,
-        ));
-    }
-    top.push(Span::styled("╮", border));
-    lines.push(Line::from(top));
-
-    if code.is_empty() {
-        lines.push(code_line("", inner, border, text_style));
-    } else {
-        for line in code {
-            lines.push(code_line(line, inner, border, text_style));
-        }
-    }
-
-    let mut bottom = vec![Span::styled("╰", border)];
-    bottom.push(Span::styled(
-        "─".repeat(usize::from(box_width.saturating_sub(2))),
-        border,
-    ));
-    bottom.push(Span::styled("╯", border));
-    lines.push(Line::from(bottom));
-}
-
-fn code_line(text: &str, inner: usize, border: Style, text_style: Style) -> Line<'static> {
-    let clipped = crate::truncate_width(text, inner);
-    let padding = inner.saturating_sub(clipped.width());
-    Line::from(vec![
-        Span::styled("│ ", border),
-        Span::styled(clipped, text_style),
-        Span::styled(" ".repeat(padding), text_style),
-        Span::styled(" │", border),
-    ])
+    code_panel::render(lines, code, width, theme, surface, language.as_deref());
 }
 
 fn heading_line(text: &str, theme: Theme) -> Line<'static> {
@@ -779,13 +740,13 @@ fn clamp_line(line: Line<'static>, max: usize) -> Line<'static> {
 mod tests {
     use super::*;
 
-    fn theme() -> Theme {
-        Theme::default()
+    fn palette() -> Palette {
+        Palette::default()
     }
 
     fn render(text: &str, width: u16, border: TableBorderStyle) -> Vec<String> {
         let style = TableStyle { border, padding: 1 };
-        plain_lines(&markdown_text(text, theme(), width, style))
+        plain_lines(&markdown_text(text, palette(), width, style))
     }
 
     fn plain_lines(text: &Text<'static>) -> Vec<String> {
@@ -932,13 +893,13 @@ mod tests {
         };
 
         // Header alone is still prose.
-        let header = plain_lines(&markdown_text("| Language | Files |", theme(), 80, style));
+        let header = plain_lines(&markdown_text("| Language | Files |", palette(), 80, style));
         assert_eq!(header, ["| Language | Files |"]);
 
         // Header + delimiter opens the frame with no body rows.
         let open = plain_lines(&markdown_text(
             "| Language | Files |\n| --- | --- |",
-            theme(),
+            palette(),
             80,
             style,
         ));
@@ -955,7 +916,7 @@ mod tests {
         // A partial body row is included with the cells parsed so far.
         let partial = plain_lines(&markdown_text(
             "| Language | Files |\n| --- | --- |\n| Rust |",
-            theme(),
+            palette(),
             80,
             style,
         ));
@@ -964,7 +925,7 @@ mod tests {
         // A longer cell in a later row widens the first column.
         let full = plain_lines(&markdown_text(
             "| Language | Files |\n| --- | --- |\n| Rust | 12 |\n| Scheme | 3 |",
-            theme(),
+            palette(),
             80,
             style,
         ));
@@ -985,18 +946,19 @@ mod tests {
     fn code_fences_and_inline_code_are_not_tables() {
         let fenced = plain_lines(&markdown_text(
             "```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```",
-            theme(),
+            palette(),
             80,
             TableStyle::default(),
         ));
-        assert!(fenced[0].starts_with('╭'), "{fenced:?}");
-        assert!(fenced[1].contains("| A | B |"), "{fenced:?}");
-        assert!(fenced.last().is_some_and(|line| line.starts_with('╰')));
+        assert!(fenced[0].starts_with('▌'), "{fenced:?}");
+        assert!(fenced[0].contains("| A | B |"), "{fenced:?}");
         assert!(fenced.iter().all(|line| !line.contains('┬')));
+        assert!(fenced.iter().all(|line| !line.contains('╭')));
+        assert!(fenced.iter().all(|line| !line.contains('╰')));
 
         let inline = plain_lines(&markdown_text(
             "`| A | B |`\n`| --- | --- |`",
-            theme(),
+            palette(),
             80,
             TableStyle::default(),
         ));
@@ -1008,7 +970,7 @@ mod tests {
     fn a_malformed_delimiter_falls_back_to_literal_text() {
         let lines = plain_lines(&markdown_text(
             "| A | B |\n| nope | --- |\n| 1 | 2 |",
-            theme(),
+            palette(),
             80,
             TableStyle::default(),
         ));
@@ -1017,7 +979,7 @@ mod tests {
 
         let mismatched = plain_lines(&markdown_text(
             "| A | B |\n| --- |\n| 1 | 2 |",
-            theme(),
+            palette(),
             80,
             TableStyle::default(),
         ));
@@ -1028,7 +990,7 @@ mod tests {
     fn one_line_without_a_pipe_ends_the_table() {
         let lines = plain_lines(&markdown_text(
             "| A | B |\n| --- | --- |\n| 1 | 2 |\ndone",
-            theme(),
+            palette(),
             80,
             TableStyle::default(),
         ));
@@ -1040,7 +1002,7 @@ mod tests {
     fn a_second_table_after_prose_is_rendered_too() {
         let lines = plain_lines(&markdown_text(
             "intro\n\n| A |\n| --- |\n| 1 |\n\ntail",
-            theme(),
+            palette(),
             80,
             TableStyle::default(),
         ));
@@ -1050,20 +1012,23 @@ mod tests {
     }
 
     #[test]
-    fn a_code_fence_is_boxed_with_its_language_and_a_right_gap() {
+    fn a_code_fence_has_a_rail_label_and_a_right_gap_but_no_box() {
         let lines = plain_lines(&markdown_text(
             "```rust\nfn main() {}\n```",
-            theme(),
+            palette(),
             20,
             TableStyle::default(),
         ));
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.len(), 2, "one label row and one code row: {lines:?}");
         assert!(lines[0].contains("rust"), "{lines:?}");
-        assert!(lines[1].starts_with("│ "), "{lines:?}");
+        assert!(lines[0].starts_with('▌'), "{lines:?}");
+        assert!(lines[1].starts_with('▌'), "{lines:?}");
         assert!(lines[1].contains("fn main"), "{lines:?}");
-        assert!(lines[2].starts_with('╰'), "{lines:?}");
         for line in &lines {
-            assert_eq!(line.width(), 18, "box is 20 - 2 cells wide: {line:?}");
+            assert_eq!(line.width(), 18, "panel is 20 - 2 cells wide: {line:?}");
+            assert!(!line.contains('╭'), "{line:?}");
+            assert!(!line.contains('╰'), "{line:?}");
+            assert!(!line.contains('│'), "{line:?}");
         }
     }
 
@@ -1071,33 +1036,58 @@ mod tests {
     fn an_unclosed_code_fence_still_renders_and_grows() {
         let one = plain_lines(&markdown_text(
             "```\nalpha",
-            theme(),
+            palette(),
             30,
             TableStyle::default(),
         ));
         let two = plain_lines(&markdown_text(
             "```\nalpha\nbeta",
-            theme(),
+            palette(),
             30,
             TableStyle::default(),
         ));
-        assert_eq!(one.len(), 3, "{one:?}");
-        assert_eq!(two.len(), 4, "{two:?}");
-        assert!(one.last().is_some_and(|line| line.starts_with('╰')));
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!(one[0].contains("alpha"), "{one:?}");
         assert_eq!(one.last().map(|line| line.width()), Some(28));
     }
 
     #[test]
-    fn long_code_lines_are_truncated_inside_the_box() {
+    fn long_code_lines_are_truncated_inside_the_panel() {
         let lines = plain_lines(&markdown_text(
             "```\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n```",
-            theme(),
+            palette(),
             20,
             TableStyle::default(),
         ));
-        assert!(lines[1].contains('…'), "{lines:?}");
+        assert!(lines[0].contains('…'), "{lines:?}");
         for line in &lines {
             assert!(line.width() <= 18, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_language_label_is_not_part_of_the_code_text() {
+        let text = markdown_text(
+            "```scheme\n(define (f x) x)\n```",
+            palette(),
+            40,
+            TableStyle::default(),
+        );
+        let first = &text.lines[0];
+        assert_eq!(
+            crate::code_panel::classify(first),
+            Some(crate::code_panel::LineKind::Label)
+        );
+        assert_eq!(
+            crate::code_panel::classify(&text.lines[1]),
+            Some(crate::code_panel::LineKind::Code)
+        );
+        assert!(
+            text.lines[0]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("scheme"))
+        );
     }
 }

@@ -31,6 +31,16 @@ promptui-core = { git = "https://github.com/sshine/promptui.git", rev = "e9741b1
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
+# Syntax highlighting for fenced code. `regex-fancy` is the pure-Rust regex
+# engine: default-onig would drag oniguruma, a C library, into the Nix build.
+# Only the syntax grammars are needed; `default-themes` and `html` stay off
+# because the UI maps scopes to the palette instead of importing an RGB theme.
+syntect = { version = "5", default-features = false, features = [
+  "default-syntaxes",
+  "regex-fancy",
+  "yaml-load",
+] }
+
 # Scripting. Pinned to the commit that compiles on current stable; crates.io
 # 0.2.0 hits a `pin!` type error with rustc 1.99.
 scheme-rs = { git = "https://github.com/maplant/scheme-rs", rev = "41f249469c95498f2103eb30054892185f13e930", features = [

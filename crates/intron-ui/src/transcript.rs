@@ -22,6 +22,8 @@ use unicode_width::UnicodeWidthStr;
 
 use promptui_core::theme::Theme;
 
+use crate::code_panel::{self, TEXT_INSET};
+
 /// One blank row between blocks, matching the airy OpenCode transcript.
 const BLOCK_GAP: u16 = 1;
 /// Horizontal inset of the text inside a user panel.
@@ -80,6 +82,17 @@ pub struct TranscriptSnapshot {
     /// Visible row ranges (relative, inclusive) of the blocks drawn last. A
     /// triple click uses this to select a whole wrapped message or activity.
     blocks: Vec<(usize, usize)>,
+    /// Rows that belong to a fenced-code panel. Selection uses this to skip the
+    /// rail, the language label and the panel padding, which are chrome.
+    code_rows: HashMap<usize, CodeRow>,
+}
+
+/// A row inside a fenced-code panel. `panel` groups the label row with the code
+/// rows that follow it; `label` marks the language header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodeRow {
+    panel: usize,
+    label: bool,
 }
 
 /// One captured display cell. Spaces are a separate variant so sampling a
@@ -131,6 +144,7 @@ impl TranscriptSnapshot {
             area,
             rows,
             blocks: Vec::new(),
+            code_rows: HashMap::new(),
         }
     }
 
@@ -165,7 +179,8 @@ impl TranscriptSnapshot {
 
     /// The plain text under a selection: partial first and last lines, full
     /// lines in between, joined with `\n`. Trailing spaces are dropped and the
-    /// leading indentation is kept.
+    /// leading indentation is kept. Code-panel chrome (the rail, the language
+    /// label and the panel padding) is never part of the result.
     pub fn selection_text(&self, selection: Selection) -> String {
         let (start, end) = selection.normalized();
         let (Some(first), Some(last)) = (self.row_index(start.row), self.row_index(end.row)) else {
@@ -174,7 +189,9 @@ impl TranscriptSnapshot {
         let mut lines = Vec::with_capacity(last - first + 1);
         for index in first..=last {
             let row = &self.rows[index];
-            let (from, to) = self.columns(row, index, first, last, start, end);
+            let Some((from, to)) = self.columns(row, index, first, last, start, end) else {
+                continue;
+            };
             let mut text = String::new();
             for (col, width, symbol) in char_spans(row) {
                 if col < to && col.saturating_add(width) > from {
@@ -187,17 +204,31 @@ impl TranscriptSnapshot {
     }
 
     /// The word under a double click. Runs of letters and digits (including
-    /// `_`) are one word; whitespace and punctuation form their own runs.
+    /// `_`) are one word; whitespace and punctuation form their own runs. A
+    /// click on code chrome selects nothing.
     pub fn word_selection(&self, pos: CellPos) -> Option<Selection> {
-        let row = self.rows.get(self.row_index(pos.row)?)?;
+        let index = self.row_index(pos.row)?;
+        let row = self.rows.get(index)?;
+        let code = self.code_rows.get(&index).copied();
+        if code.is_some_and(|code| code.label) {
+            return None;
+        }
         let col = self.column_offset(pos.col);
+        let min_col = if code.is_some() {
+            usize::from(TEXT_INSET)
+        } else {
+            0
+        };
+        if col < min_col {
+            return None;
+        }
         let spans = char_spans(row);
-        let index = spans
-            .iter()
-            .position(|(start, width, _)| *start <= col && col < start + width)?;
+        let index = spans.iter().position(|(start, width, _)| {
+            *start >= min_col && *start <= col && col < start + width
+        })?;
         let class = classify(spans[index].2);
         let mut first = index;
-        while first > 0 && classify(spans[first - 1].2) == class {
+        while first > 0 && spans[first - 1].0 >= min_col && classify(spans[first - 1].2) == class {
             first -= 1;
         }
         let mut last = index;
@@ -215,9 +246,15 @@ impl TranscriptSnapshot {
     /// The whole rendered block (a wrapped message or activity) under a triple
     /// click, or the visible line when the block range is unknown. Panel
     /// padding is blank and therefore excluded; the accent rail is chrome, not
-    /// text, so the selection starts at the prose.
+    /// text, so the selection starts at the prose. A code block selects only
+    /// its code rows: the rail, padding and language label stay out.
     pub fn block_selection(&self, pos: CellPos) -> Option<Selection> {
         let index = self.row_index(pos.row)?;
+        if let Some(code) = self.code_rows.get(&index).copied()
+            && let Some(selection) = self.code_block_selection(code.panel)
+        {
+            return Some(selection);
+        }
         let Some((first, last)) = self
             .blocks
             .iter()
@@ -249,10 +286,60 @@ impl TranscriptSnapshot {
         ))
     }
 
+    /// A triple click inside a code panel selects all visible code lines of that
+    /// panel. The language label, the rail and the right padding are omitted.
+    fn code_block_selection(&self, panel: usize) -> Option<Selection> {
+        let code_rows: Vec<usize> = self
+            .code_rows
+            .iter()
+            .filter(|(_, row)| row.panel == panel && !row.label)
+            .map(|(index, _)| *index)
+            .collect();
+        let first = code_rows.iter().copied().min()?;
+        // End on the last row that actually paints a code character, so a
+        // trailing empty code line does not add blank lines to the copy.
+        let last = code_rows
+            .iter()
+            .copied()
+            .filter(|index| self.row_code_end(*index).is_some())
+            .max()?;
+        let last_col = self.row_code_end(last)?;
+        let first_row = self.rows.get(first)?;
+        let start = first_row
+            .first()
+            .and_then(CellText::symbol)
+            .filter(|symbol| *symbol == code_panel::RAIL)
+            .map_or(0, |_| usize::from(TEXT_INSET));
+        Some(Selection::new(
+            CellPos::new(self.area.y + first as u16, self.area.x + start as u16),
+            CellPos::new(self.area.y + last as u16, self.area.x + last_col as u16),
+        ))
+    }
+
+    /// The last code-text column on a row, ignoring the rail, the padding and
+    /// the panel fill. `None` means the row has no code text at all.
+    fn row_code_end(&self, index: usize) -> Option<usize> {
+        let row = self.rows.get(index)?;
+        char_spans(row)
+            .into_iter()
+            .filter(|(col, _, symbol)| {
+                *col >= usize::from(TEXT_INSET) && symbol.chars().any(|ch| !ch.is_whitespace())
+            })
+            .map(|(col, width, _)| col + width - 1)
+            .max()
+    }
+
     /// The whole visible line under a triple click, ignoring block ranges.
     pub fn line_selection(&self, pos: CellPos) -> Option<Selection> {
-        let row = self.rows.get(self.row_index(pos.row)?)?;
-        let start = if row.first().and_then(CellText::symbol) == Some("┃") {
+        let index = self.row_index(pos.row)?;
+        let row = self.rows.get(index)?;
+        let code = self.code_rows.get(&index).copied();
+        if code.is_some_and(|code| code.label) {
+            return None;
+        }
+        let start = if code.is_some() {
+            usize::from(TEXT_INSET)
+        } else if row.first().and_then(CellText::symbol) == Some("┃") {
             usize::from(PANEL_INSET)
         } else {
             0
@@ -287,7 +374,9 @@ impl TranscriptSnapshot {
         };
         for index in first..=last {
             let row = &self.rows[index];
-            let (from, to) = self.columns(row, index, first, last, start, end);
+            let Some((from, to)) = self.columns(row, index, first, last, start, end) else {
+                continue;
+            };
             let y = self.area.y + index as u16;
             for (col, width, _) in char_spans(row) {
                 if col < to && col.saturating_add(width) > from {
@@ -322,7 +411,10 @@ impl TranscriptSnapshot {
         last: usize,
         start: CellPos,
         end: CellPos,
-    ) -> (usize, usize) {
+    ) -> Option<(usize, usize)> {
+        if self.code_rows.get(&index).is_some_and(|code| code.label) {
+            return None;
+        }
         let mut from = if index == first {
             self.column_offset(start.col)
         } else {
@@ -333,13 +425,18 @@ impl TranscriptSnapshot {
         } else {
             row.len()
         };
-        // A row drawn with the user-panel rail starts with chrome, not text.
-        // Skipping it on every row keeps a multi-row selection from copying a
-        // column of `┃` when the selection touches the panel edge.
-        if from == 0 && row.first().and_then(CellText::symbol) == Some("┃") {
+        if self.code_rows.contains_key(&index) {
+            // A code row starts with a rail and one padding cell. Keep them out
+            // even when the selection begins at the panel edge or spans into
+            // the row from prose above.
+            from = from.max(usize::from(TEXT_INSET));
+        } else if from == 0 && row.first().and_then(CellText::symbol) == Some("┃") {
+            // A row drawn with the user-panel rail starts with chrome, not text.
+            // Skipping it on every row keeps a multi-row selection from copying
+            // a column of `┃` when the selection touches the panel edge.
             from = usize::from(PANEL_INSET).min(to);
         }
-        (from, to.min(row.len()))
+        Some((from, to.min(row.len())))
     }
 }
 
@@ -572,6 +669,8 @@ impl Scrollable for Transcript<'_> {
 
         let mut y = 0u16;
         let mut blocks = Vec::new();
+        let mut code_rows: HashMap<usize, CodeRow> = HashMap::new();
+        let mut panel_seq = 0usize;
         for (index, block) in self.messages.blocks().iter().enumerate() {
             let height = self.cached_height(index, block, area.width);
             if height == 0 {
@@ -612,16 +711,24 @@ impl Scrollable for Transcript<'_> {
                 continue;
             }
             match block {
-                ContentBlock::Message { role, content } => render_message(
-                    buf,
-                    rect,
-                    *role,
-                    content,
-                    skip,
-                    self.theme,
-                    self.user_rail,
-                    area.width,
-                ),
+                ContentBlock::Message { role, content } => {
+                    let rows = render_message(
+                        buf,
+                        rect,
+                        *role,
+                        content,
+                        skip,
+                        self.theme,
+                        self.user_rail,
+                        area.width,
+                        &mut panel_seq,
+                    );
+                    for (row, kind) in rows {
+                        if row >= area.y && row < area.bottom() {
+                            code_rows.insert(usize::from(row - area.y), kind);
+                        }
+                    }
+                }
                 ContentBlock::ToolCall { name, content } => {
                     render_tool(buf, rect, name, content, skip, self.theme)
                 }
@@ -643,6 +750,7 @@ impl Scrollable for Transcript<'_> {
         // applied. Copying then returns the visible text, wraps included.
         let mut snapshot = TranscriptSnapshot::capture(area, buf);
         snapshot.blocks = blocks;
+        snapshot.code_rows = code_rows;
         *self.snapshot.borrow_mut() = snapshot;
     }
 }
@@ -657,7 +765,8 @@ fn render_message(
     theme: Theme,
     user_rail: ratatui::style::Color,
     width: u16,
-) {
+    panel_seq: &mut usize,
+) -> Vec<(u16, CodeRow)> {
     let text_width = if role == Role::User {
         width.saturating_sub(PANEL_INSET)
     } else {
@@ -676,6 +785,8 @@ fn render_message(
     let text_end = text_start.saturating_add(lines);
     let visible_start = skip.max(text_start);
     let visible_end = skip.saturating_add(rect.height).min(text_end);
+    let code_rows =
+        code_rows_for_message(content, role, text_width, rect, skip, text_start, panel_seq);
     let text_x = if role == Role::User {
         rect.x.saturating_add(PANEL_INSET)
     } else {
@@ -713,6 +824,65 @@ fn render_message(
             .scroll((visible_start.saturating_sub(text_start), 0));
         paragraph.render(text_rect, buf);
     }
+    code_rows
+}
+
+/// Map the rendered code-panel lines of an assistant message onto screen rows,
+/// so the selection snapshot can tell code text from its chrome. Prose wraps,
+/// but a code line is clipped to one row; the cumulative wrapped height still
+/// gives the correct row for either.
+fn code_rows_for_message(
+    content: &Text,
+    role: Role,
+    text_width: u16,
+    rect: Rect,
+    skip: u16,
+    text_start: u16,
+    panel_seq: &mut usize,
+) -> Vec<(u16, CodeRow)> {
+    if role != Role::Assistant || rect.height == 0 {
+        return Vec::new();
+    }
+    let width = text_width.max(1);
+    let mut wrapped = text_start;
+    let mut current_panel: Option<usize> = None;
+    let mut rows = Vec::new();
+    for line in &content.lines {
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let height = count_wrapped_lines(&text, width);
+        let kind = code_panel::classify(line);
+        match kind {
+            Some(code_panel::LineKind::Label) => {
+                *panel_seq += 1;
+                current_panel = Some(*panel_seq);
+            }
+            Some(code_panel::LineKind::Code) => {
+                if current_panel.is_none() {
+                    *panel_seq += 1;
+                    current_panel = Some(*panel_seq);
+                }
+            }
+            None => current_panel = None,
+        }
+        if let Some(panel) = current_panel {
+            let label = matches!(kind, Some(code_panel::LineKind::Label));
+            for offset in 0..height {
+                let content_row = wrapped.saturating_add(offset);
+                if content_row >= skip && content_row < skip.saturating_add(rect.height) {
+                    rows.push((
+                        rect.y + content_row.saturating_sub(skip),
+                        CodeRow { panel, label },
+                    ));
+                }
+            }
+        }
+        wrapped = wrapped.saturating_add(height);
+    }
+    rows
 }
 
 fn render_tool(
@@ -774,6 +944,8 @@ fn render_muted_line(buf: &mut Buffer, rect: Rect, text: &str, theme: Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use intron_core::palette::Palette;
+    use promptui_core::widgets::message_list::Message;
 
     /// Build a snapshot the same way the draw path does: paint rows into a
     /// buffer and sample it. This exercises the wide-glyph continuation
@@ -785,6 +957,133 @@ mod tests {
             buf.set_string(0, index as u16, *row, Style::default());
         }
         TranscriptSnapshot::capture(area, &buf)
+    }
+
+    /// Render assistant Markdown through the real transcript path, so the
+    /// code-row metadata is produced exactly as it is during a live frame.
+    fn rendered(markdown: &str, width: u16, height: u16) -> TranscriptSnapshot {
+        let palette = Palette::default();
+        let theme = crate::theme::theme_from_palette(palette);
+        let content = crate::markdown::markdown_text(
+            markdown,
+            palette,
+            width,
+            crate::markdown::TableStyle::default(),
+        );
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::styled(Role::Assistant, content));
+        let activities = RefCell::new(HashMap::new());
+        let shell_blocks = RefCell::new(HashMap::new());
+        let activity_areas = RefCell::new(HashMap::new());
+        let snapshot = RefCell::new(TranscriptSnapshot::default());
+        let transcript = Transcript::new(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &activity_areas,
+            &snapshot,
+            theme,
+            theme.secondary,
+        );
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        transcript.render_scrolled(area, &mut buf, 0);
+        snapshot.into_inner()
+    }
+
+    fn row_text(snapshot: &TranscriptSnapshot, index: usize) -> String {
+        snapshot
+            .rows
+            .get(index)
+            .into_iter()
+            .flatten()
+            .filter_map(CellText::symbol)
+            .collect()
+    }
+
+    fn find_row(snapshot: &TranscriptSnapshot, needle: &str) -> usize {
+        (0..snapshot.rows.len())
+            .find(|index| row_text(snapshot, *index).contains(needle))
+            .unwrap_or_else(|| panic!("no row contains {needle:?}"))
+    }
+
+    const CODE_MARKDOWN: &str = "Here is code:\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n";
+
+    #[test]
+    fn a_drag_from_prose_into_code_copies_no_rail_label_or_padding() {
+        let snapshot = rendered(CODE_MARKDOWN, 40, 14);
+        let prose = find_row(&snapshot, "Here is code:");
+        let code = find_row(&snapshot, "let x");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(prose as u16, 0),
+            CellPos::new(code as u16, 20),
+        ));
+        assert!(text.contains("Here is code:"), "{text:?}");
+        assert!(text.contains("let x = 1;"), "{text:?}");
+        assert!(!text.contains("rust"), "language label leaked: {text:?}");
+        for forbidden in ['▌', '┃', '│', '╭'] {
+            assert!(
+                !text.contains(forbidden),
+                "chrome {forbidden:?} leaked: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_triple_click_on_a_code_line_copies_the_whole_code_block_only() {
+        let snapshot = rendered(CODE_MARKDOWN, 40, 14);
+        let code = find_row(&snapshot, "let x");
+        let selection = snapshot
+            .block_selection(CellPos::new(code as u16, 5))
+            .expect("the code row is selectable");
+        let text = snapshot.selection_text(selection);
+        assert_eq!(text, "fn main() {\n    let x = 1;\n}");
+    }
+
+    #[test]
+    fn a_triple_click_on_the_language_label_selects_the_code_below_it() {
+        let snapshot = rendered(CODE_MARKDOWN, 40, 14);
+        let label = find_row(&snapshot, "rust");
+        let selection = snapshot
+            .block_selection(CellPos::new(label as u16, 3))
+            .expect("the label belongs to the panel");
+        let text = snapshot.selection_text(selection);
+        assert_eq!(text, "fn main() {\n    let x = 1;\n}");
+        assert!(!text.contains("rust"), "{text:?}");
+    }
+
+    #[test]
+    fn a_double_click_on_a_code_word_does_not_include_the_rail() {
+        let snapshot = rendered(CODE_MARKDOWN, 40, 14);
+        let code = find_row(&snapshot, "main");
+        let column = row_text(&snapshot, code)
+            .find("main")
+            .expect("main is on the row");
+        let selection = snapshot
+            .word_selection(CellPos::new(code as u16, column as u16))
+            .expect("a word is under the cursor");
+        assert_eq!(snapshot.selection_text(selection), "main");
+
+        // The rail and padding are not words.
+        assert_eq!(snapshot.word_selection(CellPos::new(code as u16, 0)), None);
+        let label = find_row(&snapshot, "rust");
+        assert_eq!(
+            snapshot.word_selection(CellPos::new(label as u16, 3)),
+            None,
+            "the language label is chrome"
+        );
+    }
+
+    #[test]
+    fn a_triple_click_line_selection_of_empty_code_is_empty() {
+        let snapshot = rendered("```\n\n```\n", 30, 8);
+        let code = (0..snapshot.rows.len())
+            .find(|index| snapshot.code_rows.contains_key(index))
+            .expect("the empty code line is still a code row");
+        let selection = snapshot
+            .block_selection(CellPos::new(code as u16, 0))
+            .expect("the empty code line is selectable");
+        assert_eq!(snapshot.selection_text(selection), "");
     }
 
     #[test]
