@@ -33,7 +33,7 @@ pub struct Transcript<'a> {
     messages: &'a MessageList,
     activities: &'a RefCell<HashMap<usize, TurnActivity>>,
     /// Where each activity block was drawn last; the app uses it for clicks.
-    activity_areas: &'a RefCell<HashMap<usize, Rect>>,
+    activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
     theme: Theme,
     /// The accent rail on a user message. Kept separate from `theme.secondary`
     /// so tool borders can be muted without dulling the user panel.
@@ -48,7 +48,7 @@ impl<'a> Transcript<'a> {
     pub fn new(
         messages: &'a MessageList,
         activities: &'a RefCell<HashMap<usize, TurnActivity>>,
-        activity_areas: &'a RefCell<HashMap<usize, Rect>>,
+        activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
         theme: Theme,
         user_rail: ratatui::style::Color,
     ) -> Self {
@@ -64,7 +64,7 @@ impl<'a> Transcript<'a> {
 
     fn block_height(&self, index: usize, block: &ContentBlock, width: u16) -> u16 {
         if let Some(activity) = self.activities.borrow().get(&index) {
-            return activity.required_height(width);
+            return crate::activity::height(activity, width);
         }
         let text_width = width.max(1);
         match block {
@@ -180,13 +180,9 @@ impl Scrollable for Transcript<'_> {
                 width: area.width,
                 height: screen_height,
             };
-            if let Some(used) = self
-                .activities
-                .borrow_mut()
-                .get_mut(&index)
-                .and_then(|activity| activity.render(rect, buf))
-            {
-                self.activity_areas.borrow_mut().insert(index, used);
+            if let Some(activity) = self.activities.borrow().get(&index) {
+                let area = crate::activity::render(activity, rect, buf, skip, self.theme);
+                self.activity_areas.borrow_mut().insert(index, area);
                 continue;
             }
             match block {

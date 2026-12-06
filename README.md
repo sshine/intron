@@ -16,7 +16,10 @@ dialect here is R6RS as implemented by scheme-rs.
 
 Thoughts and tool calls are grouped per prose phase: a tool loop that spans
 several model turns stays one `+ N commands, N thoughts` line until new prose
-arrives. Click it to expand the turn.
+arrives. Click it to expand the turn. Item kinds are colour-coded (commands
+orange, thoughts cyan, edits purple, reads blue), command durations sit beside
+the title, and an expanded item opens its reasoning or output in a rounded,
+kind-coloured box.
 
 ![turn activity](docs/screenshot-turn-activity.png)
 

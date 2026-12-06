@@ -1,5 +1,6 @@
 //! The promptui terminal interface.
 
+mod activity;
 mod clipboard;
 mod log;
 mod markdown;
@@ -29,6 +30,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{MissedTickBehavior, interval};
 
+use activity::ActivityHit;
 use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::ModelChoice;
@@ -36,7 +38,7 @@ use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
 use markdown::{TableStyle, markdown_text};
-use promptui_core::input::{Input, MouseEvent as UiMouseEvent};
+use promptui_core::input::Input;
 use promptui_core::selection::Position;
 use promptui_core::text_input::{ClipboardSink, InputOutcome, TextInputState};
 use promptui_core::theme::Theme;
@@ -46,7 +48,7 @@ use promptui_core::widgets::popup::{Popup, PopupAction, PopupEntry, PopupPlaceme
 use promptui_core::widgets::scroll_box::ScrollBox;
 use promptui_core::widgets::text_field::TextField;
 use promptui_core::widgets::turn_activity::{
-    ActivityAction, ActivityItem, ActivityKind, ActivityStatus, TurnActivity,
+    ActivityItem, ActivityKind, ActivityStatus, TurnActivity,
 };
 use transcript::Transcript;
 
@@ -79,7 +81,7 @@ pub struct App {
     /// The placeholder keeps activity and prose in one ordered sequence.
     activities: RefCell<HashMap<usize, TurnActivity>>,
     /// Where each activity was last drawn, for click handling.
-    activity_areas: RefCell<HashMap<usize, Rect>>,
+    activity_areas: RefCell<HashMap<usize, activity::ActivityArea>>,
     /// The activity block for the current phase (prose segment). It survives
     /// tool-only turns so a long tool loop reads as one summary.
     current_activity: Option<usize>,
@@ -511,15 +513,11 @@ impl App {
                     screen_area,
                 );
             }
-            let transcript_theme = Theme {
-                secondary: self.theme.border,
-                ..self.theme
-            };
             let transcript = Transcript::new(
                 &self.messages,
                 &self.activities,
                 &self.activity_areas,
-                transcript_theme,
+                self.theme,
                 self.theme.secondary,
             );
             self.scroll
@@ -742,22 +740,32 @@ impl App {
             MouseEventKind::ScrollDown => self.scroll.scroll_down(MOUSE_SCROLL_LINES),
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                 // A click toggles a turn summary or an activity item. The areas
-                // come from the last draw, so they match what is on screen.
-                let event = UiMouseEvent::new(mouse.column, mouse.row);
-                let areas: Vec<(usize, Rect)> = self
+                // and row targets come from the last draw, so they match what
+                // is on screen.
+                let areas: Vec<(usize, activity::ActivityArea)> = self
                     .activity_areas
                     .borrow()
                     .iter()
-                    .map(|(index, rect)| (*index, *rect))
+                    .map(|(index, area)| (*index, area.clone()))
                     .collect();
-                for (index, rect) in areas {
-                    let mut activities = self.activities.borrow_mut();
-                    let Some(activity) = activities.get_mut(&index) else {
+                for (index, area) in areas {
+                    if mouse.column < area.rect.x
+                        || mouse.column >= area.rect.x.saturating_add(area.rect.width)
+                        || mouse.row < area.rect.y
+                        || mouse.row >= area.rect.y.saturating_add(area.rect.height)
+                    {
                         continue;
-                    };
-                    if activity.handle_mouse(event, rect) != ActivityAction::None {
-                        break;
                     }
+                    let row = usize::from(mouse.row.saturating_sub(area.rect.y));
+                    let hit = area.hits.get(row).copied().flatten();
+                    if let Some(activity) = self.activities.borrow_mut().get_mut(&index) {
+                        match hit {
+                            Some(ActivityHit::Summary) => activity.toggle_summary(),
+                            Some(ActivityHit::Item(item)) => activity.toggle_item(item),
+                            None => {}
+                        }
+                    }
+                    break;
                 }
             }
             _ => {}
