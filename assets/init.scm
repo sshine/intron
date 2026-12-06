@@ -15,10 +15,11 @@
   (lambda (_args)
     (string-append "intron in " (host/mode) " mode, cwd " (host/cwd))))
 
-(register-status!
+(register-status-item!
+  "below"
   "mode"
-  2
-  "left"
+  "right"
+  50
   (lambda () (string-append "[" (host/mode) "]")))
 
 (register-prompt-section!

@@ -46,6 +46,7 @@ use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
+use intron_scheme::registry::StatusSegment;
 use intron_server::Worker;
 use labels::{model_label, provider_label};
 use markdown::{TableStyle, markdown_text};
@@ -64,7 +65,8 @@ use promptui_core::widgets::turn_activity::{
 use scroll::{ScrollAccumulator, WheelDirection};
 use shell_block::ShellBlock;
 use statusline::{
-    STATUS_SEPARATOR, below_left, below_right, fit_composer_statusline, spinner_width,
+    STATUS_SEPARATOR, StatusItem, StatusRegion, StatusSide, below_status, builtin_below_items,
+    builtin_composer_items, centered_x, fit_composer_statusline, merge_status_items, spinner_width,
 };
 use transcript::{CellPos, Selection, SelectionState, Transcript, TranscriptSnapshot};
 
@@ -181,7 +183,7 @@ pub struct App {
     thought_started: Option<std::time::Instant>,
     /// tool call id -> (activity block, item index).
     tool_items: HashMap<String, (usize, usize)>,
-    scheme_status: Vec<(u8, String, String)>,
+    scheme_status: Vec<StatusSegment>,
     scheme_panes: Vec<(String, Vec<String>)>,
     footer_lines: Vec<String>,
     composer_lines: Vec<String>,
@@ -927,33 +929,25 @@ impl App {
         }
 
         // "ready" is noise: idle means no activity segment at all.
-        let activity = if self.activity == "ready" {
-            ""
-        } else {
-            self.activity.as_str()
-        };
-        let provider = self.worker.provider_name();
-        let text = fit_composer_statusline(
-            self.agent.current(),
-            activity,
-            &model_label(&self.model),
-            &provider_label(&provider),
-            self.effort.as_deref(),
-            area.width.saturating_sub(3) as usize,
-        );
+        let items = self.status_items();
+        let fitted = fit_composer_statusline(&items, area.width.saturating_sub(3) as usize);
         let mut remaining = area.width.saturating_sub(3) as usize;
         let mut spans = Vec::new();
-        if let Some((agent, rest)) = text.split_once(STATUS_SEPARATOR) {
-            push_status_span(&mut spans, agent, theme.accent, &mut remaining);
-            push_status_span(
-                &mut spans,
-                STATUS_SEPARATOR,
-                theme.text_muted,
-                &mut remaining,
-            );
-            push_status_span(&mut spans, rest, theme.text_muted, &mut remaining);
-        } else {
-            push_status_span(&mut spans, &text, theme.text_muted, &mut remaining);
+        for (index, item) in fitted.iter().enumerate() {
+            if index > 0 {
+                push_status_span(
+                    &mut spans,
+                    STATUS_SEPARATOR,
+                    theme.text_muted,
+                    &mut remaining,
+                );
+            }
+            let color = if item.id == "agent" {
+                theme.accent
+            } else {
+                theme.text_muted
+            };
+            push_status_span(&mut spans, &item.text, color, &mut remaining);
         }
         let line = Line::from(spans);
         let row = Rect {
@@ -965,23 +959,14 @@ impl App {
         Paragraph::new(line).style(background).render(row, buf);
     }
 
-    /// The row below the composer: the spinner keeps the left edge, then the
-    /// path, session and plugin segments, with context and the remaining
-    /// plugin segments right-aligned.
+    /// The row below the composer: the spinner keeps the left edge, and every
+    /// built-in item is right-aligned. A plugin may still ask for a left item,
+    /// but the default screen has only the spinner on the left.
     fn render_below_status(&self, area: Rect, buf: &mut Buffer) {
         if area.height == 0 {
             return;
         }
         let theme = self.theme;
-        let path = shorten_home(&self.cwd);
-        let scheme_left1 = self.status_left(1);
-        let scheme_left2 = self.status_left(2);
-        let scheme_right1 = self.status_right(1);
-        let scheme_right2 = self.status_right(2);
-        let context = context_status(self.context_tokens, self.context_window);
-        let right_text = below_right(&scheme_right1, context.as_deref(), &scheme_right2);
-        let right_width = display_width(&right_text);
-
         let busy = self.busy || self.shell_running;
         let spinner = spinner_width(&self.spinner_spec).min(area.width);
         let spinner_color = self
@@ -1006,12 +991,10 @@ impl App {
             }
         }
 
-        // Scrolling up pauses follow mode. Say so, or new output silently
-        // accumulates below a viewport that looks frozen.
-        let following = self.scroll.is_following();
         // The status row is another palette surface: thinking is the primary
         // orange, a finished/idle session is the success green, a `!` line is
         // purple, and a paused follow mode is blue.
+        let following = self.scroll.is_following();
         let base = if self.busy {
             theme.primary
         } else if self.shell_running {
@@ -1021,36 +1004,76 @@ impl App {
         } else {
             theme.success
         };
-        let mut left = below_left(&path, &self.session_id, &scheme_left1, &scheme_left2);
-        if let Some(flash) = self.flash_text() {
-            left = format!(" {flash}{STATUS_SEPARATOR}{}", left.trim_start());
-        }
-        if !following {
-            left.push_str(STATUS_SEPARATOR);
-            left.push_str("PgDn to follow");
-        }
+        let items = self.status_items();
+        let below = below_status(&items, area.width as usize, spinner as usize);
 
-        let left_x = area.x.saturating_add(spinner);
-        let max_left = (area.width as usize)
-            .saturating_sub(spinner as usize)
-            .saturating_sub(right_width + 1);
-        let left = truncate_width(&left, max_left);
-        let left_line = Line::from(Span::styled(left, Style::default().fg(theme.text_muted)));
-        let left_area = Rect {
-            x: left_x,
-            width: area.width.saturating_sub(spinner),
-            height: 1,
-            ..area
-        };
-        Paragraph::new(left_line)
+        if !below.left.is_empty() {
+            let left_area = Rect {
+                x: area.x.saturating_add(spinner),
+                width: area.width.saturating_sub(spinner),
+                height: 1,
+                ..area
+            };
+            Paragraph::new(Line::from(Span::styled(
+                below.left,
+                Style::default().fg(theme.text_muted),
+            )))
             .style(Style::default().bg(theme.bg))
             .render(left_area, buf);
+        }
 
-        let right = Line::from(Span::styled(right_text, Style::default().fg(base)));
-        Paragraph::new(right)
-            .alignment(Alignment::Right)
-            .style(Style::default().bg(theme.bg))
-            .render(area, buf);
+        if !below.right.is_empty() {
+            let mut spans = Vec::new();
+            for (index, item) in below.right.iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::styled(
+                        STATUS_SEPARATOR,
+                        Style::default().fg(theme.text_muted),
+                    ));
+                }
+                let color = match item.id.as_str() {
+                    // The path and session are context, not state: keep the
+                    // muted tone they had when they lived on the left.
+                    "path" | "session" => theme.text_muted,
+                    _ => base,
+                };
+                spans.push(Span::styled(
+                    item.text.trim().to_string(),
+                    Style::default().fg(color),
+                ));
+            }
+            // The trailing space keeps the rightmost item off the terminal
+            // edge, as the old right block did.
+            spans.push(Span::styled(" ", Style::default().fg(base)));
+            Paragraph::new(Line::from(spans))
+                .alignment(Alignment::Right)
+                .style(Style::default().bg(theme.bg))
+                .render(area, buf);
+        }
+
+        // A copied-to-clipboard confirmation is a transient toast, not a
+        // status item. It appears once, centred over the row, and never joins
+        // the path/session block.
+        if let Some(flash) = self.flash_text() {
+            let flash = truncate_width(flash, area.width as usize);
+            let width = display_width(&flash).min(area.width as usize) as u16;
+            if width > 0 {
+                let rect = Rect {
+                    x: area
+                        .x
+                        .saturating_add(centered_x(area.width as usize, width as usize) as u16),
+                    y: area.y,
+                    width,
+                    height: 1,
+                };
+                Paragraph::new(Line::from(Span::styled(
+                    flash,
+                    Style::default().fg(theme.text_muted).bg(theme.bg),
+                )))
+                .style(Style::default().bg(theme.bg))
+                .render(rect, buf);
+            }
+        }
     }
 
     /// Route one terminal event and report whether it needs a frame now or
@@ -3339,22 +3362,53 @@ impl App {
         }
     }
 
-    fn status_left(&self, row: u8) -> String {
-        self.scheme_status
-            .iter()
-            .filter(|(segment_row, side, _)| *segment_row == row && side == "left")
-            .map(|(_, _, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ")
+    /// Every built-in status component with the current values, merged with
+    /// the plugin items sampled from Scheme. A plugin item with a built-in id
+    /// replaces that built-in; an empty text hides it.
+    fn status_items(&self) -> Vec<StatusItem> {
+        // "ready" is noise: idle means no activity segment at all.
+        let activity = if self.activity == "ready" {
+            ""
+        } else {
+            self.activity.as_str()
+        };
+        let provider = self.worker.provider_name();
+        let context = context_status(self.context_tokens, self.context_window);
+        let mut builtins = builtin_below_items(
+            &shorten_home(&self.cwd),
+            &self.session_id,
+            context.as_deref(),
+            self.scroll.is_following(),
+        );
+        builtins.extend(builtin_composer_items(
+            self.agent.current(),
+            activity,
+            &model_label(&self.model),
+            &provider_label(&provider),
+            self.effort.as_deref(),
+        ));
+        merge_status_items(builtins, self.scheme_status_items())
     }
 
-    fn status_right(&self, row: u8) -> String {
+    /// Project Scheme registrations into the same model as the built-ins. An
+    /// unknown region or side is ignored rather than guessed: the bridges
+    /// validate both, and a stale registration should not move to the wrong
+    /// edge.
+    fn scheme_status_items(&self) -> Vec<StatusItem> {
         self.scheme_status
             .iter()
-            .filter(|(segment_row, side, _)| *segment_row == row && side == "right")
-            .map(|(_, _, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .filter_map(|entry| {
+                let region = StatusRegion::parse(&entry.region)?;
+                let side = StatusSide::parse(&entry.side)?;
+                Some(StatusItem::new(
+                    entry.name.clone(),
+                    region,
+                    side,
+                    entry.order,
+                    entry.text.clone(),
+                ))
+            })
+            .collect()
     }
 }
 
@@ -3487,7 +3541,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 /// What the background Scheme sampler observed for one frame: the status-row
 /// segments, the pane lines and the registry generation they came from.
 struct SchemeSnapshot {
-    status: Vec<(u8, String, String)>,
+    status: Vec<StatusSegment>,
     panes: Vec<(String, Vec<String>)>,
     footer: Vec<String>,
     composer: Vec<String>,

@@ -31,9 +31,27 @@ pub struct StatusEntry {
     pub plugin: String,
     pub scope: Scope,
     pub name: String,
-    pub row: u8,
+    /// `below` or `composer`. The old `register-status!` bridge always uses
+    /// `below`; `register-status-item!` can address either region.
+    pub region: String,
+    /// `left` or `right`. Ignored by composer items, which are ordered text.
     pub side: String,
+    pub order: i32,
+    /// Legacy order hint from `register-status!`. Kept for compatibility and
+    /// diagnostics; the UI places every below item by `order`.
+    pub row: u8,
     pub procedure: Procedure,
+}
+
+/// One sampled status item, ready to merge into the built-in defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusSegment {
+    pub name: String,
+    pub region: String,
+    pub side: String,
+    pub order: i32,
+    pub row: u8,
+    pub text: String,
 }
 
 pub struct PaneEntry {

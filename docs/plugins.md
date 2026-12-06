@@ -55,7 +55,7 @@ spinner-blips — A red Knight Rider blip that sweeps three times each way (load
 
 Everything is registered; adding a capability never means editing a
 dispatcher. The base kernel already provides tools, hooks, commands, keys,
-status segments and panes. Plugins add:
+status items and panes. Plugins add:
 
 | Registration | Effect |
 |---|---|
@@ -77,13 +77,75 @@ as their owner so reloads can remove them:
 ```scheme
 (register-command! "brief" "Summarize the session" (lambda (args) ...))
 (register-key! "C-u" (lambda () (composer/kill-line-start!) #f))
-(register-status! "mode" 2 "left" (lambda () (host/mode)))
+(register-status-item! "below" "mode" "right" 50 (lambda () (host/mode)))
 (register-pane! "todo" (lambda () '("todo: 0/0")))
 ```
 
-Status rows 1 and 2 are the existing two lines. Slots are sampled every 400 ms,
-so a timer updates a few times a second without a Scheme ticker. `footer` and
-`composer` are capped at six lines each.
+`footer` and `composer` slots are plain lines and are capped at six lines
+each. Status items, panes and slots are sampled every 400 ms, so a timer
+updates a few times a second without a Scheme ticker.
+
+## Status items
+
+Every built-in status component is an addressable item with a stable id, a
+region, a side, an order and a text procedure. The row below the composer and
+the line inside it are assembled from the same model.
+
+| Id | Region | Default side | Order |
+|---|---|---|---|
+| `path` | `below` | right | 10 |
+| `session` | `below` | right | 20 |
+| `context` | `below` | right | 30 |
+| `follow` | `below` | right | 40 |
+| `agent` | `composer` | left | 10 |
+| `activity` | `composer` | left | 20 |
+| `model` | `composer` | left | 30 |
+| `provider` | `composer` | left | 40 |
+| `effort` | `composer` | left | 50 |
+
+All built-in below items are right-aligned: the spinner is the only thing on
+the left by default. `follow` only emits `PgDn to follow` while follow mode is
+paused. The spinner is not a status item; it stays plugin-provided and pinned
+to the left.
+
+`(register-status-item! region name side order proc)` registers by explicit
+region and order:
+
+```scheme
+;; Override the path text; it stays on the right.
+(register-status-item! "below" "path" "right" 10
+  (lambda () (string-append (host/cwd) ":" (host/mode))))
+
+;; A custom composer item between the model and provider.
+(register-status-item! "composer" "clock" "left" 35
+  (lambda () (host/now)))
+
+;; Hide a built-in with an empty text.
+(register-status-item! "below" "session" "right" 20 (lambda () ""))
+
+;; Restore the built-in default: remove this plugin's own override.
+(unregister-status! "session")
+```
+
+An override replaces the built-in with the same id and region: its text, side
+and order all win. An empty text hides the item. A new id adds another item.
+Overrides are owned by the registering plugin, so a plugin cannot unregister
+another plugin's or init's item, and `,plugins-reload` drops the overrides and
+restores the built-ins. On a narrow terminal the right block keeps its
+rightmost items: the path drops first, then the session, before context and
+plugin timers are clipped.
+
+The old `(register-status! name row side proc)` remains supported. It maps to
+the `below` region, keeps `row` for compatibility, honours `side`, and defaults
+its order to the next registration after the built-ins. Rows 1 and 2 no longer
+mean separate lines; the item's `order` places it. An existing `init.scm` that
+registered `mode` as row 2 left keeps it on the left until that registration is
+changed to the right side; the generated default already uses the right.
+
+The composer line shortens the `model` item first when it is too wide; if the
+model is hidden or cannot absorb the overflow, the line truncates at its end.
+The `Copied N chars` confirmation is a transient centred toast over the below
+row, not a status item.
 
 ## Tools
 
@@ -180,7 +242,7 @@ same with `(host/clear-scope! 'agent)` and `(host/clear-scope! 'turn)`.
 from Scheme. A child agent has its own `agent:<child>` scope, so its
 registrations are cleared when it ends and never touch the parent's.
 
-A procedure called through `call_as` (commands, keys, status segments, hooks,
+A procedure called through `call_as` (commands, keys, status items, hooks,
 events and slots) registers as its plugin. A REPL form registers as the session.
 Only the model's `eval` tool registers as the turn, and only when it does not
 pass `persist: true`; a persisted change is appended to `init.scm` and replayed
@@ -327,6 +389,7 @@ render tree.
   renderable injection.
 - intron has no subagent sessions yet, so `subagent-meta` has no exact
   equivalent.
-- `,plugins-reload` clears plugin commands, keys, status segments, panes,
-  events, slots, prompt sections, hooks, providers and tools. Agent and turn
+- `,plugins-reload` clears plugin commands, keys, status items, panes, events,
+  slots, prompt sections, hooks, providers and tools. Agent and turn
   registrations survive a reload and are removed by `,scope clear agent|turn`.
+  A removed override restores the built-in status item.

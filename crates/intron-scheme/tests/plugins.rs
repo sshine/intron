@@ -75,9 +75,9 @@ async fn a_plugin_file_registers_events_slots_status_spinner_and_keys() {
 
     let status = kernel.status_segments().await;
     assert!(
-        status
-            .iter()
-            .any(|(row, side, text)| *row == 1 && side == "right" && text == "timer!"),
+        status.iter().any(|segment| {
+            segment.row == 1 && segment.side == "right" && segment.text == "timer!"
+        }),
         "{status:?}"
     );
 

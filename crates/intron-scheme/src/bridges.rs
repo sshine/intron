@@ -594,18 +594,111 @@ pub fn register_status(
         .status
         .write()
         .map_err(|_| Exception::error("status poisoned"))?;
-    status.retain(|entry| entry.name != name);
+    let order = next_status_order(&status);
+    status.retain(|entry| !(entry.name == name && entry.region == "below"));
     status.push(StatusEntry {
         plugin: host.current_plugin_name(),
         scope: host.current_scope(),
         name: name.clone(),
-        row: row as u8,
+        region: "below".to_string(),
         side,
+        order,
+        row: row as u8,
         procedure,
     });
     drop(status);
     host.bump();
     Ok(text(name))
+}
+
+/// Register one addressable status item in an explicit region and order.
+///
+/// `region` is `"below"` or `"composer"`; `side` is `"left"` or `"right"` and
+/// is ignored for composer items. Registering a built-in id such as `"path"`
+/// or `"model"` overrides it; an empty text hides it.
+#[bridge(name = "register-status-item!", lib = "(intron host)")]
+pub fn register_status_item(
+    region: Value,
+    name: Value,
+    side: Value,
+    order: f64,
+    procedure_value: Value,
+) -> Result<Value, Exception> {
+    let host = require_host()?;
+    let region = status_region(&value_to_string(&region)?)?;
+    let name = value_to_string(&name)?;
+    let side = status_side(&value_to_string(&side)?)?;
+    let procedure = procedure(&procedure_value)?;
+    let mut status = host
+        .status
+        .write()
+        .map_err(|_| Exception::error("status poisoned"))?;
+    status.retain(|entry| !(entry.name == name && entry.region == region));
+    status.push(StatusEntry {
+        plugin: host.current_plugin_name(),
+        scope: host.current_scope(),
+        name: name.clone(),
+        region,
+        side,
+        order: order as i32,
+        row: 0,
+        procedure,
+    });
+    drop(status);
+    host.bump();
+    Ok(text(name))
+}
+
+/// Remove the current plugin's own item with `name`.
+///
+/// A plugin cannot remove another plugin's or init's registration. Removing an
+/// override restores the built-in default on the next frame.
+#[bridge(name = "unregister-status!", lib = "(intron host)")]
+pub fn unregister_status(name: Value) -> Result<Value, Exception> {
+    let host = require_host()?;
+    let name = value_to_string(&name)?;
+    let owner = host.current_plugin_name();
+    let mut status = host
+        .status
+        .write()
+        .map_err(|_| Exception::error("status poisoned"))?;
+    let before = status.len();
+    status.retain(|entry| !(entry.plugin == owner && entry.name == name));
+    let removed = status.len() != before;
+    drop(status);
+    if removed {
+        host.bump();
+    }
+    Ok(text(name))
+}
+
+fn status_region(region: &str) -> Result<String, Exception> {
+    match region {
+        "below" | "composer" => Ok(region.to_string()),
+        other => Err(Exception::error(format!(
+            "register-status-item!: region must be \"below\" or \"composer\", got \"{other}\""
+        ))),
+    }
+}
+
+fn status_side(side: &str) -> Result<String, Exception> {
+    match side {
+        "left" | "right" => Ok(side.to_string()),
+        "" => Ok("left".to_string()),
+        other => Err(Exception::error(format!(
+            "register-status-item!: side must be \"left\" or \"right\", got \"{other}\""
+        ))),
+    }
+}
+
+/// New `register-status!` items land after the built-ins, in registration
+/// order. An explicit order can still place a new item anywhere.
+fn next_status_order(status: &[StatusEntry]) -> i32 {
+    status
+        .iter()
+        .map(|entry| entry.order)
+        .max()
+        .map_or(1000, |order| order.max(999).saturating_add(1))
 }
 
 #[bridge(name = "register-pane!", lib = "(intron host)")]

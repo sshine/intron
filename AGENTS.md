@@ -231,6 +231,38 @@ editing a dispatcher.
   Do not re-add promptui's `●` running marker or `— Running command: …` suffix;
   the status row owns the running verb.
 
+## Status items
+
+- Every built-in status component is a
+  `StatusItem { id, region, side, order, text }` in `intron-ui::statusline`.
+  `StatusRegion` is `Below` or `Composer`; `StatusSide` is `Left` or `Right`.
+  Do not add a built-in with a new dispatcher: add it to
+  `builtin_below_items` or `builtin_composer_items`.
+- Built-in below defaults: `path` (right, 10), `session` (right, 20), `context`
+  (right, 30), `follow` (right, 40; emits `PgDn to follow` only while paused).
+  Composer defaults: `agent` (10), `activity` (20), `model` (30), `provider`
+  (40), `effort` (50).
+- The spinner is not a text item. It stays plugin-provided, pinned left, and
+  `spinner_width` reserves its widest frame. No built-in below item is
+  left-aligned; a plugin may still register side `"left"` explicitly.
+- `StatusEntry`/`StatusSegment` carry `name`, `region`, `side`, `order`, `row`
+  and `text`. `register-status!` maps to `below`, preserves `row` for
+  compatibility, and takes a default order after the built-ins (a monotonic
+  max+1, starting at 1000). `register-status-item!` takes an explicit
+  `"below"`/`"composer"` region, `"left"`/`"right"` side and order.
+- A plugin overrides a built-in by registering the same id and region; text,
+  side and order all win. An empty text hides the item. `unregister-status!`
+  removes only the current plugin's own entry (same owner and name), so another
+  plugin's override or init's registration cannot be removed by mistake. A
+  reload clears plugin entries and restores the built-in.
+- The below renderer keeps the rightmost items when narrow: `fit_right_items`
+  drops from the left (path first, then session) and truncates the last item
+  only when it cannot fit alone. The composer line shortens the `model` item
+  first, then truncates the line at its end if the model is hidden or unable to
+  absorb the overflow.
+- The `Copied N chars` flash is a centred transient toast over the below row,
+  never a left status prefix and never a registered item.
+
 ## Project focus
 
 `RuntimeState` owns the project registry, the session index and the focused
