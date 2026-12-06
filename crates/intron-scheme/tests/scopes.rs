@@ -89,8 +89,8 @@ async fn registrations_are_cleared_by_scope() {
 
     // The REPL can clear its own scope explicitly.
     let listed = kernel.run_comma(",scope").await;
-    assert!(listed.repr.contains("session:s1"), "{}", listed.repr);
-    let cleared = kernel.run_comma(",scope clear session").await;
+    assert!(listed.repr.contains("agent:s1"), "{}", listed.repr);
+    let cleared = kernel.run_comma(",scope clear agent").await;
     assert!(cleared.ok, "{:?}", cleared.error);
     assert!(cleared.repr.contains("cleared 1"), "{}", cleared.repr);
     assert!(!status("session-status"));
@@ -103,7 +103,7 @@ async fn registrations_are_cleared_by_scope() {
             .ok
     );
     assert!(status("again"));
-    let removed = kernel.run_comma(",(host/clear-scope! 'session)").await;
+    let removed = kernel.run_comma(",(host/clear-scope! 'agent)").await;
     assert!(removed.ok, "{:?}", removed.error);
     assert!(!status("again"));
 }

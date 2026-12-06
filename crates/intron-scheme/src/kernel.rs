@@ -326,15 +326,15 @@ impl SchemeKernel {
     async fn eval_and_persist(&self, source: &str) -> ReplResult {
         let before = self.host.generation();
         let started = std::time::Instant::now();
-        // The REPL owns what it registers only for this session: a `,expr`
-        // that adds a status row or a key binding must not become part of
+        // The REPL owns what it registers only for this agent: a `,expr` that
+        // adds a status row or a key binding must not become part of
         // `init.scm`, or the next boot would resurrect an experiment. Settings
         // persist through their own path (`comma_set`).
         // `display`, `write`, `newline` and `write-char` are proxied to the
         // host buffer. Capturing under the interpreter lock makes a
         // `(begin ...)` with several writes concatenate in source order, and
         // an eval that fails still returns what it produced before the error.
-        let scope = self.host.session_scope();
+        let scope = self.host.agent_scope();
         let (result, output) = self.eval_captured_in_scope(scope, source).await;
         match result {
             Ok(values) => {
@@ -456,16 +456,15 @@ impl SchemeKernel {
                 self.ok(lines.join("\n"))
             }
             Some("clear") => {
-                let target = parts.next().unwrap_or("session");
+                let target = parts.next().unwrap_or("agent");
                 let scope = match target {
-                    "session" => self.host.session_scope(),
+                    "agent" | "session" => self.host.agent_scope(),
                     "turn" => match self.host.active_turn() {
                         Some(turn) => Scope::turn(self.host.session_id(), turn),
                         None => return self.fail("no turn is active"),
                     },
                     other => {
-                        return self
-                            .fail(format!("usage: ,scope clear session|turn (got {other})"));
+                        return self.fail(format!("usage: ,scope clear agent|turn (got {other})"));
                     }
                 };
                 let removed = {
@@ -474,7 +473,7 @@ impl SchemeKernel {
                 };
                 self.ok(format!("cleared {removed} registration(s) from {scope}"))
             }
-            Some(other) => self.fail(format!("usage: ,scope [clear session|turn] (got {other})")),
+            Some(other) => self.fail(format!("usage: ,scope [clear agent|turn] (got {other})")),
         }
     }
 
@@ -557,7 +556,7 @@ impl SchemeKernel {
             ",settings             show settings",
             ",set KEY VALUE        change a setting",
             ",scope                show registration scopes and counts",
-            ",scope clear session  drop session-owned registrations",
+            ",scope clear agent    drop agent-owned registrations",
             ",scope clear turn     drop the active turn's registrations",
             ",r PATH               re-evaluate a Scheme source file",
             ",swap                 re-evaluate every loaded source",

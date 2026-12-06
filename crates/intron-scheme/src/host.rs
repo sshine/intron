@@ -75,7 +75,7 @@ pub struct HostState {
     /// "current plugin" is unambiguous while `plugin_scope` is held.
     pub current_plugin: RwLock<Option<String>>,
     /// The owner recorded on a registration. `init.scm` runs in `Init`, plugin
-    /// setup in `Plugin(id)`, a REPL eval in `Session(id)` and an agent eval in
+    /// setup in `Plugin(id)`, a REPL eval in `Agent(id)` and an agent eval in
     /// `Turn`.
     pub current_scope: RwLock<Scope>,
     /// The active agent run, if any. `eval` from the loop can then register
@@ -205,8 +205,9 @@ impl HostState {
         }
     }
 
-    pub fn session_scope(&self) -> Scope {
-        Scope::session(self.session_id())
+    /// The root conversation agent's scope. A child agent uses its own id.
+    pub fn agent_scope(&self) -> Scope {
+        Scope::agent(self.session_id())
     }
 
     /// The active turn, or `None` outside an agent run.
@@ -218,11 +219,11 @@ impl HostState {
     }
 
     /// The scope an agent eval should register into: its turn when a run is
-    /// active, otherwise the session.
+    /// active, otherwise the agent.
     pub fn turn_scope(&self) -> Scope {
         match self.active_turn() {
             Some(turn) => Scope::turn(self.session_id(), turn),
-            None => self.session_scope(),
+            None => self.agent_scope(),
         }
     }
 

@@ -64,7 +64,7 @@ nix run .
   multi-line input, mouse-wheel scrolling, and per-turn `+ 12 commands, 8 thoughts, 4 reads` activity summaries that expand on click. `/` commands,
   `,` Scheme and `!` shell mode.
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
-  panes, prompt sections, and Init/Plugin/Session/Turn registration scopes.
+  panes, prompt sections, and Init/Plugin/Agent/Turn registration scopes.
 - Scheme plugins with events, footer/composer slots, composer edits, a custom
   spinner, model calls, terminal titles and persisted per-plugin state;
   ports of the agency OpenCode plugins live in `examples/plugins`.
@@ -181,10 +181,11 @@ line runs, and blue while follow mode is paused.
 ```
 
 A comma line in the TUI evaluates in the live image. Registrations it makes
-belong to the session, so `,scope clear session` discards an experiment without
-touching plugins or `init.scm`. The agent's `eval` tool is turn-scoped: what it
-registers is removed when the run ends, even on an error, unless it passes
-`persist: true`. `,scope` lists the current owner and the registration counts.
+belong to the current agent (the root conversation), so `,scope clear agent`
+discards an experiment without touching plugins or `init.scm`. The agent's
+`eval` tool is turn-scoped: what it registers is removed when the run ends, even
+on an error, unless it passes `persist: true`. `,scope` lists the current owner
+and the registration counts.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
 
 A shell-mode command is the shell next to the transcript: press `!` at an empty

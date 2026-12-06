@@ -470,7 +470,7 @@ pub fn clear_scope(scope: Value) -> Result<Value, Exception> {
         _ => value_to_string(&scope)?,
     };
     let target = match name.as_str() {
-        "session" => host.session_scope(),
+        "agent" | "session" => host.agent_scope(),
         "turn" => {
             let Some(turn) = host.active_turn() else {
                 return Ok(Value::from(0u64));
@@ -479,7 +479,7 @@ pub fn clear_scope(scope: Value) -> Result<Value, Exception> {
         }
         other => {
             return Err(Exception::error(format!(
-                "clear-scope!: expected 'session or 'turn, got {other}"
+                "clear-scope!: expected 'agent or 'turn, got {other}"
             )));
         }
     };

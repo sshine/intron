@@ -93,16 +93,17 @@ Every registration records an owner, and the owner decides what clears it:
 |---|---|---|
 | `init` | `init.scm`, boot defaults | never from Scheme |
 | `plugin:<id>` | a plugin's setup | `,plugins-reload` |
-| `session:<id>` | `,expr` in the REPL | `,scope clear session` |
+| `agent:<id>` | `,expr` and the root conversation | `,scope clear agent` |
 | `turn:<id>:<n>` | the model's `eval` tool | the end of every run |
 
 `,plugins-reload` removes only plugin-owned registrations and keeps init,
-session and turn ones, so a reload does not throw away a live experiment.
+agent and turn ones, so a reload does not throw away a live experiment.
 `,scope` prints the current owner and the registration count per scope.
-`,scope clear session` and `,scope clear turn` remove a scope; Scheme can do the
-same with `(host/clear-scope! 'session)` and `(host/clear-scope! 'turn)`.
+`,scope clear agent` and `,scope clear turn` remove a scope; Scheme can do the
+same with `(host/clear-scope! 'agent)` and `(host/clear-scope! 'turn)`.
 `init.scm` is only evaluated at boot, so its registrations cannot be cleared
-from Scheme.
+from Scheme. A child agent has its own `agent:<child>` scope, so its
+registrations are cleared when it ends and never touch the parent's.
 
 A procedure called through `call_as` (commands, keys, status segments, hooks,
 events and slots) registers as its plugin. A REPL form registers as the session.
@@ -252,5 +253,5 @@ render tree.
 - intron has no subagent sessions yet, so `subagent-meta` has no exact
   equivalent.
 - `,plugins-reload` clears plugin commands, keys, status segments, panes,
-  events, slots, prompt sections, hooks, providers and tools. Session and turn
-  registrations survive a reload and are removed by `,scope clear session|turn`.
+  events, slots, prompt sections, hooks, providers and tools. Agent and turn
+  registrations survive a reload and are removed by `,scope clear agent|turn`.
