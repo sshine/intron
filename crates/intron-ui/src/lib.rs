@@ -100,10 +100,10 @@ pub struct App {
     /// The activity block for the current phase (prose segment). It survives
     /// tool-only turns so a long tool loop reads as one summary.
     current_activity: Option<usize>,
-    /// The turn that created `current_activity`.
-    activity_turn: Option<u32>,
-    /// The turn currently being streamed.
-    current_turn: u32,
+    /// The activity block that will receive the current reasoning item. It is
+    /// reserved when the thought starts, before any answer prose, so a
+    /// reasoning-then-answer turn keeps the thought above the answer.
+    thought_block: Option<usize>,
     /// Whether the current turn has produced assistant prose. New prose closes
     /// the previous phase's activity.
     turn_prose: bool,
@@ -225,8 +225,7 @@ impl App {
             activity_areas: RefCell::new(HashMap::new()),
             shell_blocks: RefCell::new(HashMap::new()),
             current_activity: None,
-            activity_turn: None,
-            current_turn: 0,
+            thought_block: None,
             turn_prose: false,
             thought_text: String::new(),
             thought_started: None,
@@ -580,6 +579,9 @@ impl App {
                 // mirroring the space under the input at the screen bottom.
                 Constraint::Length(1),
                 Constraint::Length(input_height),
+                // One blank row below the input so the composer does not touch
+                // the bottom edge, matching the gap above it.
+                Constraint::Length(1),
             ])
             .split(area);
             let status_area = chunks[3];
@@ -707,18 +709,10 @@ impl App {
         let theme = self.theme;
         let path = shorten_home(&self.cwd);
         let scheme_right = self.status_right(1);
-        let right_text = if scheme_right.is_empty() {
-            format!("{} ", self.model)
-        } else {
-            format!("{} · {} ", self.model, scheme_right)
-        };
+        let right_text = status_right_text(&self.model, &scheme_right);
         let right_width = display_width(&right_text);
         let scheme_left = self.status_left(1);
-        let mut left_text = if scheme_left.is_empty() {
-            format!(" {path}  ·  {}", self.session_id)
-        } else {
-            format!(" {path}  ·  {}  ·  {}", self.session_id, scheme_left)
-        };
+        let mut left_text = status_left_text(&path, &self.session_id, &scheme_left);
         if display_width(&left_text) + right_width >= area.width as usize {
             left_text = format!(" {path}");
         }
@@ -755,11 +749,7 @@ impl App {
         if !scheme_right2.is_empty() {
             right_parts.push(scheme_right2);
         }
-        let right2_text = if right_parts.is_empty() {
-            String::new()
-        } else {
-            format!("{} ", right_parts.join("  ·  "))
-        };
+        let right2_text = status_parts_text(&right_parts);
         let right2_width = display_width(&right2_text);
         let scheme_left2 = self.status_left(2);
         // Scrolling up pauses follow mode. Say so, or new output silently
@@ -791,7 +781,7 @@ impl App {
         let separator =
             |spans: &mut Vec<Span<'static>>, remaining: &mut usize, started: &mut bool| {
                 if *started {
-                    push_status_span(spans, "  ·  ", base, remaining);
+                    push_status_span(spans, STATUS_SEPARATOR, base, remaining);
                 } else {
                     push_status_span(spans, " ", base, remaining);
                     *started = true;
@@ -1551,11 +1541,10 @@ impl App {
                 self.activity_areas.borrow_mut().clear();
                 self.shell_blocks.borrow_mut().clear();
                 self.current_activity = None;
-                self.activity_turn = None;
-                self.current_turn = 0;
                 self.turn_prose = false;
                 self.thought_text.clear();
                 self.thought_started = None;
+                self.thought_block = None;
                 self.tool_items.clear();
                 self.assistant_index = None;
                 self.assistant_text.clear();
@@ -1674,19 +1663,15 @@ impl App {
                 self.spinner_started = std::time::Instant::now();
                 self.activity = "thinking".to_string();
             }
-            AgentEvent::TurnStart { turn } => {
-                self.current_turn = turn;
+            AgentEvent::TurnStart { .. } => {
                 self.turn_prose = false;
                 self.activity = "thinking".to_string();
                 self.assistant_index = None;
                 self.assistant_text.clear();
                 self.assistant_dirty = false;
-                // Reserve the prose block now, before any activity is pushed, so
-                // prose always renders above the summary of the phase. A
-                // tool-only turn leaves it empty, and the transcript skips it.
-                self.start_assistant();
                 self.thought_text.clear();
                 self.thought_started = None;
+                self.thought_block = None;
             }
             AgentEvent::MessageStart { .. } => {}
             AgentEvent::MessageUpdate { update, .. } => self.on_update(update),
@@ -1784,7 +1769,7 @@ impl App {
             AgentEvent::TurnEnd { .. } => {
                 self.finish_activity(ActivityStatus::Done);
             }
-            AgentEvent::RunEnd { reason, turns, .. } => {
+            AgentEvent::RunEnd { reason, .. } => {
                 self.busy = false;
                 let status = if reason == "done" || reason == "aborted" {
                     ActivityStatus::Done
@@ -1793,35 +1778,34 @@ impl App {
                 };
                 self.finish_activity(status);
                 self.current_activity = None;
-                self.activity_turn = None;
-                self.activity = format!("{reason} after {turns} turn(s)");
+                // A normal finish is idle, not a status line. A failed or
+                // aborted run keeps only the short reason in the row; the
+                // transcript note carries the detail. The turn count belongs
+                // to the agent, not the status widget.
+                if reason == "done" {
+                    self.activity.clear();
+                } else {
+                    self.activity = reason.clone();
+                }
                 if reason != "done" {
                     self.note(format!("run ended: {reason}"));
                 }
             }
-            AgentEvent::LimitReached {
-                turns,
-                max_turns,
-                message,
-                hint,
-            } => {
+            AgentEvent::LimitReached { message, hint, .. } => {
                 self.busy = false;
                 self.finish_activity(ActivityStatus::Error);
                 self.current_activity = None;
-                self.activity_turn = None;
-                self.note(format!("{message} ({turns}/{max_turns}); {hint}"));
+                self.note(format!("{message}; {hint}"));
             }
             AgentEvent::AgentEnd => {
                 self.busy = false;
                 self.finish_activity(ActivityStatus::Done);
                 self.current_activity = None;
-                self.activity_turn = None;
             }
             AgentEvent::Error { message } => {
                 self.busy = false;
                 self.finish_activity(ActivityStatus::Error);
                 self.current_activity = None;
-                self.activity_turn = None;
                 self.note(format!("error: {message}"));
             }
         }
@@ -1832,14 +1816,11 @@ impl App {
             MessageUpdate::Delta { text } => {
                 if !self.turn_prose {
                     self.turn_prose = true;
-                    // New prose starts a new phase. Tool-only turns since the
-                    // last prose keep appending to the previous summary; once
-                    // prose arrives, the next thought or tool is a new block
-                    // below it. An activity created earlier in this same turn
-                    // stays, because the prose block is already above it.
-                    if self.activity_turn != Some(self.current_turn) {
-                        self.current_activity = None;
-                    }
+                    // New prose starts a new phase. Any activity that already
+                    // exists was created before this answer (a thought item or
+                    // a previous tool-only phase), so close it and let the next
+                    // thought or tool open a summary below the prose.
+                    self.current_activity = None;
                 }
                 if self.assistant_index.is_none() {
                     self.start_assistant();
@@ -1854,9 +1835,15 @@ impl App {
                 if self.thought_started.is_none() {
                     self.thought_started = Some(std::time::Instant::now());
                 }
-                // Defer the item until message end: then we know whether this
-                // turn introduced prose, and can attach the thought to the
-                // summary that follows that prose instead of the one before it.
+                // Reserve the activity when reasoning starts. The answer block
+                // is created lazily on its first delta, so a reasoning-then-
+                // answer turn keeps the thought above the answer instead of
+                // trailing a one-item summary below it.
+                if self.thought_block.is_none() {
+                    self.thought_block = Some(self.ensure_activity());
+                }
+                // Defer the item until message end so its details and duration
+                // are complete. The reserved block decides where it lands.
                 if self.thought_text.len() < ACTIVITY_DETAILS_BYTES {
                     let room = ACTIVITY_DETAILS_BYTES.saturating_sub(self.thought_text.len());
                     self.thought_text.extend(text.chars().take(room));
@@ -1910,16 +1897,15 @@ impl App {
         index
     }
 
-    /// The activity for the current assistant turn, created on its first
-    /// thought or tool call. Ensures an assistant block exists first, so prose
-    /// always renders above the summary that follows it.
+    /// The activity for the current phase, created on its first thought or
+    /// tool call. It is reused across tool-only turns so a long tool loop
+    /// reads as one summary.
     fn ensure_activity(&mut self) -> usize {
         if let Some(index) = self.current_activity {
             return index;
         }
         let index = self.push_activity();
         self.current_activity = Some(index);
-        self.activity_turn = Some(self.current_turn);
         index
     }
 
@@ -1965,22 +1951,21 @@ impl App {
         }
         self.thought_text.clear();
         self.thought_started = None;
+        self.thought_block = None;
     }
 
-    /// Attach this message's streamed reasoning to the right phase.
+    /// Attach this message's streamed reasoning to the phase it began in.
     ///
-    /// A turn that introduced prose starts a new phase, so its thought belongs
-    /// to the summary below that prose. A tool-only turn keeps the previous
-    /// summary and adds its thought there.
+    /// The block was reserved on the first reasoning delta, before any answer
+    /// prose, so the thought stays above the answer. Without a reserved block
+    /// (a message-end-only thought), create the current phase now.
     fn finish_thought(&mut self) {
+        let block = self.thought_block.take();
         let details = std::mem::take(&mut self.thought_text);
         if details.trim().is_empty() {
             return;
         }
-        if self.turn_prose && self.activity_turn != Some(self.current_turn) {
-            self.current_activity = None;
-        }
-        let block = self.ensure_activity();
+        let block = block.unwrap_or_else(|| self.ensure_activity());
         let title = thought_title(&details);
         let details = clip_details(&details);
         let duration = self
@@ -2295,6 +2280,38 @@ pub async fn run(worker: Worker, log: Arc<TuiLog>) -> std::io::Result<()> {
 fn display_width(text: &str) -> usize {
     use unicode_width::UnicodeWidthStr;
     text.width()
+}
+
+/// The one separator between status segments. A single space on each side
+/// keeps a dense second row readable without looking like a column break.
+const STATUS_SEPARATOR: &str = " · ";
+
+/// The left half of the first status row: path, session id, then any plugin
+/// segment for that row.
+fn status_left_text(path: &str, session_id: &str, scheme_left: &str) -> String {
+    if scheme_left.is_empty() {
+        format!(" {path}{STATUS_SEPARATOR}{session_id}")
+    } else {
+        format!(" {path}{STATUS_SEPARATOR}{session_id}{STATUS_SEPARATOR}{scheme_left}")
+    }
+}
+
+/// The model segment of the first status row, with its optional plugin part.
+fn status_right_text(model: &str, scheme_right: &str) -> String {
+    if scheme_right.is_empty() {
+        format!("{model} ")
+    } else {
+        format!("{model}{STATUS_SEPARATOR}{scheme_right} ")
+    }
+}
+
+/// Join the second row's right-hand parts (context, then plugin segments).
+fn status_parts_text(parts: &[String]) -> String {
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", parts.join(STATUS_SEPARATOR))
+    }
 }
 
 /// The second status row's context readout: `123.4K (24%)` when the provider
@@ -3144,5 +3161,174 @@ mod tests {
         assert_eq!(compact_tokens(12_000), "12K");
         assert_eq!(compact_tokens(123_400), "123.4K");
         assert_eq!(compact_tokens(1_200_000), "1.2M");
+    }
+
+    #[test]
+    fn status_segments_use_single_space_separators() {
+        assert_eq!(STATUS_SEPARATOR, " · ");
+        let left = status_left_text("~/p", "ses_1", "ctx");
+        assert_eq!(left, " ~/p · ses_1 · ctx");
+        assert_eq!(
+            status_left_text("~/p", "ses_1", ""),
+            " ~/p · ses_1",
+            "no plugin segment leaves no dangling separator"
+        );
+        let right = status_right_text("mock/scripted", "turn 3");
+        assert_eq!(right, "mock/scripted · turn 3 ");
+        let parts = status_parts_text(&["1.2K (24%)".to_string(), "0:03".to_string()]);
+        assert_eq!(parts, "1.2K (24%) · 0:03 ");
+        assert_eq!(status_parts_text(&[]), "");
+        for text in [left, right, parts] {
+            assert!(
+                !text.contains("  ·  "),
+                "double-space separator leaked into {text:?}"
+            );
+        }
+    }
+
+    fn isolate_xdg(root: &std::path::Path) {
+        for (name, dir) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_RUNTIME_DIR", "runtime"),
+        ] {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).expect("xdg dir");
+            // This is the only UI test that boots a worker, and it owns the
+            // process environment for its duration.
+            unsafe {
+                std::env::set_var(name, path);
+            }
+        }
+    }
+
+    async fn mock_worker(root: &std::path::Path) -> Worker {
+        Worker::new(intron_server::WorkerOptions {
+            cwd: Some(root.to_path_buf()),
+            provider: Some("mock".to_string()),
+            no_init: true,
+            no_skills: true,
+            ..intron_server::WorkerOptions::default()
+        })
+        .await
+        .expect("mock worker")
+    }
+
+    /// Blocks in transcript order, with activity placeholders named by what
+    /// the transcript actually draws there.
+    fn block_kinds(app: &App) -> Vec<&'static str> {
+        let activities = app.activities.borrow();
+        app.messages
+            .blocks()
+            .iter()
+            .enumerate()
+            .map(|(index, block)| {
+                if activities.contains_key(&index) {
+                    return "activity";
+                }
+                match block {
+                    ContentBlock::Message { role, .. } => match role {
+                        Role::Assistant => "assistant",
+                        Role::User => "user",
+                        Role::System => "system",
+                    },
+                    _ => "other",
+                }
+            })
+            .collect()
+    }
+
+    /// A thought becomes visible when reasoning starts, so it must land above
+    /// the answer block rather than trailing below it.
+    #[tokio::test]
+    async fn transcript_orders_thoughts_and_prose_by_phase() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        isolate_xdg(directory.path());
+        // The Scheme host is process-wide, so all three scenarios share one
+        // worker and one app per scenario subscribes to its events.
+        let worker = mock_worker(directory.path()).await;
+
+        // Reasoning then prose in one turn: activity above the answer.
+        let mut app = App::new(worker.clone());
+        app.on_agent_event(AgentEvent::TurnStart { turn: 1 });
+        app.on_update(MessageUpdate::ThinkingDelta {
+            text: "I should check the file.".to_string(),
+        });
+        app.on_update(MessageUpdate::Delta {
+            text: "Here is the answer.".to_string(),
+        });
+        let message = intron_core::message::Message::new(
+            intron_core::message::Role::Assistant,
+            vec![
+                intron_core::message::ContentBlock::Thinking {
+                    thinking: "I should check the file.".to_string(),
+                },
+                intron_core::message::ContentBlock::text("Here is the answer."),
+            ],
+        );
+        app.on_agent_event(AgentEvent::MessageEnd { message });
+        app.on_agent_event(AgentEvent::TurnEnd { turn: 1 });
+
+        assert_eq!(block_kinds(&app), ["system", "activity", "assistant"]);
+        {
+            let activities = app.activities.borrow();
+            let items = activities
+                .get(&1)
+                .expect("the thought activity is the second block")
+                .items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].kind, ActivityKind::Thought);
+        }
+
+        // A tool-only turn leaves no empty assistant block behind.
+        let mut app = App::new(worker.clone());
+        app.on_agent_event(AgentEvent::TurnStart { turn: 1 });
+        app.on_update(MessageUpdate::ThinkingDelta {
+            text: "I need the file list.".to_string(),
+        });
+        app.on_update(MessageUpdate::ToolCallStart {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+        });
+        let message = intron_core::message::Message::new(
+            intron_core::message::Role::Assistant,
+            vec![intron_core::message::ContentBlock::Thinking {
+                thinking: "I need the file list.".to_string(),
+            }],
+        );
+        app.on_agent_event(AgentEvent::MessageEnd { message });
+        app.on_agent_event(AgentEvent::TurnEnd { turn: 1 });
+
+        assert_eq!(block_kinds(&app), ["system", "activity"]);
+        {
+            let activities = app.activities.borrow();
+            let items = activities
+                .get(&1)
+                .expect("the tool-only turn activity")
+                .items();
+            assert_eq!(items.len(), 2);
+            assert!(
+                items.iter().any(|item| item.kind == ActivityKind::Thought),
+                "the streamed reasoning is kept in the activity"
+            );
+            assert!(
+                items.iter().any(|item| item.kind == ActivityKind::Command),
+                "the tool call is kept in the activity"
+            );
+        }
+
+        // Prose before a tool keeps the answer above the activity.
+        let mut app = App::new(worker.clone());
+        app.on_agent_event(AgentEvent::TurnStart { turn: 1 });
+        app.on_update(MessageUpdate::Delta {
+            text: "Let me look.".to_string(),
+        });
+        app.on_update(MessageUpdate::ToolCallStart {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+        });
+
+        assert_eq!(block_kinds(&app), ["system", "assistant", "activity"]);
     }
 }

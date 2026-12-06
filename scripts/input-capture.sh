@@ -60,8 +60,8 @@ start() {
 	INTRON_SCRIPT="$script" tmux -L "$socket" -f "$root/tmux.conf" \
 		new-session -d -s "$session" -x "${size%x*}" -y "${size#*x}" \
 		-c "$repo" bash "$root/launch.sh"
-	for _ in $(seq 1 75); do
-		capture | grep -Fq 'ready' && return 0
+	for _ in $(seq 1 225); do
+		capture | grep -Fq 'mock/scripted' && return 0
 		sleep 0.2
 	done
 	echo "input-capture: TUI never became ready" >&2
@@ -83,6 +83,22 @@ wait_for() {
 		sleep 0.15
 	done
 	echo "input-capture: timed out waiting for: $pattern" >&2
+	capture >&2 || true
+	return 1
+}
+
+# Wait for the run to stop owning the status row. Unlike `wait_for`, this works
+# when the reply is deliberately below a paused viewport: the busy label lives
+# on the status row, which is always visible.
+wait_until_quiet() {
+	local deadline=$((SECONDS + ${1:-20}))
+	while ((SECONDS < deadline)); do
+		if ! capture | grep -Eq 'thinking|running |calling |aborting'; then
+			return 0
+		fi
+		sleep 0.15
+	done
+	echo "input-capture: timed out waiting for the run to finish" >&2
 	capture >&2 || true
 	return 1
 }
@@ -109,12 +125,12 @@ for size in 120x40 80x24; do
 	assert_contains "shift+enter ($size)" 'first line'
 	assert_contains "shift+enter ($size)" 'second line'
 	assert_contains "shift+enter ($size)" 'third line'
-	if capture | grep -Fq 'done after'; then
+	if capture | grep -Fq 'mock provider (0)'; then
 		echo "input-capture: Shift+Enter submitted the prompt" >&2
 		exit 1
 	fi
 	send_key Enter
-	wait_for 'done after' 20
+	wait_for 'mock provider (0)' 20
 	capture >"$out/multiline-$size-submitted.txt"
 done
 
@@ -127,22 +143,22 @@ sleep 0.5
 capture >"$out/paste-120x40.txt"
 assert_contains 'bracketed paste' 'paste one'
 assert_contains 'bracketed paste' 'paste three'
-if capture | grep -Fq 'done after'; then
+if capture | grep -Fq 'mock provider (0)'; then
 	echo "input-capture: bracketed paste submitted early" >&2
 	exit 1
 fi
 send_key Enter
-wait_for 'done after' 20
+wait_for 'mock provider (0)' 20
 capture >"$out/paste-120x40-submitted.txt"
 
 # --- 3. History browsing: border tint, draft detach, draft restore -----------
 start 120x40
 send_lit 'older command'
 send_key Enter
-wait_for 'done after' 20
+wait_for 'mock provider (0)' 20
 send_lit 'newer command'
 send_key Enter
-wait_for 'done after' 20
+wait_for 'mock provider (1)' 20
 send_lit 'current draft'
 # The first Up walks to the start of the single visual line; the second
 # recalls the newest history entry.
@@ -196,7 +212,7 @@ assert_contains 'down through the draft' 'current draft'
 start 80x24
 send_lit 'first'
 send_key Enter
-wait_for 'done after' 20
+wait_for 'mock provider (0)' 20
 send_lit 'new'
 # The first Up moves to the visual start; the second recalls "first".
 send_key Up
@@ -361,8 +377,7 @@ sleep 0.4
 transcript_before=$(capture | head -n 34)
 printf '%s\n' "$transcript_before" >"$out/pgup-before-120x40.txt"
 capture >"$out/pgup-before-full-120x40.txt"
-wait_for 'done after' 30
-sleep 0.5
+wait_until_quiet 30
 transcript_after=$(capture | head -n 34)
 printf '%s\n' "$transcript_after" >"$out/pgup-after-120x40.txt"
 capture >"$out/pgup-after-full-120x40.txt"
@@ -422,7 +437,7 @@ if capture | grep -Fq 'Do you want to quit?'; then
 	echo "input-capture: ^C showed the modal while the agent was busy" >&2
 	exit 1
 fi
-wait_for 'after 1 turn(s)' 20
+wait_until_quiet 20
 capture >"$out/busy-abort-done-120x40.txt"
 send_lit 'still here'
 sleep 0.3

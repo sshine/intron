@@ -127,10 +127,10 @@ wait_for() {
 	return 1
 }
 
-wait_for 'ready' 15 || die "the TUI never reached the idle state"
+wait_for 'mock/scripted' 45 || die "the TUI never reached the idle state"
 tmux -L "$socket" send-keys -l -t "$session" "$prompt"
 tmux -L "$socket" send-keys -t "$session" Enter
-wait_for 'done after' 20 || die "the mock reply never completed"
+wait_for 'mock provider \(0\)' 20 || die "the mock reply never completed"
 
 text="$out/intron-$size.txt"
 ansi="$out/intron-$size.ansi"
@@ -139,7 +139,9 @@ tmux -L "$socket" capture-pane -e -p -t "$session" >"$ansi"
 
 grep -Fq 'intron · type a prompt' "$text" || die "banner missing; see $text"
 grep -Fq 'mock provider (0)' "$text" || die "reply missing; see $text"
-grep -Fq 'done after 1 turn' "$text" || die "done status missing; see $text"
+if grep -Fq 'done after' "$text"; then
+	die "the old done-after-turn status widget is still visible; see $text"
+fi
 grep -Fq 'mock/scripted' "$text" || die "model status missing; see $text"
 
 printf 'tmux-capture: wrote %s and %s\n' "$text" "$ansi"
