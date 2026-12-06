@@ -110,4 +110,26 @@ async fn mock_model_listing_and_provider_switching_stay_coherent() {
         intron_core::settings::Settings::load().table_style,
         intron_core::table::TableBorderStyle::Heavy
     );
+
+    // Persisting an agent or an effort must not make one-run CLI provider/model
+    // overrides permanent. Put a real configuration on disk, then write through
+    // a worker whose runtime selection is `mock`.
+    let disk = intron_core::settings::Settings {
+        provider: "opencode-go".to_string(),
+        model: "opencode-go/claude-haiku-5-5".to_string(),
+        ..intron_core::settings::Settings::default()
+    };
+    disk.save().expect("save disk settings");
+
+    worker.select_agent("Plan").expect("select agent");
+    let saved = intron_core::settings::Settings::load();
+    assert_eq!(saved.provider, "opencode-go");
+    assert_eq!(saved.model, "opencode-go/claude-haiku-5-5");
+    assert_eq!(saved.agent, "Plan");
+
+    worker.select_effort("high").expect("select effort");
+    let saved = intron_core::settings::Settings::load();
+    assert_eq!(saved.provider, "opencode-go");
+    assert_eq!(saved.model, "opencode-go/claude-haiku-5-5");
+    assert_eq!(saved.effort_for("mock/scripted"), Some("high"));
 }

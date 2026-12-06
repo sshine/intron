@@ -825,12 +825,18 @@ impl Worker {
                 .settings
                 .lock()
                 .map_err(|_| Error::message("settings poisoned"))?;
-            let selected = settings.set_agent(name)?;
-            if let Err(error) = settings.save() {
-                tracing::warn!(%error, "could not persist the agent selection");
-            }
-            selected
+            settings.set_agent(name)?
         };
+        // Persist the agent against the settings on disk. The runtime copy may
+        // carry one-run CLI provider/model overrides; saving it here would make
+        // those overrides permanent (e.g. a screenshot run with `--provider
+        // mock` would erase the user's real provider).
+        let mut persisted = Settings::load();
+        if let Err(error) = persisted.set_agent(&selected) {
+            tracing::warn!(%error, "could not persist the agent selection");
+        } else if let Err(error) = persisted.save() {
+            tracing::warn!(%error, "could not persist the agent selection");
+        }
         if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
             settings.agent = selected.clone();
             settings.agents = settings.agent_catalog();
@@ -843,16 +849,23 @@ impl Worker {
             return;
         }
         match self.inner.settings.lock() {
-            Ok(mut settings) => {
-                settings.set_effort(model, effort);
-                if let Err(error) = settings.save() {
-                    tracing::warn!(%error, "could not persist the model effort");
-                }
-            }
+            Ok(mut settings) => settings.set_effort(model, effort),
             Err(_) => return,
         }
         if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
             settings.set_effort(model, effort);
+        }
+        self.save_effort_to_disk(model, effort);
+    }
+
+    /// Persist one effort against the on-disk settings, preserving provider,
+    /// model and every other file field. The runtime settings may contain
+    /// one-run CLI overrides and must not be the source for this write.
+    fn save_effort_to_disk(&self, model: &str, effort: &str) {
+        let mut persisted = Settings::load();
+        persisted.set_effort(model, effort);
+        if let Err(error) = persisted.save() {
+            tracing::warn!(%error, "could not persist the model effort");
         }
     }
 
@@ -903,13 +916,11 @@ impl Worker {
                 .lock()
                 .map_err(|_| Error::message("settings poisoned"))?;
             settings.set_effort(&selection.model, level);
-            if let Err(error) = settings.save() {
-                tracing::warn!(%error, "could not persist the model effort");
-            }
         }
         if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
             settings.set_effort(&selection.model, level);
         }
+        self.save_effort_to_disk(&selection.model, level);
         selection.effort = Some(level.to_string());
         Ok(selection)
     }
