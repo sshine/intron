@@ -62,7 +62,7 @@ nix run .
 - promptui TUI with an OpenCode-style transparent layout: airy margins, a panel
   only for the user message and the composer, streaming text, status rows,
   multi-line input, mouse-wheel scrolling, and per-turn `+ 12 commands, 8 thoughts, 4 reads` activity summaries that expand on click. `/` commands,
-  `,` Scheme and `!` shell.
+  `,` Scheme and `!` shell mode.
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
   panes, prompt sections and a persisted `init.scm`.
 - Scheme plugins with events, footer/composer slots, composer edits, a custom
@@ -106,6 +106,9 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 |---|---|
 | `Enter` | submit |
 | `Shift+Enter`, `Alt+Enter` | newline |
+| `!` | at an empty composer, enter shell mode; the `!` is not inserted |
+| `Backspace` at the start of a shell command | leave shell mode |
+| `Esc` | leave shell mode, or dismiss a popup or the quit confirmation |
 | `Tab` | complete the selected slash command |
 | `Up`/`Down` | history at the buffer edges, line motion inside a multi-line composer |
 | `PgUp`/`PgDn` | scroll the transcript; PgUp pauses follow, PgDn at the bottom resumes it |
@@ -118,7 +121,6 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 | `^C` | abort a running turn; idle, show the quit confirmation |
 | `^C` twice | quit |
 | `^L` | clear and redraw the terminal |
-| `Esc` | dismiss a popup or the quit confirmation |
 | `^X` | unbound |
 
 The composer matches irciii spacing and darkens its border only while a sent
@@ -128,21 +130,27 @@ transcript; hold Shift while dragging to select text in most terminals.
 `^U`/`^Y` use arboard plus an OSC 52 fallback.
 
 The composer's border says where the line will go: blue for `/` commands, cyan
-for `,` Scheme, purple for `!` shell, and the prompt colour otherwise. The three
-prefixes never reach the model.
+for `,` Scheme, purple in shell mode, and the prompt colour otherwise. `/` and
+`,` never reach the model; a shell command never does either.
 
-`!command` runs in the session directory (or a focused project root) through the
-same `bash` tool the model uses, with the same timeout and output cap. Its
-output lands in the transcript already expanded, so a `!pwd` does not need a
-click to reveal the answer. It is not sent to the model, so a loud `!` line
-costs no tokens. `^C` aborts a running `!` line.
+Press `!` at an empty composer to enter shell mode. The `!` is invisible: the
+border changes and the buffer is the command, so type `pwd` and press Enter. An
+empty Enter or Backspace at the start of the command leaves the mode without
+running anything. The command runs in the session directory (or a focused
+project root) through the same `bash` tool the model uses, with the same timeout
+and output cap.
+
+The result is one compact panel: the command in the top rule (`$ pwd`, with no
+`!`) and the output inside, already visible, so nothing needs a click. Failures
+use the error colour in the border. It is not sent to the model, so a loud
+command costs no tokens. `^C` aborts a running command.
 
 ## Working directory and status
 
 A session's relative root is the directory you start intron in. Registered
 projects are an optional overlay: `project_focus` switches the root and
-`project_list` shows them, but tools and `!` commands never fall back to an
-implicit scratchpad directory.
+`project_list` shows them, but tools and shell-mode commands never fall back to
+an implicit scratchpad directory.
 
 The second status row shows the running activity on the left. On the right it
 shows the session context, for example `123.4K (24%)` from the last assistant
@@ -172,9 +180,10 @@ A comma line in the TUI evaluates in the live image. A form that changes a
 registry is appended to `~/.config/intron/init.scm` and replayed at startup.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
 
-A `!` line is the shell next to it: `!cargo test` runs in the session directory
-through the `bash` tool and prints its result in the transcript without
-prompting the model.
+A shell-mode command is the shell next to the transcript: press `!` at an empty
+composer, type `cargo test`, and press Enter. It runs in the session directory
+through the `bash` tool and prints one compact output panel without prompting the
+model.
 
 On first boot, a Guile-style `init.scm` is moved to
 `init.scm.guile-<timestamp>` and replaced with the R6RS default. The Guile

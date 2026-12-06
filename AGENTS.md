@@ -86,10 +86,20 @@ editing a dispatcher.
   log file), never stderr. ^L clears and redraws.
 - `/model`, `/provider` and `,set model` persist to settings.json; the startup
   path must load that file before choosing a provider.
-- The three composer prefixes are entry points, not prompts: `/` commands, `,`
-  Scheme and `!` shell never reach the model, and each has its own border
-  colour. `!` runs through the `bash` tool so the timeout, output cap and
-  focused project root agree with a model's shell call.
+- The three composer entry points are not prompts: `/` commands, `,` Scheme and
+  shell mode never reach the model, and each has its own border colour. `!` is
+  a mode trigger only at the start of an empty composer; the `!` is not
+  inserted. Backspace at the start of the command (or Esc) leaves the mode; an
+  empty Enter leaves it without running anything. Shell commands run through
+  the `bash` tool so the timeout, output cap and focused project root agree with
+  a model's shell call.
+- A shell command renders one compact `ShellBlock` panel, not a `TurnActivity`:
+  the command sits in the top rule without the `!`, the output is wrapped and
+  clipped inside, and an error uses the error border colour. The status row
+  already reports what is running.
+- The activity summary is counts only (`+ 7 commands, 13 thoughts, 25 tools`).
+  Do not re-add promptui's `●` running marker or `— Running command: …` suffix;
+  the status row owns the running verb.
 
 ## Project focus
 
