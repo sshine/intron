@@ -38,6 +38,29 @@ editing a dispatcher.
 - A Guile-style init.scm is moved to init.scm.guile-<timestamp> and replaced
   with the R6RS default on first boot.
 
+## Dynamic values and wire schemas
+
+- Scheme values are untyped. An empty list serialises to JSON `null`, and any
+  key can carry the wrong JSON kind. Every value that becomes a wire schema
+  (`define-tool`/`register-tool!` parameters, a Rust `ToolSpec`) is normalized
+  and then validated by `intron_core::tool` at the boundary.
+- `validate_parameters` checks the structural rules a provider needs: the root
+  and every `properties` value are objects, `required` is an array of names
+  that exist in `properties`, `type` is a JSON Schema type, and `items`,
+  `additionalProperties`, `enum` and the combinators have the right shape.
+  Failures carry a dotted path such as `properties.options.properties`.
+- Nothing is repaired silently. `normalize_parameters` returns
+  `(schema, Vec<SchemaProblem>)`, `ToolSpec::schema_warnings` keeps them, and
+  `register-tool!` logs a note naming the tool and path. `register-tool!`
+  raises after normalization if the schema is still invalid, so an init.scm or
+  plugin mistake fails at registration.
+- A Rust tool registered through `ToolRegistry::register` is checked without
+  panicking. An invalid tool stays reportable through `invalid_tools()`,
+  `,tools` and `state_json()["invalidTools"]`, and is omitted from
+  `schemas()`.
+- The agent validates again while building `request.tools` and logs an error
+  naming each omitted tool. Never send an unvalidated schema to a provider.
+
 ## Plugin rules
 
 - A plugin is a `.scm` file in `~/.config/intron/plugins` (or a directory with
