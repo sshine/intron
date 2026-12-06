@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -73,8 +73,10 @@ struct Cli {
     #[arg(long = "safe-mode", global = true)]
     safe_mode: bool,
 
-    #[arg(long = "log-level", default_value = "warn", global = true)]
-    log_level: String,
+    /// Tracing filter. Defaults to info in the TUI so a slow boot is visible,
+    /// and warn elsewhere.
+    #[arg(long = "log-level", global = true)]
+    log_level: Option<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -128,64 +130,34 @@ enum SessionCommand {
     Show { id: String },
 }
 
-#[derive(Clone)]
-struct SharedLog(Arc<Mutex<Box<dyn Write + Send>>>);
-
-impl Write for SharedLog {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut log = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        log.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let mut log = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        log.flush()
-    }
-}
-
-fn tui_log_writer() -> Arc<Mutex<Box<dyn Write + Send>>> {
-    let path = intron_core::config::log_file();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        Ok(file) => Arc::new(Mutex::new(Box::new(file) as Box<dyn Write + Send>)),
-        Err(_) => Arc::new(Mutex::new(
-            Box::new(std::io::sink()) as Box<dyn Write + Send>
-        )),
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let directive = match cli.log_level.as_str() {
+    let tui_mode = cli.command.is_none() && cli.prompt.is_none() && !cli.rpc;
+    // A TUI boot can spend a second in scheme-rs before the first frame. Show
+    // the progress on the terminal until the frame takes over.
+    let level = cli
+        .log_level
+        .as_deref()
+        .unwrap_or(if tui_mode { "info" } else { "warn" });
+    let directive = match level {
         "trace" => "trace",
         "debug" => "debug",
         "info" => "info",
         "error" => "error",
         _ => "warn",
     };
-    let filter = format!("{directive},arboard=off,wl_clipboard_rs=off,smithay_clipboard=off");
-    let tui_mode = cli.command.is_none() && cli.prompt.is_none() && !cli.rpc;
-    if tui_mode {
-        // A TUI owns the terminal: a log line on stderr becomes stray pixels
-        // in the composer. Keep logs in the state directory instead.
-        let log = tui_log_writer();
+    // cranelift logs the whole IR at info level; that would bury the startup
+    // steps we are trying to show.
+    let filter =
+        format!("{directive},arboard=off,wl_clipboard_rs=off,smithay_clipboard=off,cranelift=off");
+    let tui_log = tui_mode.then(intron_ui::TuiLog::open);
+    if let Some(log) = &tui_log {
+        let writer = Arc::clone(log);
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
             .with_ansi(false)
-            .with_writer(move || SharedLog(Arc::clone(&log)))
+            .with_writer(move || intron_ui::LogWriter::new(Arc::clone(&writer)))
             .try_init();
     } else {
         let _ = tracing_subscriber::fmt()
@@ -194,7 +166,7 @@ async fn main() -> ExitCode {
             .try_init();
     }
 
-    match run(cli).await {
+    match run(cli, tui_log).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("intron: {error}");
@@ -203,7 +175,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(mut cli: Cli) -> intron_core::Result<()> {
+async fn run(mut cli: Cli, tui_log: Option<Arc<intron_ui::TuiLog>>) -> intron_core::Result<()> {
     if let Some(command) = cli.command.take() {
         return run_command(command, &cli).await;
     }
@@ -263,7 +235,8 @@ async fn run(mut cli: Cli) -> intron_core::Result<()> {
         shutdown.clone(),
         path.clone(),
     ));
-    let outcome = intron_ui::run(worker).await;
+    let log = tui_log.expect("TUI mode creates a log sink");
+    let outcome = intron_ui::run(worker, log).await;
     shutdown.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&path);
     outcome.map_err(intron_core::Error::from)

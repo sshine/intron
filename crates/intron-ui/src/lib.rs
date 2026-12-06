@@ -1,8 +1,11 @@
 //! The promptui terminal interface.
 
 mod clipboard;
+mod log;
 mod markdown;
 mod transcript;
+
+pub use log::{LogWriter, TuiLog};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -217,7 +220,10 @@ impl App {
         }
     }
 
-    pub async fn run(mut self) -> io::Result<()> {
+    pub async fn run(mut self, log: Arc<TuiLog>) -> io::Result<()> {
+        // The terminal is about to be taken over. From here on, stderr would
+        // corrupt the frame; tracing moves into the bounded log buffer.
+        log.begin_tui();
         let mut terminal = ratatui::init();
         let _ = execute!(
             io::stdout(),
@@ -1950,8 +1956,8 @@ fn shorten_home(path: &str) -> String {
 }
 
 /// Run the terminal interface until the user quits.
-pub async fn run(worker: Worker) -> std::io::Result<()> {
-    App::new(worker).run().await
+pub async fn run(worker: Worker, log: Arc<TuiLog>) -> std::io::Result<()> {
+    App::new(worker).run(log).await
 }
 
 fn display_width(text: &str) -> usize {

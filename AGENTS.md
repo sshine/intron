@@ -80,7 +80,10 @@ editing a dispatcher.
   required for the paste branch to exist at all.
 - Only whole-buffer/line kills mirror to the OS clipboard. Word deletion must
   not initialize arboard; a compositor warning in the terminal corrupts the TUI.
-- TUI logs go to the state log file, never stderr. ^L clears and redraws.
+- Before the TUI takes the screen, tracing goes to stderr so a slow boot is
+  visible. `TuiLog::begin_tui()` runs immediately before `ratatui::init()`;
+  after that, lines go to the bounded in-memory buffer (mirrored to the state
+  log file), never stderr. ^L clears and redraws.
 - `/model`, `/provider` and `,set model` persist to settings.json; the startup
   path must load that file before choosing a provider.
 - The three composer prefixes are entry points, not prompts: `/` commands, `,`
