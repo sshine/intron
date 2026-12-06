@@ -28,8 +28,7 @@ governor multiplies 429s.
 - **Mid-stream retry billing** is restated below; the maintainer wants the
   trade-off explained rather than decided yet.
 - **Subagents inherit the parent's model** until agent profiles exist.
-- **Registration ownership is `Init`, `Plugin`, `Agent(id)`, `Turn{agent,
-  turn}`.** `Agent` replaces `Session` as the default ephemeral scope. The root
+- **Registration ownership is `Init`, `Plugin`, `Agent(id)`, `Turn{agent, turn}`.** `Agent` replaces `Session` as the default ephemeral scope. The root
   conversation agent uses the session id as its agent id; a child gets
   `Agent(child)`, so it cannot rewrite the parent's registrations. There is no
   separate "when do I use Session instead" decision: every eval belongs to an
@@ -1510,50 +1509,50 @@ agent loop; protocol versioning; long child transcripts in the widget.
 1. Should `endpoint` be part of the key identity? The same key through
    `INTRON_OPENCODE_BASE_URL` and the direct endpoint may share or separate
    quotas; the plan assumes separate.
-2. Is 30 days the right retention, and should the ledger be one database per
+1. Is 30 days the right retention, and should the ledger be one database per
    user or one per project? A per-project ledger makes "what did this project
    cost" cheap and "what did this key do" expensive.
-3. SQLite is shared across processes, but the governor is not. Are concurrent
+1. SQLite is shared across processes, but the governor is not. Are concurrent
    `intron -p` runs on one key expected enough to justify a cross-process
    governor (a lock file or a shared daemon), or is per-process pacing plus the
    ledger enough?
-4. Is a bundled SQLite build acceptable for every target (musl, CI, Nix), or
+1. Is a bundled SQLite build acceptable for every target (musl, CI, Nix), or
    should the ledger link a system SQLite? The plan chooses bundled to avoid a
    version mismatch.
-5. Should the database live in `$XDG_STATE_HOME` (the plan) or
+1. Should the database live in `$XDG_STATE_HOME` (the plan) or
    `$XDG_DATA_HOME` with the sessions? State says "derived and deletable"; data
    says "part of the user's history".
-6. What exactly should `task` return: final text only, or a structured envelope
+1. What exactly should `task` return: final text only, or a structured envelope
    with child session id, usage, and touched files? The parent may want to
    resume or fork the child.
-7. Full access includes `eval` when the parent has it. Should `eval` be denied
+1. Full access includes `eval` when the parent has it. Should `eval` be denied
    for children by default even though `write` and `bash` are allowed? It is the
    one tool that can rewrite the parent's own runtime.
-8. Should dangerous tools default to `Ask`, and where would the approval prompt
+1. Should dangerous tools default to `Ask`, and where would the approval prompt
    live (composer popup, transcript line, terminal prompt)? The plan ships a
    deny-list and no prompt.
-9. Does a child see the parent's `Agent`-scoped Scheme tools? The plan says no:
+1. Does a child see the parent's `Agent`-scoped Scheme tools? The plan says no:
    only `Init`, `Plugin`, the child's own `Agent`, and its `Turn`.
-10. How does a plugin learn a child id and register something in its scope? The
-    `subagent` event payload can carry the id; is that enough, or does the bridge
-    need `(subagent/eval-in id source)`?
-11. `,expr` registrations stop auto-persisting to init.scm. Is an explicit
-    `,persist` acceptable, or should `autoPersist` promote an `Agent`
-    registration to `Init` with a warning printed in the transcript?
-12. Which calls enter a `Turn` scope: only the agent's `eval` tool, or every
-    Scheme evaluation while a turn is running? The current implementation opens
-    a turn in `Worker::prompt`, points the `eval` tool at it, and clears it on
-    every exit; hooks still call their plugin scope. Confirm that boundary.
-13. For background children, how should completion reach the parent: a steering
-    message, a follow-up message, or a synthetic user message with a
-    `<background-result>` envelope?
-14. Can we bump `PROTOCOL_VERSION` to 2 and emit `AgentEvent::Agent`, or must
-    external clients keep working? If the latter, the event needs a capability
-    negotiation or a one-release `Unknown` encoding.
-15. Should the ledger store the raw provider error body behind a debug flag? The
-    new HTTP error log stores an 8 KiB excerpt; should the ledger copy it?
-16. Should the governor gate per key or per `(key, model)`? Per key is
-    conservative; per model is more parallel but can exceed a key-wide limit.
+1. How does a plugin learn a child id and register something in its scope? The
+   `subagent` event payload can carry the id; is that enough, or does the bridge
+   need `(subagent/eval-in id source)`?
+1. `,expr` registrations stop auto-persisting to init.scm. Is an explicit
+   `,persist` acceptable, or should `autoPersist` promote an `Agent`
+   registration to `Init` with a warning printed in the transcript?
+1. Which calls enter a `Turn` scope: only the agent's `eval` tool, or every
+   Scheme evaluation while a turn is running? The current implementation opens
+   a turn in `Worker::prompt`, points the `eval` tool at it, and clears it on
+   every exit; hooks still call their plugin scope. Confirm that boundary.
+1. For background children, how should completion reach the parent: a steering
+   message, a follow-up message, or a synthetic user message with a
+   `<background-result>` envelope?
+1. Can we bump `PROTOCOL_VERSION` to 2 and emit `AgentEvent::Agent`, or must
+   external clients keep working? If the latter, the event needs a capability
+   negotiation or a one-release `Unknown` encoding.
+1. Should the ledger store the raw provider error body behind a debug flag? The
+   new HTTP error log stores an 8 KiB excerpt; should the ledger copy it?
+1. Should the governor gate per key or per `(key, model)`? Per key is
+   conservative; per model is more parallel but can exceed a key-wide limit.
 
 ### Resolved on 2026-12-06
 
