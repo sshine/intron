@@ -9,6 +9,49 @@ retry is another request against the same window. Building a ledger without a
 governor produces statistics nobody can act on; building subagents without a
 governor multiplies 429s.
 
+## Maintainer decisions (2026-12-06)
+
+- **A 429 may be either a short throttle or a 5-hour / 7-day plan window.** One
+  machine handles both: classify the failure, then wait for the window to
+  reset. The maintainer is currently at 86% of the 7-day window with about ten
+  hours left, so the real response can be observed by deliberately exhausting
+  it.
+- **Observe before inferring.** Every failed provider HTTP response must be
+  logged with its status, headers (`Retry-After`, `x-ratelimit-*`, request
+  ids), endpoint and a body excerpt. A separate change adds
+  `$XDG_STATE_HOME/intron/http-errors.jsonl`; the inference in Part A is
+  written against that log, not against guesses.
+- **Sleep through a quota window; do not fail.** A 5-hour or 7-day reset is a
+  dormant state: the UI shows the agent as dormant with the reset time. Only
+  failures where waiting is pointless (invalid or expired key, account closed,
+  permission denied) fail immediately.
+- **Mid-stream retry billing** is restated below; the maintainer wants the
+  trade-off explained rather than decided yet.
+- **Subagents inherit the parent's model** until agent profiles exist.
+- **Registration ownership is `Init`, `Plugin`, `Agent(id)`, `Turn{agent,
+  turn}`.** `Agent` replaces `Session` as the default ephemeral scope. The root
+  conversation agent uses the session id as its agent id; a child gets
+  `Agent(child)`, so it cannot rewrite the parent's registrations. There is no
+  separate "when do I use Session instead" decision: every eval belongs to an
+  agent.
+- **Subagents are full actors, not just request/response children.** They are
+  first-class agents with their own session, focusable in the UI, a parent link
+  that is the default communication relation rather than a containment
+  restriction, and the ability to run for purposes other than replying to the
+  parent. Depth is configurable (`maxDepth`), not fixed at one.
+- **Child sessions appear** in the session list and index like any other
+  session.
+
+### Restated: mid-stream retry billing
+
+Suppose the provider has already streamed some tokens and then the request
+fails with a 429 or a dropped connection. The provider may still bill for the
+partial generation. A retry from scratch sends the whole prompt again and is
+billed again. The question is whether that duplicate cost is acceptable, or
+whether intron should keep the partial answer and leave the retry to the user.
+The plan currently keeps the partial answer and only retries before the first
+SSE frame.
+
 ## Recommendation
 
 1. Ship visible retry first. A 429 currently ends the run because
@@ -30,21 +73,24 @@ governor multiplies 429s.
 1. Put one concurrency governor per `Worker`, shared by the parent turn, plugin
    `generate_text`, and child agents. Gate per `(provider, key fingerprint)`,
    not per model, because advertised limits are key-scoped.
-1. Define a subagent as a child `Session` with `parentId`, a fresh context, its
-   own `Agent` loop, and a restricted `ToolRegistry`. Depth is 1 in v1.
-1. The first subagent slice is a synchronous `task` tool with the parent's
-   tools minus `task`, filtered by a deny-list permission policy. No background
-   children, no steering, no nested spawns. A child that outlives its parent is
-   a later problem, not a first-slice one.
+1. Define a subagent as a first-class child agent: its own `Session` with
+   `parentId`, a fresh context, its own `Agent` loop, its own registration
+   scope and a restricted `ToolRegistry`. The parent is the default
+   communication edge, not a containment boundary. `maxDepth` is configurable.
+1. The first subagent slice is still synchronous: a `task` tool with the
+   parent's tools minus `task`, filtered by a deny-list permission policy. The
+   data model and session records are actor-shaped from day one, so background
+   children, steering and focus in the overview arrive without a rewrite.
 1. Use promptui's existing `AgentOverview` widget for the overview instead of
    inventing tabs. It already has a tree, statuses, per-agent message lists,
    token counts, and `Ctrl+A` mode cycling. Use `Ctrl+D` for interrupt (the app
    already intercepts control keys before `Input::from`), and a separate filter
    key for inactive children because `Ctrl+A` is taken by the widget.
-1. Make registration lifetime explicit: `Init`, `Plugin(id)`, `Session(id)`,
-   `Turn{session,turn}`. REPL `,expr` registrations are Session-scoped and do
-   not auto-persist; a child is a Session with its own registrations, cleared
-   when the child ends.
+1. Make registration lifetime explicit: `Init`, `Plugin(id)`, `Agent(id)`,
+   `Turn{agent,turn}`. `Agent` is the default ephemeral scope; the root agent
+   uses the session id and a child has its own id. REPL `,expr` registrations
+   are agent-scoped and do not auto-persist. A child's registrations are
+   cleared when the child ends and never touch the parent's.
 1. Keep the parent of zero children behaviourally identical. Every new session
    field is optional; a new `subagent` entry kind is ignored by
    `Session::context_messages` and `RecapFacts`.
@@ -676,8 +722,9 @@ Invariants:
 
 - The parent sees only the `task` tool call and its result. Child prose and
   reasoning never enter the parent transcript.
-- A child cannot spawn another child in v1. Enforce by not registering `task` in
-  the child registry, not by a runtime check the model can argue with.
+- A child may spawn another child up to `maxDepth` (default 1). Enforce by
+  removing `task` from the registry at the leaf, not by a prompt the model can
+  argue with.
 - A child gets the same tool access as the parent by default. A permission
   policy can deny individual tools; a denial is enforced before execution, not
   by prompt.
@@ -827,10 +874,10 @@ generation, so late registration is already supported.
    filters `kind == "message"`, and `RecapFacts::from_path` skips entries with no
    message, so this is invisible to the model and to recaps.
 1. Give the child a scoped view over the live registry
-   (`ToolRegistry::for_scope(Session(child))`), not the parent's view. The view
-   exposes `Init`, every `Plugin`, the child's own `Session`, and its current
-   `Turn`, and hides `task` to enforce depth 1. It is live, so a plugin tool
-   registered after the child starts is visible; a parent `Session`-scoped tool
+   (`ToolRegistry::for_scope(Agent(child))`), not the parent's view. The view
+   exposes `Init`, every `Plugin`, the child's own `Agent`, and its current
+   `Turn`, and hides `task` at `maxDepth`. It is live, so a plugin tool
+   registered after the child starts is visible; a parent `Agent`-scoped tool
    is not. The permission policy is intersected with the parent's and carried
    in the child's `ToolContext`; remove denied tools from the view as well.
 1. Build the child prompt: the parent's `PromptSections` plus a `subagent`
@@ -1148,7 +1195,7 @@ Every registration carries a `RegistrationOwner`:
 `ToolRegistry` stores `{ tool, owner }` per entry. `for_scope(scope)` returns a
 cheap clone that shares the `Arc` inner data and adds a scope filter; `offered()`
 filters by owner visibility. That is what makes a child view live without
-copying the registry, and it is also how a `Session`-scoped REPL tool stays out
+copying the registry, and it is also how an `Agent`-scoped REPL tool stays out
 of a child.
 
 Scope entry and clearing:
@@ -1157,15 +1204,15 @@ Scope entry and clearing:
 |---|---|---|---|
 | `Init` | boot, `init.scm`, prelude | never (process lifetime) | the user's `define-tool` in init.scm |
 | `Plugin(id)` | plugin file load and setup | `,plugins-reload`, plugin teardown | a plugin's tool, command, status segment |
-| `Session(id)` | `,expr` / `(host/...)`, session-scoped plugin work | session end; `,session-clear` | a REPL experiment, a child-specific tool |
-| `Turn { session, turn }` | one agent turn, including hooks and the `eval` tool | turn end (`TurnEnd`) | a hook that registers a temporary tool |
+| `Agent(id)` | `,expr` / `(host/...)`, agent-scoped plugin work | agent end; `,scope clear agent` | a REPL experiment, a child-specific tool |
+| `Turn { agent, turn }` | one agent turn, including hooks and the `eval` tool | turn end (`TurnEnd`) | a hook that registers a temporary tool |
 
-The worker calls `kernel.clear_turn(session, turn)` on `TurnEnd`; the subagent
-manager calls `kernel.clear_session(child_id)` when a child ends. The kernel
+The worker calls `kernel.clear_turn(agent, turn)` on `TurnEnd`; the subagent
+manager calls `kernel.clear_agent(child_id)` when a child ends. The kernel
 already serializes `eval` with `plugin_scope`; rename that guard to a scope
 guard and hold both `current_plugin` and `current_scope` across the call.
 `call_as(plugin, procedure, args)` becomes `call_as(owner, procedure, args)`.
-`run_comma` enters `Session(self.host.session_id())`; plugin loading enters
+`run_comma` enters `Agent(self.host.session_id())`; plugin loading enters
 `Plugin(id)`; `initialize_with_init` enters `Init`. `load_plugins` currently
 calls `self.eval` directly, so a top-level `register-tool!` would be Init-owned;
 enter `Plugin(id)` around each file's forms (the file stem until
@@ -1176,35 +1223,35 @@ the event payload, not the scope that happened to be current on another task.
 `EvalTool::execute` ignores its `ToolContext` today. With `Turn` scope it must
 use it: add `turn: u32` to `ToolContext` (the `Agent` updates it before each
 tool batch) and call the kernel inside
-`Turn { session: ctx.session_id.clone(), turn: ctx.turn }`. A model's `eval`
-call is Turn-scoped; a `,expr` line is Session-scoped. Do not let the model's
+`Turn { agent: ctx.agent_id.clone(), turn: ctx.turn }`. A model's `eval`
+call is Turn-scoped; a `,expr` line is Agent-scoped. Do not let the model's
 eval register an Init tool.
 
 Clearing is by scope prefix:
 
 - `clear_scope(Plugin(id))` removes every entry whose scope is `Plugin(id)`, plus
   every entry whose `owner.plugin == Some(id)` regardless of scope. The second
-  clause cleans up a plugin that registered during a session and is then
+  clause cleans up a plugin that registered during an agent and is then
   reloaded.
-- `clear_session(id)` removes `Session(id)` and every `Turn { session: id, .. }`.
-- `clear_turn(session, turn)` removes only that turn's entries.
+- `clear_agent(id)` removes `Agent(id)` and every `Turn { agent: id, .. }`.
+- `clear_turn(agent, turn)` removes only that turn's entries.
 
-The subagent link: a child is a `Session`-scoped child. Its plugin/Scheme
-registrations use `Session(child_id)` and its turns use `Turn { child_id, .. }`.
-When the child ends, `clear_session(child_id)` removes everything it registered.
+The subagent link: a child is an `Agent`-scoped child. Its plugin/Scheme
+registrations use `Agent(child_id)` and its turns use `Turn { child_id, .. }`.
+When the child ends, `clear_agent(child_id)` removes everything it registered.
 The child's `ToolRegistry` is a scoped view over the live registry, filtered to
-the scopes visible to it: `Init`, every `Plugin`, `Session(child)`, and the
+the scopes visible to it: `Init`, every `Plugin`, `Agent(child)`, and the
 current `Turn`. A plugin can add a tool for a specific child by evaluating under
-the child's scope, and another session's registrations never leak in. A parent's
-`Session`-scoped REPL tool is not visible to a child; a `Plugin` tool is.
+the child's scope, and another agent's registrations never leak in. A parent's
+`Agent`-scoped REPL tool is not visible to a child; a `Plugin` tool is.
 
 Persistence changes with the scope. Today `run_comma` appends a changed form to
-`init.scm` when `autoPersist` is on. A `Session`-scoped registration must not be
+`init.scm` when `autoPersist` is on. An `Agent`-scoped registration must not be
 silently promoted to `Init` on the next boot, or the scope is a lie. Make
 persistence explicit: `,expr` does not auto-append; a new `,persist` command
 re-evaluates the form in `Init` scope and writes it. The `eval` tool is
-`Turn`-scoped and does not persist. Call this out in the changelog; it is a
-user-visible change.
+`Turn`-scoped and does not persist unless it passes `persist: true`. Call this
+out in the changelog; it is a user-visible change.
 
 Ephemeral tokens (capabilities that survive exactly one call) are a later
 layer. The scope model is the foundation: a token would be a `Turn`-scope entry
@@ -1215,9 +1262,9 @@ Tests:
 - Register one command, hook, and tool in each scope, clear the parent scope,
   and assert only the descendants disappear.
 - A plugin tool and hook disappear on `,plugins-reload`; today neither does.
-- A `,expr` tool survives `,plugins-reload` until the session ends, and is not
+- A `,expr` tool survives `,plugins-reload` until the agent ends, and is not
   written to init.scm.
-- A child's `Session`-scoped tool is visible to that child and absent from the
+- A child's `Agent`-scoped tool is visible to that child and absent from the
   parent and from a sibling child; it disappears when the child ends.
 - A `Turn`-scoped tool disappears after the turn.
 
@@ -1260,12 +1307,16 @@ is waiting.
 
 Touched:
 
+- `crates/intron-provider/src/http_log.rs` (new): the JSONL error record and
+  redaction, wired into every HTTP failure path. This is the instrument the
+  rest of the plan is written against and should ship with the first slice.
 - `crates/intron-provider/src/retry.rs` (new): header parsing, classification.
 - `crates/intron-provider/src/opencode.rs`: attempt loop before the first frame;
   record status; emit `ProviderEvent::Retry`; keep the synthetic error on
   exhaustion.
 - `crates/intron-ui/src/lib.rs`: interpret the `Unknown` retry payload; status
-  row and activity text; clear on completion.
+  row and activity text; clear on completion; a dormant state for a long quota
+  reset.
 - `crates/intron-core/src/provider.rs`: no change (Retry already exists).
 - `crates/intron-core/src/settings.rs`: `retryBudgetMs`, `retryMaxAttempts`.
 
@@ -1274,10 +1325,14 @@ Tests:
 - A local TCP server returns 429 with `Retry-After: 0`, then 200; assert two
   requests, one `Retry` event, and the final message.
 - HTTP-date `Retry-After`; malformed header falls back to backoff.
-- 401 is not retried; quota 429 is not retried; 503 is retried.
+- 401 is not retried; a permanent quota error is not retried; 503 is retried.
+- A 429 whose reset is hours away parks the agent as dormant and reports the
+  reset time rather than sleeping inside the request loop.
 - Abort during a 1 s wait returns `StopReason::Aborted` promptly.
 - UI unit test: an `Unknown` retry payload sets the status and clears on
   `MessageEnd`.
+- The HTTP error log records status, headers, request id and body excerpt, and
+  never the bearer token.
 
 Risks: a long `Retry-After` blocks a turn; the abort slice must be right. The
 existing provider test uses `INTRON_OPENCODE_BASE_URL` and `unsafe set_var`,
@@ -1359,7 +1414,7 @@ minimum-one case. Shrinking by holding permits overshoots briefly; document it.
 ### Milestone 4: registration scopes and full-access synchronous subagents
 
 Goal: the model can delegate work to a child that has the parent's tools, and a
-plugin can register something for one session or one child without leaking it.
+plugin can register something for one agent or one child without leaking it.
 
 This milestone includes the scope hierarchy because child registrations depend
 on it. Ship the scope work first inside the milestone; it is independently
@@ -1379,10 +1434,10 @@ Touched:
 - `crates/intron-tools/src/lib.rs`: `TaskTool`; no new search tools.
 - `crates/intron-scheme/src/host.rs`, `kernel.rs`, `plugin.rs`, `bridges.rs`:
   owner on every registry, scope-aware `call_as`, `clear_scope` /
-  `clear_session`, plugin reload by provenance, `,expr` Session scope and
-  explicit persist.
+  `clear_agent`, plugin reload by provenance, `,expr` Agent scope and explicit
+  persist.
 - `crates/intron-server/src/lib.rs`: `SubagentManager`, spawn/wait/cancel,
-  abort propagation, recovery, child entries, `clear_session` on child end.
+  abort propagation, recovery, child entries, `clear_agent` on child end.
 - `crates/intron-server/src/serve.rs`: `get_subagents`.
 - `crates/intron-ui/src/lib.rs`: `/subagents` table and status segment.
 
@@ -1398,8 +1453,9 @@ Tests:
 - The parent session has `subagent` entries and no child prose.
 - Reopening a parent marks an unfinished child `Interrupted` and appends the
   missing tool results.
-- A depth-2 spawn fails because `task` is absent.
-- Scope tests from C.8: clearing a session removes its turns; a child-scoped
+- At `maxDepth`, `task` is absent from the child registry; with a higher
+  `maxDepth`, a nested child can spawn.
+- Scope tests from C.8: clearing an agent removes its turns; a child-scoped
   tool is absent from the parent and a sibling; a plugin tool/hook disappears
   on reload; `,expr` is not written to init.scm.
 
@@ -1451,67 +1507,65 @@ agent loop; protocol versioning; long child transcripts in the widget.
 
 ## Open questions
 
-1. Is a 429 from OpenCode Go a throttle, a 5-hour/weekly/monthly plan limit, or
-   both? A sample response body would settle whether `gousagelimiterror` should
-   be classified as a quota error and never retried.
-1. Which rate-limit headers does OpenCode Go actually send? If it sends none,
-   inference is the only source and the confidence wording matters more than
-   the parser.
 1. Should `endpoint` be part of the key identity? The same key through
    `INTRON_OPENCODE_BASE_URL` and the direct endpoint may share or separate
    quotas; the plan assumes separate.
-1. Is 30 days the right retention, and should the ledger be one database per
+2. Is 30 days the right retention, and should the ledger be one database per
    user or one per project? A per-project ledger makes "what did this project
    cost" cheap and "what did this key do" expensive.
-1. SQLite is shared across processes, but the governor is not. Are concurrent
+3. SQLite is shared across processes, but the governor is not. Are concurrent
    `intron -p` runs on one key expected enough to justify a cross-process
    governor (a lock file or a shared daemon), or is per-process pacing plus the
    ledger enough?
-1. Is a bundled SQLite build acceptable for every target (musl, CI, Nix), or
+4. Is a bundled SQLite build acceptable for every target (musl, CI, Nix), or
    should the ledger link a system SQLite? The plan chooses bundled to avoid a
    version mismatch.
-1. Should the database live in `$XDG_STATE_HOME` (the plan) or
+5. Should the database live in `$XDG_STATE_HOME` (the plan) or
    `$XDG_DATA_HOME` with the sessions? State says "derived and deletable"; data
-   says "part of the user's history". Which is the intent?
-1. What is the longest `Retry-After` we are willing to sleep through? The plan
-   caps at 120 s and fails with the reset time; a 5-hour Go window would always
-   fail.
-1. Is duplicate billing on a mid-stream retry acceptable? If not, the partial
-   answer must be kept and the retry left manual, as this plan assumes.
-1. What exactly should `task` return: final text only, or a structured envelope
+   says "part of the user's history".
+6. What exactly should `task` return: final text only, or a structured envelope
    with child session id, usage, and touched files? The parent may want to
    resume or fork the child.
-1. Should child sessions appear in `session list` and the session index like
-   normal sessions, or be hidden unless a flag is passed?
-1. Should a child inherit the parent's model, or default to a cheaper model?
-   OpenCode inherits; a metered Go allowance may make a cheap explorer the
-   better default.
-1. Full access includes `eval` when the parent has it. Should `eval` be denied
+7. Full access includes `eval` when the parent has it. Should `eval` be denied
    for children by default even though `write` and `bash` are allowed? It is the
    one tool that can rewrite the parent's own runtime.
-1. Should dangerous tools default to `Ask`, and where would the approval prompt
+8. Should dangerous tools default to `Ask`, and where would the approval prompt
    live (composer popup, transcript line, terminal prompt)? The plan ships a
    deny-list and no prompt.
-1. Is depth 1 enough forever, or should `maxDepth` be configurable? If
-   configurable, deny the spawn at runtime as well as by tool absence.
-1. Does a child see the parent's `Session`-scoped Scheme tools? The plan says no:
-   only `Init`, `Plugin`, the child's own `Session`, and its `Turn`. Confirm.
-1. How does a plugin learn a child id and register something in its scope? The
-   `subagent` event payload can carry the id; is that enough, or does the bridge
-   need `(subagent/eval-in id source)`?
-1. `,expr` registrations stop auto-persisting to init.scm. Is an explicit
-   `,persist` acceptable, or should `autoPersist` promote a Session registration
-   to Init with a warning printed in the transcript?
-1. Which calls enter a `Turn` scope: only the agent's hook methods and tool
-   calls, or every Scheme evaluation while a turn is running? The plan needs the
-   turn number threaded through `SchemeHooks` or a host field; pick one.
-1. For background children, how should completion reach the parent: a steering
-   message, a follow-up message, or a synthetic user message with a
-   `<background-result>` envelope?
-1. Can we bump `PROTOCOL_VERSION` to 2 and emit `AgentEvent::Subagent`, or must
-   external clients keep working? If the latter, the event needs a capability
-   negotiation or a one-release `Unknown` encoding.
-1. Should the ledger store the raw provider error body behind a debug flag?
-   Bodies are useful for classification and can contain request data.
-1. Should the governor gate per key or per `(key, model)`? Per key is
-   conservative; per model is more parallel but can exceed a key-wide limit.
+9. Does a child see the parent's `Agent`-scoped Scheme tools? The plan says no:
+   only `Init`, `Plugin`, the child's own `Agent`, and its `Turn`.
+10. How does a plugin learn a child id and register something in its scope? The
+    `subagent` event payload can carry the id; is that enough, or does the bridge
+    need `(subagent/eval-in id source)`?
+11. `,expr` registrations stop auto-persisting to init.scm. Is an explicit
+    `,persist` acceptable, or should `autoPersist` promote an `Agent`
+    registration to `Init` with a warning printed in the transcript?
+12. Which calls enter a `Turn` scope: only the agent's `eval` tool, or every
+    Scheme evaluation while a turn is running? The current implementation opens
+    a turn in `Worker::prompt`, points the `eval` tool at it, and clears it on
+    every exit; hooks still call their plugin scope. Confirm that boundary.
+13. For background children, how should completion reach the parent: a steering
+    message, a follow-up message, or a synthetic user message with a
+    `<background-result>` envelope?
+14. Can we bump `PROTOCOL_VERSION` to 2 and emit `AgentEvent::Agent`, or must
+    external clients keep working? If the latter, the event needs a capability
+    negotiation or a one-release `Unknown` encoding.
+15. Should the ledger store the raw provider error body behind a debug flag? The
+    new HTTP error log stores an 8 KiB excerpt; should the ledger copy it?
+16. Should the governor gate per key or per `(key, model)`? Per key is
+    conservative; per model is more parallel but can exceed a key-wide limit.
+
+### Resolved on 2026-12-06
+
+- A 429 may be a short throttle or a 5-hour/7-day window; handle both.
+- Header availability is unknown; the HTTP error log is the instrument, and the
+  maintainer will deliberately exhaust the window to observe it.
+- Sleep through quota resets and show dormant agents; fail only on
+  invalid/expired key, closed account and permission errors.
+- Mid-stream retry: keep the partial answer and leave the retry manual until the
+  duplicate-billing trade-off is settled.
+- Child sessions appear in the session list and index.
+- Children inherit the parent's model until agent profiles exist.
+- Subagents are first-class actors; depth is configurable.
+- `Agent(id)` replaces `Session(id)` as the default ephemeral scope; the REPL is
+  agent-scoped and a child has its own scope.
