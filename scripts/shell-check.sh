@@ -60,7 +60,7 @@ wait_for() {
 	return 1
 }
 
-wait_for 'ready' 20
+wait_for 'mock/scripted' 45
 
 # The border beside the composer says where the line will go. A `!` line is
 # the accent colour (157;124;216), not the prompt colour (250;178;131).
