@@ -86,6 +86,11 @@ pub enum ProviderEvent {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     async fn list_models(&self) -> Result<Vec<String>>;
+    /// The model's context window in tokens, when the provider advertises it.
+    /// Used only for the status row; `None` means show the token total alone.
+    async fn context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
     /// Stream one assistant message. Events go to `tx`; the final message is
     /// also returned so the caller does not have to reconstruct it.
     async fn stream(

@@ -1,8 +1,9 @@
 # Scheme plugins
 
 A plugin is a Scheme file in `~/.config/intron/plugins`. On first boot intron
-creates that directory and seeds [`spinner-blips.scm`](../assets/plugins/spinner-blips.scm),
-which is also the default spinner. Delete or edit it to change the animation.
+creates that directory and seeds `spinner-blips.scm` (the default spinner)
+and `turn-timer.scm` (the right-hand `⏱` status segment). The first boot writes
+a `.seeded` marker, so a default plugin you delete stays deleted.
 
 A plugin is a `.scm` file or a directory with a `plugin.scm`. Files are loaded in
 name order after `init.scm`, so a plugin can use the helpers you already have.
@@ -15,6 +16,8 @@ down, clears its registrations and loads the directory again.
 ├── plugins.json          # per-plugin options
 └── plugins/
     ├── spinner-blips.scm # seeded on first boot
+    ├── turn-timer.scm    # seeded on first boot
+    ├── .seeded           # do not re-add removed defaults
     └── my-plugin.scm
 ```
 
@@ -29,7 +32,7 @@ down, clears its registrations and loads the directory again.
       (lambda (event) (set! started (host/millis))))
     (register-event! "run-end"
       (lambda (event) #f))
-    (register-slot! "composer" "turn-timer"
+    (register-status! "turn-timer" 2 "right"
       (lambda ()
         (if started
             (string-append "⏱ " (number->string (host/millis)) " ms")
@@ -191,7 +194,7 @@ surface. The working ports are in [`examples/plugins`](../examples/plugins):
 | OpenCode plugin | intron port | Notes |
 |---|---|---|
 | `cut-paste` | `cut-paste.scm` | Same keys. The native binding already exists; the Scheme binding overrides it. |
-| `turn-timer` | `turn-timer.scm` | Per-session turns collapse to the one live session. |
+| `turn-timer` | `turn-timer.scm` | A right-hand status segment; per-session turns collapse to the one live session. |
 | `session-activity` | `session-activity.scm` | Tool verbs and `Composing…` from the event stream. |
 | `session-location` | `session-location.scm` | cwd and git branch above the composer; refreshed at run boundaries. |
 | `turn-brief` | `turn-brief.scm` | `run-end` + `session/transcript` + `host/generate-text`; footer slot. |

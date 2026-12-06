@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use intron_core::error::{Error, Result};
-use intron_core::message::{ContentBlock, Message, Role, StopReason};
+use intron_core::message::{ContentBlock, Message, Role, StopReason, Usage};
 use intron_core::provider::{Provider, ProviderEvent, ProviderRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +21,9 @@ pub struct MockTurn {
     pub stop: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Usage reported for this turn, so the status row can be exercised offline.
+    #[serde(default)]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +117,11 @@ impl Provider for MockProvider {
         Ok(vec![format!("{}/scripted", self.name)])
     }
 
+    async fn context_window(&self, _model: &str) -> Option<u64> {
+        // A stable window for the status row in tests and screenshots.
+        Some(1_000_000)
+    }
+
     async fn stream(
         &self,
         request: ProviderRequest,
@@ -155,6 +163,7 @@ impl Provider for MockProvider {
             return Ok(error_message(message));
         };
 
+        let usage = turn.usage.clone();
         if let Some(error) = turn.error {
             let _ = tx.send(ProviderEvent::Error {
                 message: error.clone(),
@@ -222,11 +231,15 @@ impl Provider for MockProvider {
             "error" => StopReason::Error,
             _ => StopReason::Stop,
         };
+        if let Some(usage) = usage.clone() {
+            let _ = tx.send(ProviderEvent::Usage { usage });
+        }
         let _ = tx.send(ProviderEvent::Stop {
             reason: stop.to_string(),
         });
         let mut message = Message::new(Role::Assistant, content);
         message.stop_reason = Some(stop_reason);
+        message.usage = usage;
         message.model = Some(request.model.clone());
         Ok(message)
     }

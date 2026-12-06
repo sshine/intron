@@ -98,8 +98,16 @@ async fn every_example_plugin_loads_and_contributes() {
         .iter()
         .flat_map(|(_, lines)| lines.clone())
         .collect::<Vec<_>>();
-    assert!(lines.iter().any(|line| line.starts_with("⏱")), "{lines:?}");
+    assert!(!lines.iter().any(|line| line.starts_with("⏱")), "{lines:?}");
     assert!(lines.iter().any(|line| line == "Thinking…"), "{lines:?}");
+    assert!(
+        kernel
+            .status_segments()
+            .await
+            .iter()
+            .any(|(row, side, text)| *row == 2 && side == "right" && text.starts_with('⏱')),
+        "the timer is a right-hand status segment"
+    );
 
     kernel
         .dispatch_event(&AgentEvent::ToolExecutionStart {
@@ -145,8 +153,15 @@ async fn every_example_plugin_loads_and_contributes() {
         .iter()
         .flat_map(|(_, lines)| lines.clone())
         .collect::<Vec<_>>();
-    assert!(lines.iter().any(|line| line.starts_with("⏱")), "{lines:?}");
     assert!(!lines.iter().any(|line| line == "Composing…"), "{lines:?}");
+    assert!(
+        kernel
+            .status_segments()
+            .await
+            .iter()
+            .any(|(row, side, text)| *row == 2 && side == "right" && text.starts_with('⏱')),
+        "the final duration stays in the status row"
+    );
 
     // The footer slot exists; with no sessions it is empty rather than an error.
     let footer = kernel.slot_lines("footer").await;
@@ -175,9 +190,9 @@ async fn every_example_plugin_loads_and_contributes() {
     );
 
     let spinner = kernel.host.spinner.read().expect("spinner").clone();
-    assert_eq!(spinner.frames.len(), 100);
-    assert_eq!(spinner.frame_colors.len(), 100);
-    assert_eq!(spinner.color.as_deref(), Some("#ff4d3d"));
+    assert_eq!(spinner.frames.len(), 59);
+    assert_eq!(spinner.frame_colors.len(), 59);
+    assert_eq!(spinner.color.as_deref(), Some("#fab283"));
 
     // A failed generation is reported, not raised: the plugin can clear its
     // pending state. No generator is installed in this test.

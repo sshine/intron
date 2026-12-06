@@ -93,6 +93,11 @@ impl Provider for OpenCodeProvider {
         Ok(models)
     }
 
+    async fn context_window(&self, model: &str) -> Option<u64> {
+        let value = self.models_value().await.ok()?;
+        context_limit(&value, model)
+    }
+
     async fn stream(
         &self,
         request: ProviderRequest,
@@ -169,6 +174,22 @@ impl Provider for OpenCodeProvider {
         }
         Ok(state.finish())
     }
+}
+
+/// Read `limit.context` for a model from a `/models` response. The model may
+/// be bare or prefixed with the provider id.
+fn context_limit(value: &Value, model: &str) -> Option<u64> {
+    let bare = model
+        .strip_prefix(&format!("{PROVIDER_ID}/"))
+        .unwrap_or(model);
+    value
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(bare))?
+        .get("limit")?
+        .get("context")?
+        .as_u64()
 }
 
 fn http_error(error: reqwest::Error) -> Error {
@@ -556,6 +577,26 @@ mod tests {
         assert!(buffer.push(b"data: {\"a\":").is_empty());
         let frames = buffer.push(b"1}\n\ndata: [DONE]\n\n");
         assert_eq!(frames, vec!["{\"a\":1}", "[DONE]"]);
+    }
+
+    #[test]
+    fn context_limit_matches_bare_and_prefixed_models() {
+        let value = json!({
+            "data": [
+                {"id": "other", "limit": {"context": 1000}},
+                {"id": "deepseek-v4.1-flash", "limit": {"context": 1_000_000}}
+            ]
+        });
+        assert_eq!(
+            context_limit(&value, "deepseek-v4.1-flash"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            context_limit(&value, "opencode-go/deepseek-v4.1-flash"),
+            Some(1_000_000)
+        );
+        assert_eq!(context_limit(&value, "missing"), None);
+        assert_eq!(context_limit(&json!({"data": []}), "x"), None);
     }
 
     #[test]

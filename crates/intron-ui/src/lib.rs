@@ -70,7 +70,8 @@ pub struct App {
     model: String,
     session_id: String,
     cwd: String,
-    usage: u64,
+    context_tokens: u64,
+    context_window: Option<u64>,
     assistant_index: Option<usize>,
     assistant_text: String,
     /// The content width the assistant block was last laid out for. A resize
@@ -93,6 +94,8 @@ pub struct App {
     /// the previous phase's activity.
     turn_prose: bool,
     thought_text: String,
+    /// When the current thought started streaming, for its duration.
+    thought_started: Option<std::time::Instant>,
     /// tool call id -> (activity block, item index).
     tool_items: HashMap<String, (usize, usize)>,
     scheme_status: Vec<(u8, String, String)>,
@@ -181,7 +184,8 @@ impl App {
             model,
             session_id,
             cwd,
-            usage: 0,
+            context_tokens: 0,
+            context_window: None,
             assistant_index: None,
             assistant_text: String::new(),
             assistant_width: 0,
@@ -193,6 +197,7 @@ impl App {
             current_turn: 0,
             turn_prose: false,
             thought_text: String::new(),
+            thought_started: None,
             tool_items: HashMap::new(),
             scheme_status: Vec::new(),
             scheme_panes: Vec::new(),
@@ -385,6 +390,7 @@ impl App {
     fn spawn_scheme_sampler(&self) -> mpsc::UnboundedReceiver<SchemeSnapshot> {
         let (tx, rx) = mpsc::unbounded_channel();
         let kernel = self.worker.scheme();
+        let worker = self.worker.clone();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(400));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -399,6 +405,7 @@ impl App {
                     .map(|settings| settings.table_style)
                     .unwrap_or_default();
                 let snapshot = SchemeSnapshot {
+                    context_window: worker.context_window(),
                     status: kernel.status_segments().await,
                     panes: kernel.pane_lines().await,
                     footer: footer.into_iter().flat_map(|(_, lines)| lines).collect(),
@@ -451,6 +458,10 @@ impl App {
                 self.set_assistant_text_from_current();
             }
         }
+        if self.context_window != snapshot.context_window {
+            self.context_window = snapshot.context_window;
+            changed = true;
+        }
         if self.spinner_spec != snapshot.spinner {
             self.spinner_spec = snapshot.spinner;
             changed = true;
@@ -500,11 +511,14 @@ impl App {
                 Constraint::Length(footer_height),
                 Constraint::Length(2),
                 Constraint::Length(composer_height),
+                // Breathing room between the status area and the composer,
+                // mirroring the space under the input at the screen bottom.
+                Constraint::Length(1),
                 Constraint::Length(input_height),
             ])
             .split(area);
             let status_area = chunks[3];
-            let input_area = chunks[5];
+            let input_area = chunks[6];
             self.input_area = input_area;
 
             if self.theme.bg != Color::Reset {
@@ -662,27 +676,27 @@ impl App {
             .style(Style::default().bg(theme.bg))
             .render(row1, buf);
 
+        // The right of the second row is the session context (total and
+        // window percentage, when the provider advertises one) followed by
+        // plugin status segments such as the turn timer.
         let scheme_right2 = self.status_right(2);
-        let right2_text = if scheme_right2.is_empty() {
-            "intron ".to_string()
+        let mut right_parts = Vec::new();
+        if let Some(context) = context_status(self.context_tokens, self.context_window) {
+            right_parts.push(context);
+        }
+        if !scheme_right2.is_empty() {
+            right_parts.push(scheme_right2);
+        }
+        let right2_text = if right_parts.is_empty() {
+            String::new()
         } else {
-            format!("{scheme_right2} · intron ")
+            format!("{} ", right_parts.join("  ·  "))
         };
         let right2_width = display_width(&right2_text);
         let scheme_left2 = self.status_left(2);
         // Scrolling up pauses follow mode. Say so, or new output silently
         // accumulates below a viewport that looks frozen.
         let following = self.scroll.is_following();
-        let prefix = if scheme_left2.is_empty() {
-            " ".to_string()
-        } else {
-            format!(" {scheme_left2}  ·  ")
-        };
-        let suffix = if following {
-            format!("  ·  {} tokens", self.usage)
-        } else {
-            format!("  ·  {} tokens  ·  PgDn to follow", self.usage)
-        };
         let base = if self.busy || self.shell_running || !following {
             theme.warning
         } else {
@@ -697,8 +711,28 @@ impl App {
         let max_left2 = (area.width as usize).saturating_sub(right2_width + 1);
         let mut remaining = max_left2;
         let mut spans = Vec::new();
-        push_status_span(&mut spans, &prefix, base, &mut remaining);
+        let mut started = false;
+        let separator =
+            |spans: &mut Vec<Span<'static>>, remaining: &mut usize, started: &mut bool| {
+                if *started {
+                    push_status_span(spans, "  ·  ", base, remaining);
+                } else {
+                    push_status_span(spans, " ", base, remaining);
+                    *started = true;
+                }
+            };
+        if !scheme_left2.is_empty() {
+            separator(&mut spans, &mut remaining, &mut started);
+            push_status_span(&mut spans, &scheme_left2, base, &mut remaining);
+        }
+        // "ready" is noise: idle means no activity line at all.
+        let activity = if self.activity == "ready" {
+            ""
+        } else {
+            self.activity.as_str()
+        };
         if self.busy {
+            separator(&mut spans, &mut remaining, &mut started);
             let elapsed = self.spinner_started.elapsed();
             let frame = self.spinner_spec.frame_at(elapsed);
             if let Some(colors) = self.spinner_spec.frame_colors_at(elapsed) {
@@ -709,10 +743,18 @@ impl App {
             } else {
                 push_status_span(&mut spans, frame, spinner_color, &mut remaining);
             }
-            push_status_span(&mut spans, " ", base, &mut remaining);
+            if !activity.is_empty() {
+                push_status_span(&mut spans, " ", base, &mut remaining);
+                push_status_span(&mut spans, activity, base, &mut remaining);
+            }
+        } else if !activity.is_empty() {
+            separator(&mut spans, &mut remaining, &mut started);
+            push_status_span(&mut spans, activity, base, &mut remaining);
         }
-        push_status_span(&mut spans, &self.activity, base, &mut remaining);
-        push_status_span(&mut spans, &suffix, base, &mut remaining);
+        if !following {
+            separator(&mut spans, &mut remaining, &mut started);
+            push_status_span(&mut spans, "PgDn to follow", base, &mut remaining);
+        }
         let left2 = Line::from(spans);
         let right2 = Line::from(Span::styled(
             right2_text,
@@ -1263,6 +1305,7 @@ impl App {
                 self.current_turn = 0;
                 self.turn_prose = false;
                 self.thought_text.clear();
+                self.thought_started = None;
                 self.tool_items.clear();
                 self.assistant_index = None;
                 self.assistant_text.clear();
@@ -1393,6 +1436,7 @@ impl App {
                 // tool-only turn leaves it empty, and the transcript skips it.
                 self.start_assistant();
                 self.thought_text.clear();
+                self.thought_started = None;
             }
             AgentEvent::MessageStart { .. } => {}
             AgentEvent::MessageUpdate { update, .. } => self.on_update(update),
@@ -1424,7 +1468,7 @@ impl App {
                     }
                     self.finish_thought();
                     if let Some(usage) = message.usage {
-                        self.usage = usage.output;
+                        self.context_tokens = usage.input.saturating_add(usage.output);
                     }
                 }
                 self.follow_if_following();
@@ -1557,6 +1601,9 @@ impl App {
                 self.follow_if_following();
             }
             MessageUpdate::ThinkingDelta { text } => {
+                if self.thought_started.is_none() {
+                    self.thought_started = Some(std::time::Instant::now());
+                }
                 // Defer the item until message end: then we know whether this
                 // turn introduced prose, and can attach the thought to the
                 // summary that follows that prose instead of the one before it.
@@ -1581,7 +1628,7 @@ impl App {
             MessageUpdate::ToolCallDelta { .. } => {}
             MessageUpdate::ToolCallEnd { .. } => {}
             MessageUpdate::Usage { usage } => {
-                self.usage = usage.output;
+                self.context_tokens = usage.input.saturating_add(usage.output);
             }
             MessageUpdate::StopReason { .. } | MessageUpdate::Unknown { .. } => {}
         }
@@ -1655,6 +1702,7 @@ impl App {
             }
         }
         self.thought_text.clear();
+        self.thought_started = None;
     }
 
     /// Attach this message's streamed reasoning to the right phase.
@@ -1673,10 +1721,16 @@ impl App {
         let block = self.ensure_activity();
         let title = thought_title(&details);
         let details = clip_details(&details);
+        let duration = self
+            .thought_started
+            .take()
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
         self.push_activity_item(
             block,
             ActivityItem::new(ActivityKind::Thought, title)
                 .with_details(details)
+                .with_duration(duration)
                 .with_status(ActivityStatus::Done),
         );
     }
@@ -1981,6 +2035,39 @@ fn display_width(text: &str) -> usize {
     text.width()
 }
 
+/// The second status row's context readout: `123.4K (24%)` when the provider
+/// advertises a window, or just the total when it does not.
+fn context_status(tokens: u64, window: Option<u64>) -> Option<String> {
+    if tokens == 0 {
+        return None;
+    }
+    let total = compact_tokens(tokens);
+    Some(match window.filter(|window| *window > 0) {
+        Some(window) => format!("{total} ({}%)", tokens.saturating_mul(100) / window),
+        None => total,
+    })
+}
+
+/// Compact token counts: `950`, `9.9K`, `123.4K`, `1.2M`.
+fn compact_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 1_000_000 {
+        let value = tokens as f64 / 1_000.0;
+        if (value - value.round()).abs() < 0.05 {
+            return format!("{value:.0}K");
+        }
+        return format!("{value:.1}K");
+    }
+    let value = tokens as f64 / 1_000_000.0;
+    if (value - value.round()).abs() < 0.05 {
+        format!("{value:.0}M")
+    } else {
+        format!("{value:.1}M")
+    }
+}
+
 /// Append a status span, truncating it to the remaining cells.
 fn push_status_span(
     spans: &mut Vec<Span<'static>>,
@@ -2185,6 +2272,7 @@ struct SchemeSnapshot {
     composer: Vec<String>,
     generation: u64,
     table_border: TableBorderStyle,
+    context_window: Option<u64>,
     spinner: SpinnerSpec,
     notes: Vec<String>,
     title: Option<String>,
@@ -2654,5 +2742,24 @@ mod tests {
         assert!(shown.ends_with("full text)"));
         let small = "hello";
         assert!(matches!(display_text(small), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn context_status_shows_a_total_and_percentage() {
+        assert_eq!(context_status(0, Some(1_000_000)), None);
+        assert_eq!(
+            context_status(123_400, Some(500_000)).as_deref(),
+            Some("123.4K (24%)")
+        );
+        assert_eq!(
+            context_status(1_200_000, Some(1_000_000)).as_deref(),
+            Some("1.2M (120%)")
+        );
+        assert_eq!(context_status(9_900, None).as_deref(), Some("9.9K"));
+        assert_eq!(compact_tokens(950), "950");
+        assert_eq!(compact_tokens(9_900), "9.9K");
+        assert_eq!(compact_tokens(12_000), "12K");
+        assert_eq!(compact_tokens(123_400), "123.4K");
+        assert_eq!(compact_tokens(1_200_000), "1.2M");
     }
 }

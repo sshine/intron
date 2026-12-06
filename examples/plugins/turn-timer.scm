@@ -40,9 +40,10 @@
       "run-end"
       (lambda (event)
         (set! ended (host/millis))))
-    (register-slot!
-      "composer"
+    (register-status!
       "turn-timer"
+      2
+      "right"
       (lambda ()
         (if (not started)
             ""

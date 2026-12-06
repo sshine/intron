@@ -41,6 +41,48 @@ use crate::host::{EventEntry, HostState, SlotEntry, require_host};
 use crate::kernel::SchemeKernel;
 use crate::value::{json_to_value, value_to_json, value_to_string};
 
+/// Plugins that make up the default appearance. They are ordinary editable
+/// files, seeded once; the marker keeps a deliberately deleted plugin deleted.
+const DEFAULT_SPINNER: &str = include_str!("../../../assets/plugins/spinner-blips.scm");
+const DEFAULT_TIMER: &str = include_str!("../../../assets/plugins/turn-timer.scm");
+const DEFAULT_PLUGINS: [(&str, &str); 2] = [
+    ("spinner-blips.scm", DEFAULT_SPINNER),
+    ("turn-timer.scm", DEFAULT_TIMER),
+];
+
+/// Seed missing default plugins the first time this config is seen.
+///
+/// A directory without the marker predates the marker (or is a fresh one); add
+/// whatever defaults are missing and mark it. After that, the directory is the
+/// user's: removing a default plugin does not bring it back.
+fn seed_default_plugins(dir: &Path) {
+    let existed = dir.exists();
+    if !existed {
+        let _ = config::ensure_dir(dir);
+    }
+    // v1 of the seeded spinner predates per-cell colours and the firework
+    // design. Replace exactly that seeded file; a user-edited one is left
+    // alone unless it still has the v1 signature.
+    let spinner = dir.join("spinner-blips.scm");
+    if let Ok(text) = std::fs::read_to_string(&spinner)
+        && text.starts_with(";;; A red Knight Rider blip")
+        && !text.contains("spinner-frame-colors!")
+    {
+        let _ = std::fs::write(&spinner, DEFAULT_SPINNER);
+    }
+    let marker = dir.join(".seeded");
+    if marker.exists() {
+        return;
+    }
+    for (name, body) in DEFAULT_PLUGINS {
+        let path = dir.join(name);
+        if !path.exists() {
+            let _ = std::fs::write(path, body);
+        }
+    }
+    let _ = std::fs::write(marker, "1\n");
+}
+
 /// Walk the plugin directory in a stable order.
 pub fn discover(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -94,15 +136,7 @@ impl SchemeKernel {
     /// files are loaded, which lets one plugin depend on another's helpers.
     pub async fn load_plugins(&self) -> Vec<(PathBuf, String)> {
         let dir = config::plugins_dir();
-        if !dir.exists() {
-            // First boot: seed the default spinner as a real, editable plugin.
-            // A user who creates the directory beforehand owns its contents.
-            let _ = config::ensure_dir(&dir);
-            let _ = std::fs::write(
-                dir.join("spinner-blips.scm"),
-                include_str!("../../../assets/plugins/spinner-blips.scm"),
-            );
-        }
+        seed_default_plugins(&dir);
         let mut errors = Vec::new();
         for path in discover(&dir) {
             let text = match std::fs::read_to_string(&path) {

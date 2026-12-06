@@ -131,10 +131,24 @@ The composer's border says where the line will go: blue for `/` commands, cyan
 for `,` Scheme, purple for `!` shell, and the prompt colour otherwise. The three
 prefixes never reach the model.
 
-`!command` runs in the focused project root through the same `bash` tool the
-model uses, with the same timeout and output cap. Its output lands in the
-transcript as a `bash` block but is not sent to the model, so a loud `!` line
+`!command` runs in the session directory (or a focused project root) through the
+same `bash` tool the model uses, with the same timeout and output cap. Its
+output lands in the transcript already expanded, so a `!pwd` does not need a
+click to reveal the answer. It is not sent to the model, so a loud `!` line
 costs no tokens. `^C` aborts a running `!` line.
+
+## Working directory and status
+
+A session's relative root is the directory you start intron in. Registered
+projects are an optional overlay: `project_focus` switches the root and
+`project_list` shows them, but tools and `!` commands never fall back to an
+implicit scratchpad directory.
+
+The second status row shows the running activity on the left. On the right it
+shows the session context, for example `123.4K (24%)` from the last assistant
+usage and the model's advertised context window, followed by plugin segments
+such as the turn timer (`⏱ 6m 55s`). Idle shows no "ready" label, no per-turn
+output-token count, and no app name.
 
 ## Scripting
 
@@ -158,8 +172,8 @@ A comma line in the TUI evaluates in the live image. A form that changes a
 registry is appended to `~/.config/intron/init.scm` and replayed at startup.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
 
-A `!` line is the shell next to it: `!cargo test` runs in the focused project
-root through the `bash` tool and prints its result in the transcript without
+A `!` line is the shell next to it: `!cargo test` runs in the session directory
+through the `bash` tool and prints its result in the transcript without
 prompting the model.
 
 On first boot, a Guile-style `init.scm` is moved to
@@ -172,7 +186,9 @@ A plugin is a Scheme file in `~/.config/intron/plugins`. It is loaded after
 `init.scm` and registers the same capabilities as the kernel plus events,
 screen regions, a spinner and composer edits. On first boot intron seeds
 [`spinner-blips.scm`](assets/plugins/spinner-blips.scm), the red Knight Rider
-spinner that gives the TUI its default animation.
+spinner, and [`turn-timer.scm`](assets/plugins/turn-timer.scm), the live
+`⏱` segment in the second status row. A `.seeded` marker means a plugin you
+delete stays deleted.
 
 ```scheme
 (define-plugin

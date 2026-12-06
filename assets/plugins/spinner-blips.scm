@@ -1,19 +1,20 @@
-;;; A red Knight Rider blip: three sweeps left, then three sweeps right, with
-;;; the trail fading from bright red at the head to dark red behind it.
+;;; intron default plugin: spinner-blips v2
 ;;;
-;;; This is the default intron appearance and a worked example of a Scheme
-;;; plugin. Remove it, or register a different spinner, to change the
-;;; animation. The state is generated here rather than shipped as a long
-;;; literal so the sweep logic stays readable.
+;;; An orange firework: one sweep left, one sweep right on a sixteen-cell
+;;; strip. The head glyph twinkles, the trail glyphs vary, and the colour fades
+;;; through dark orange nuances. This is the default intron appearance and a
+;;; worked example of a Scheme plugin.
 
-(define blip-width 8)
-(define blip-trail 6)
-(define blip-blank 2)
-(define blip-sweeps 3)
-(define blip-cycle-hold 4)
+(define blip-width 16)
+(define blip-trail 8)
+(define blip-blank 3)
+(define blip-sweeps 1)
+(define blip-cycle-hold 5)
 (define trail-colors
-  '("#ff4d3d" "#ff6b5a" "#dc3a2c" "#b02c23" "#7d1e18" "#4a110d"))
-(define inactive-color "#3b0f0c")
+  '("#fab283" "#e8a077" "#d28c66" "#b97654" "#9c6042" "#7d4a32" "#5f3725" "#3f2518"))
+(define inactive-color "#2a1a12")
+(define head-glyphs '("✦" "✧" "✶" "✷"))
+(define trail-glyphs '("∗" "⋆" "·"))
 
 (define (range count)
   (let loop ((index (- count 1)) (out '()))
@@ -26,19 +27,21 @@
       (car items)
       (nth (cdr items) (- index 1))))
 
+(define (glyph head direction cell)
+  (let scan ((distance 0))
+    (cond
+      ((= distance blip-trail) "·")
+      ((= (- head (* direction distance)) cell)
+       (if (= distance 0)
+           (nth head-glyphs (mod (+ head direction) 4))
+           (nth trail-glyphs (mod (+ (- distance 1) (abs head)) 3))))
+      (else (scan (+ distance 1))))))
+
 (define (frame head direction)
   (let loop ((cell 0) (out ""))
     (if (= cell blip-width)
         out
-        (loop
-          (+ cell 1)
-          (string-append
-            out
-            (let scan ((distance 0))
-              (cond
-                ((= distance blip-trail) "⬝")
-                ((= (- head (* direction distance)) cell) "■")
-                (else (scan (+ distance 1))))))))))
+        (loop (+ cell 1) (string-append out (glyph head direction cell))))))
 
 (define (frame-colors head direction)
   (let loop ((cell 0) (out '()))
@@ -120,11 +123,11 @@
 
 (define-plugin
   "spinner-blips"
-  "A red Knight Rider blip that sweeps three times each way"
+  "An orange firework that sweeps once each way"
   (let* ((built (build))
          (frames (car built))
          (colors (cdr built)))
-    (register-spinner! frames 40)
+    (register-spinner! frames 80)
     (spinner-frame-colors! colors)
-    (spinner-color! "#ff4d3d")
+    (spinner-color! "#fab283")
     #f))

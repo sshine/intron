@@ -10,20 +10,24 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 /// The Unicode cells of the default spinner.
-const BLIP_WIDTH: usize = 8;
-const BLIP_TRAIL: usize = 6;
-const BLIP_BLANK: usize = 2;
-const BLIP_SWEEPS: usize = 3;
-const BLIP_CYCLE_HOLD: usize = 4;
-const BLIP_DOT: &str = "⬝";
-const BLIP_HEAD: &str = "■";
-/// The trail, brightest at the head and fading behind it.
-pub const BLIP_TRAIL_COLORS: [&str; 6] = [
-    "#ff4d3d", "#ff6b5a", "#dc3a2c", "#b02c23", "#7d1e18", "#4a110d",
+const BLIP_WIDTH: usize = 16;
+const BLIP_TRAIL: usize = 8;
+const BLIP_BLANK: usize = 3;
+const BLIP_SWEEPS: usize = 1;
+const BLIP_CYCLE_HOLD: usize = 5;
+const BLIP_DOT: &str = "·";
+/// The head and trail glyphs twinkle as the head moves, so a blip reads as a
+/// spark rather than a solid square.
+const BLIP_HEAD_GLYPHS: [&str; 4] = ["✦", "✧", "✶", "✷"];
+const BLIP_TRAIL_GLYPHS: [&str; 3] = ["∗", "⋆", "·"];
+/// The trail, brightest at the head and fading to dark orange behind it.
+pub const BLIP_TRAIL_COLORS: [&str; 8] = [
+    "#fab283", "#e8a077", "#d28c66", "#b97654", "#9c6042", "#7d4a32", "#5f3725", "#3f2518",
 ];
-pub const BLIP_INACTIVE: &str = "#3b0f0c";
+pub const BLIP_INACTIVE: &str = "#2a1a12";
 
-/// The default spinner: the red Knight Rider blip, three sweeps each way.
+/// The default spinner: an orange firework that sweeps once each way on a
+/// sixteen-cell strip at a leisurely pace.
 ///
 /// This is also what the `spinner-blips` example plugin registers. A user
 /// plugin that calls `register-spinner!` replaces it.
@@ -44,24 +48,28 @@ impl Default for SpinnerSpec {
         let (frames, frame_colors) = blip_frames();
         Self {
             frames,
-            interval_ms: 40,
+            interval_ms: 80,
             color: Some(BLIP_TRAIL_COLORS[0].to_string()),
             frame_colors,
         }
     }
 }
 
+fn blip_glyph(head: i32, direction: i32, cell: i32) -> &'static str {
+    for distance in 0..BLIP_TRAIL as i32 {
+        if head - direction * distance == cell {
+            if distance == 0 {
+                return BLIP_HEAD_GLYPHS[(head + direction).rem_euclid(4) as usize];
+            }
+            return BLIP_TRAIL_GLYPHS[((distance - 1 + head.abs()) as usize) % 3];
+        }
+    }
+    BLIP_DOT
+}
+
 fn blip_frame(head: i32, direction: i32) -> String {
     (0..BLIP_WIDTH)
-        .map(|cell| {
-            let cell = cell as i32;
-            for distance in 0..BLIP_TRAIL as i32 {
-                if head - direction * distance == cell {
-                    return BLIP_HEAD;
-                }
-            }
-            BLIP_DOT
-        })
+        .map(|cell| blip_glyph(head, direction, cell as i32))
         .collect()
 }
 

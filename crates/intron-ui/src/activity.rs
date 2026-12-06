@@ -21,6 +21,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// The details box is inset from the activity rows.
 const BOX_INDENT: u16 = 4;
+/// Leave a small gap before the scrollbar instead of touching it.
+const BOX_RIGHT_GAP: u16 = 2;
 /// Width of the kind column in an item row.
 const KIND_WIDTH: usize = 8;
 
@@ -120,7 +122,7 @@ fn rows(activity: &TurnActivity, width: u16) -> Vec<Row> {
         }
         rows.push(Row::Blank);
         rows.push(Row::BoxTop(index));
-        let inner = width.saturating_sub(BOX_INDENT + 4).max(1);
+        let inner = width.saturating_sub(BOX_INDENT + BOX_RIGHT_GAP + 4).max(1);
         let details = if item.details.trim().is_empty() {
             "(no details)"
         } else {
@@ -290,7 +292,7 @@ fn render_box_bottom(
 }
 
 fn box_width(width: u16) -> Option<u16> {
-    let width = width.saturating_sub(BOX_INDENT);
+    let width = width.saturating_sub(BOX_INDENT + BOX_RIGHT_GAP);
     (width >= 4).then_some(width)
 }
 

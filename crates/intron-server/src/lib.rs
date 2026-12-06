@@ -90,6 +90,8 @@ struct Inner {
     steering: Arc<Mutex<Vec<Message>>>,
     follow_up: Arc<Mutex<Vec<Message>>>,
     reads: Arc<Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>>,
+    /// The selected model's context window, when the provider advertises one.
+    context_window: RwLock<Option<u64>>,
 }
 
 impl Worker {
@@ -149,6 +151,7 @@ impl Worker {
                 project_id: project_id.clone(),
                 session_id: session_id.clone(),
             },
+            cwd.clone(),
         );
         intron_tools::runtime::register(&tools, runtime.clone());
 
@@ -225,6 +228,7 @@ impl Worker {
                 steering: Arc::new(Mutex::new(Vec::new())),
                 follow_up: Arc::new(Mutex::new(Vec::new())),
                 reads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                context_window: RwLock::new(None),
             }),
         };
         // Plugins observe the same event stream as the TUI, on a task of their
@@ -240,7 +244,41 @@ impl Worker {
             worker.inner.scheme.clone(),
             worker.inner.events.subscribe(),
         );
+        worker.refresh_context_window(worker.model());
         Ok(worker)
+    }
+
+    /// The cached context window for the selected model, for the status row.
+    pub fn context_window(&self) -> Option<u64> {
+        self.inner
+            .context_window
+            .read()
+            .ok()
+            .and_then(|window| *window)
+    }
+
+    /// Ask the provider for the selected model's context window in the
+    /// background. Startup and `/model` must not wait on a second request.
+    fn refresh_context_window(&self, model: String) {
+        let worker = self.clone();
+        tokio::spawn(async move {
+            let provider = worker
+                .inner
+                .provider
+                .read()
+                .ok()
+                .map(|provider| provider.clone());
+            let Some(provider) = provider else {
+                return;
+            };
+            let window = provider.context_window(&model).await;
+            // A fast model switch may have overtaken this request.
+            if worker.model() == model
+                && let Ok(mut slot) = worker.inner.context_window.write()
+            {
+                *slot = window;
+            }
+        });
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -573,6 +611,7 @@ impl Worker {
             settings.provider = selection.provider.clone();
             settings.model = selection.model.clone();
         }
+        self.refresh_context_window(selection.model.clone());
         Ok(())
     }
 
@@ -609,6 +648,7 @@ impl Worker {
             "cwd": self.inner.cwd.display().to_string(),
             "projectId": self.inner.project_id,
             "tableStyle": table_style.as_str(),
+            "contextWindow": self.context_window(),
             "tools": self.inner.tools.names(),
             "toolsGeneration": self.inner.tools.generation(),
             "schemeGeneration": self.inner.scheme.host.generation(),

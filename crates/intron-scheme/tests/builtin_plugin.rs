@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use intron_core::event::AgentEvent;
 use intron_core::settings::Settings;
 use intron_core::tool::ToolRegistry;
 use intron_scheme::kernel::SchemeKernel;
@@ -38,33 +39,66 @@ async fn first_boot_seeds_and_loads_the_red_blip_spinner() {
     kernel.run_plugins().await;
 
     let listing = kernel.plugin_listing();
-    assert_eq!(listing.len(), 1);
-    assert_eq!(listing[0].id, "spinner-blips");
-    assert!(listing[0].loaded, "{:?}", listing[0].error);
+    assert_eq!(listing.len(), 2, "{listing:?}");
+    for info in &listing {
+        assert!(info.loaded, "{}: {:?}", info.id, info.error);
+    }
+    assert!(listing.iter().any(|info| info.id == "spinner-blips"));
+    assert!(listing.iter().any(|info| info.id == "turn-timer"));
 
-    let seeded = config.join("intron/plugins/spinner-blips.scm");
-    assert!(seeded.is_file(), "the default plugin should be seeded");
+    for name in ["spinner-blips.scm", "turn-timer.scm"] {
+        let seeded = config.join("intron/plugins").join(name);
+        assert!(seeded.is_file(), "{name} should be seeded");
+    }
 
     let spinner = kernel.host.spinner.read().expect("spinner").clone();
-    assert_eq!(spinner.interval_ms, 40);
-    assert_eq!(spinner.color.as_deref(), Some("#ff4d3d"));
-    assert_eq!(spinner.frames.len(), 100);
-    assert_eq!(spinner.frame_colors.len(), 100);
-    assert_eq!(spinner.frame_at(Duration::ZERO), "⬝⬝⬝⬝⬝⬝⬝■");
-    assert_eq!(spinner.frame_at(Duration::from_millis(40)), "⬝⬝⬝⬝⬝⬝■■");
+    assert_eq!(spinner.interval_ms, 80);
+    assert_eq!(spinner.color.as_deref(), Some("#fab283"));
+    assert_eq!(spinner.frames.len(), 59);
+    assert_eq!(spinner.frame_colors.len(), 59);
+    assert_eq!(spinner.frame_at(Duration::ZERO), "···············✶");
+    assert_eq!(
+        spinner.frame_at(Duration::from_millis(80)),
+        "··············✧·"
+    );
     let colors = spinner
         .frame_colors_at(Duration::ZERO)
         .expect("first frame has colours");
-    assert_eq!(colors[7], "#ff4d3d", "the head is the brightest red");
-    assert_eq!(colors[0], "#3b0f0c", "the empty cells are dark red");
+    assert_eq!(colors[15], "#fab283", "the head is the brightest orange");
+    assert_eq!(colors[0], "#2a1a12", "the empty cells are dark orange");
+    let heads = ["✦", "✧", "✶", "✷"];
     for (frame, colors) in spinner.frames.iter().zip(&spinner.frame_colors) {
-        assert_eq!(frame.chars().count(), colors.len(), "{frame}");
-        for (cell, (glyph, color)) in frame.chars().zip(colors.iter()).enumerate() {
-            if glyph == '■' {
-                assert_ne!(*color, "#3b0f0c", "cell {cell} of {frame} has no head");
-            } else {
-                assert_eq!(*color, "#3b0f0c", "cell {cell} of {frame} is not dark");
-            }
+        assert_eq!(frame.chars().count(), 16, "{frame}");
+        assert_eq!(colors.len(), 16, "{frame}");
+        if let Some((cell, _)) = frame
+            .chars()
+            .enumerate()
+            .find(|(_, glyph)| heads.contains(&glyph.to_string().as_str()))
+        {
+            assert_eq!(colors[cell], "#fab283", "head colour in {frame}");
         }
     }
+
+    // The seeded timer contributes a right-hand status segment once a run
+    // starts. It has no value before that.
+    assert!(
+        !kernel
+            .status_segments()
+            .await
+            .iter()
+            .any(|(_, _, text)| text.starts_with('⏱'))
+    );
+    kernel
+        .dispatch_event(&AgentEvent::AgentStart {
+            session_id: "s1".to_string(),
+        })
+        .await;
+    assert!(
+        kernel
+            .status_segments()
+            .await
+            .iter()
+            .any(|(row, side, text)| *row == 2 && side == "right" && text.starts_with('⏱')),
+        "the seeded timer should render in the status row"
+    );
 }

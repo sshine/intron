@@ -29,6 +29,8 @@ async fn a_plugin_file_registers_events_slots_status_spinner_and_keys() {
     let dir = isolate();
     let plugins = dir.path().join("config/intron/plugins");
     std::fs::create_dir_all(&plugins).expect("plugins dir");
+    // Opt out of the default plugin seed for this focused fixture.
+    std::fs::write(plugins.join(".seeded"), "1\n").expect("marker");
     std::fs::write(
         plugins.join("timer.scm"),
         r#"
