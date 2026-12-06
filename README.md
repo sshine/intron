@@ -20,6 +20,15 @@ arrives. Click it to expand the turn.
 
 ![turn activity](docs/screenshot-turn-activity.png)
 
+Assistant prose tables are laid out with Unicode borders and grow as rows
+stream in. The default is `rounded`. Change it live with
+`,set tableStyle heavy` or from Scheme with
+`(host/set-setting! "tableStyle" 'heavy)`; the choice is persisted in
+`settings.json`. Keywords: `light`, `rounded`, `heavy`, `double`, `mixed`,
+`minimal`, `ascii`.
+
+![table rendering](docs/screenshot-table.png)
+
 ## Run it
 
 ```sh
@@ -250,6 +259,14 @@ A failed run leaves the input usable and names the reason:
 `/model`, `/provider` and `/model NAME` write `~/.config/intron/settings.json`.
 A later run starts with that model and provider; command-line flags still
 override them for one run.
+
+`,` settings are persisted too. `,set tableStyle rounded` and
+`(host/set-setting! "tableStyle" 'rounded)` change the border style of the
+table that is streaming and save it for the next run. The accepted keywords are
+`light`, `rounded`, `heavy`, `double`, `mixed`, `minimal` and `ascii`; `rounded`
+is the default. A live change re-lays out the reply that is currently streaming;
+earlier replies keep the style they were drawn with. `,settings` and the worker
+`state_json` report the current value as `tableStyle`.
 
 ## License
 

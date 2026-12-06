@@ -318,33 +318,56 @@ impl SchemeKernel {
                 };
             }
         };
-        match self.eval(value_source).await {
-            Ok(values) => {
-                let value = values_to_json(&values);
-                let mut settings = match host.settings.write() {
-                    Ok(settings) => settings,
-                    Err(_) => return self.fail("settings poisoned"),
+        // `,set tableStyle rounded` must work without quoting: `rounded` is a
+        // bare token, and the interpreter has no binding for it. A table style
+        // is always a keyword, so fall back to the literal text when the
+        // symbol is unbound; an unknown value is rejected by `Settings::set`.
+        let value = match self.eval(value_source).await {
+            Ok(values) => values_to_json(&values),
+            Err(error) => {
+                if matches!(key, "table-style" | "tableStyle") {
+                    Json::String(value_source.trim().to_string())
+                } else {
+                    return self.fail(format!("{error}"));
+                }
+            }
+        };
+        let mut settings = match host.settings.write() {
+            Ok(settings) => settings,
+            Err(_) => return self.fail("settings poisoned"),
+        };
+        match settings.set(key, value) {
+            Ok(()) => {
+                if key == "model"
+                    && let Ok(mut model) = host.model.write()
+                    && let Some(text) = settings
+                        .get(key)
+                        .and_then(|value| value.as_str().map(str::to_string))
+                {
+                    *model = text;
+                }
+                // A bare table-style token (`rounded`) is not a bound Scheme
+                // symbol, so write the canonical keyword as a string into
+                // init.scm rather than replaying the invalid bare symbol.
+                let init_value = if matches!(key, "table-style" | "tableStyle") {
+                    format!("\"{}\"", settings.table_style.as_str())
+                } else {
+                    value_source.to_string()
                 };
-                match settings.set(key, value) {
-                    Ok(()) => {
-                        if key == "model"
-                            && let Ok(mut model) = host.model.write()
-                            && let Some(text) = settings
-                                .get(key)
-                                .and_then(|value| value.as_str().map(str::to_string))
-                        {
-                            *model = text;
-                        }
-                        drop(settings);
-                        host.bump();
-                        if settings_auto_persist(&host) {
-                            let _ = self.append_to_init(&format!(
-                                "(host/set-setting! \"{key}\" {value_source})"
-                            ));
-                        }
-                        self.ok(format!("{key} = {value_source}"))
-                    }
-                    Err(error) => self.fail(format!("{error}")),
+                // `,set` is a persisted setting, not only a live one: write
+                // settings.json so the choice survives a restart.
+                let saved = settings.save();
+                drop(settings);
+                host.bump();
+                if settings_auto_persist(&host) {
+                    let _ =
+                        self.append_to_init(&format!("(host/set-setting! \"{key}\" {init_value})"));
+                }
+                match saved {
+                    Ok(()) => self.ok(format!("{key} = {value_source}")),
+                    Err(error) => self.fail(format!(
+                        "{key} = {value_source}, but settings.json could not be saved: {error}"
+                    )),
                 }
             }
             Err(error) => self.fail(format!("{error}")),

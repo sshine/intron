@@ -1,6 +1,7 @@
 //! The promptui terminal interface.
 
 mod clipboard;
+mod markdown;
 mod transcript;
 
 use std::cell::RefCell;
@@ -16,6 +17,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use futures::StreamExt;
+use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -27,8 +29,10 @@ use tokio::time::{MissedTickBehavior, interval};
 use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::ModelChoice;
+use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
+use markdown::{TableStyle, markdown_text};
 use promptui_core::input::{Input, MouseEvent as UiMouseEvent};
 use promptui_core::selection::Position;
 use promptui_core::text_input::{ClipboardSink, InputOutcome, TextInputState};
@@ -64,6 +68,10 @@ pub struct App {
     usage: u64,
     assistant_index: Option<usize>,
     assistant_text: String,
+    /// The content width the assistant block was last laid out for. A resize
+    /// re-renders the prose so tables fit the new width.
+    assistant_width: u16,
+    table_style: TableStyle,
     /// A `TurnActivity` stored beside a placeholder block in the message list.
     /// The placeholder keeps activity and prose in one ordered sequence.
     activities: RefCell<HashMap<usize, TurnActivity>>,
@@ -171,6 +179,8 @@ impl App {
             usage: 0,
             assistant_index: None,
             assistant_text: String::new(),
+            assistant_width: 0,
+            table_style: TableStyle::default(),
             activities: RefCell::new(HashMap::new()),
             activity_areas: RefCell::new(HashMap::new()),
             current_activity: None,
@@ -374,12 +384,19 @@ impl App {
                 ticker.tick().await;
                 let footer = kernel.slot_lines("footer").await;
                 let composer = kernel.slot_lines("composer").await;
+                let table_border = kernel
+                    .host
+                    .settings
+                    .read()
+                    .map(|settings| settings.table_style)
+                    .unwrap_or_default();
                 let snapshot = SchemeSnapshot {
                     status: kernel.status_segments().await,
                     panes: kernel.pane_lines().await,
                     footer: footer.into_iter().flat_map(|(_, lines)| lines).collect(),
                     composer: composer.into_iter().flat_map(|(_, lines)| lines).collect(),
                     generation: kernel.host.generation(),
+                    table_border,
                     spinner: kernel
                         .host
                         .spinner
@@ -417,6 +434,15 @@ impl App {
             self.composer_lines = snapshot.composer;
             changed = true;
         }
+        if self.table_style.border != snapshot.table_border {
+            self.table_style.border = snapshot.table_border;
+            changed = true;
+            // A `,set tableStyle` applies to the block that is streaming now.
+            // Blocks from earlier turns keep the style they were drawn with.
+            if self.assistant_index.is_some() && !self.assistant_text.is_empty() {
+                self.set_assistant_text_from_current();
+            }
+        }
         if self.spinner_spec != snapshot.spinner {
             self.spinner_spec = snapshot.spinner;
             changed = true;
@@ -440,6 +466,13 @@ impl App {
     }
 
     fn draw(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+        // Table layout needs the width the transcript will actually use. The
+        // assistant block is rebuilt here when the terminal is resized, before
+        // the frame is drawn, so a table does not stay laid out for the old
+        // width.
+        let screen = terminal.backend().size()?;
+        let margin = if screen.width >= 100 { 3 } else { 1 };
+        self.ensure_assistant_layout(screen.width.saturating_sub(margin * 2));
         terminal.draw(|frame| {
             let screen_area = frame.area();
             // OpenCode's airy edge: a few columns of terminal background on
@@ -1660,7 +1693,26 @@ impl App {
         if let Some(index) = self.assistant_index
             && let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index)
         {
-            *content = markdown_text(&display_text(text), self.theme);
+            *content = markdown_text(
+                &display_text(text),
+                self.theme,
+                self.assistant_width.max(1),
+                self.table_style,
+            );
+        }
+    }
+
+    /// Re-lay out the assistant block when the content width changes. The
+    /// assistant text still lives in `assistant_text`, so a table follows the
+    /// terminal instead of being clipped to the width it streamed in at.
+    fn ensure_assistant_layout(&mut self, width: u16) {
+        let width = width.max(1);
+        if self.assistant_width == width {
+            return;
+        }
+        self.assistant_width = width;
+        if self.assistant_index.is_some() && !self.assistant_text.is_empty() {
+            self.set_assistant_text_from_current();
         }
     }
 }
@@ -2110,6 +2162,7 @@ struct SchemeSnapshot {
     footer: Vec<String>,
     composer: Vec<String>,
     generation: u64,
+    table_border: TableBorderStyle,
     spinner: SpinnerSpec,
     notes: Vec<String>,
     title: Option<String>,
@@ -2164,75 +2217,6 @@ fn key_name(key: crossterm::event::KeyEvent) -> Option<String> {
         _ => return None,
     };
     Some(name)
-}
-
-/// A deliberately small markdown view for assistant prose: fenced code gets a
-/// panel colour, headings are bold primary, inline code is green and emphasis
-/// markers are removed. The full promptui-markdown widget can replace this
-/// once the transcript owns a real block renderer.
-fn markdown_text(text: &str, theme: Theme) -> Text<'static> {
-    let mut lines = Vec::new();
-    let mut in_code = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            lines.push(Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(theme.success).bg(theme.element_bg),
-            )));
-            continue;
-        }
-        if let Some(heading) = trimmed.strip_prefix("### ") {
-            lines.push(Line::from(Span::styled(
-                heading.to_string(),
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            continue;
-        }
-        if let Some(heading) = trimmed.strip_prefix("## ") {
-            lines.push(Line::from(Span::styled(
-                heading.to_string(),
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            continue;
-        }
-        if let Some(heading) = trimmed.strip_prefix("# ") {
-            lines.push(Line::from(Span::styled(
-                heading.to_string(),
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            continue;
-        }
-        let mut spans = Vec::new();
-        for (index, part) in line.split('`').enumerate() {
-            if part.is_empty() {
-                continue;
-            }
-            if index % 2 == 1 {
-                spans.push(Span::styled(
-                    part.to_string(),
-                    Style::default().fg(theme.success),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    part.replace("**", "").replace("__", ""),
-                    Style::default().fg(theme.text),
-                ));
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-    Text::from(lines)
 }
 
 /// Only explicit whole-buffer or line kills are mirrored to the OS clipboard.

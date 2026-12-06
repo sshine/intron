@@ -1,0 +1,962 @@
+//! A deliberately small markdown view for assistant prose.
+//!
+//! Paragraphs keep intron's existing inline treatment: fenced code gets the
+//! code panel colour, headings are bold primary, inline code is green and
+//! emphasis markers are removed. GFM tables are laid out here rather than shown
+//! as literal pipe lines. The transcript rebuilds the assistant block at most
+//! once per frame, so a table appears as soon as its header and delimiter rows
+//! arrive and then grows row by row as tokens stream in.
+//!
+//! Column widths are recomputed from the current rows on every render, so a
+//! column widens when a later cell is longer. Rows already rendered keep their
+//! text; only their padding changes. A cell longer than the available width is
+//! truncated with `…` on grapheme boundaries instead of wrapped: a table row is
+//! one screen row, which keeps the borders aligned and the streaming layout
+//! stable. There is no background panel behind a table.
+
+use intron_core::table::TableBorderStyle;
+use promptui_core::theme::Theme;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Border and spacing options for a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableStyle {
+    pub border: TableBorderStyle,
+    /// Spaces of padding on each side of a cell.
+    pub padding: usize,
+}
+
+impl Default for TableStyle {
+    fn default() -> Self {
+        Self {
+            border: TableBorderStyle::default(),
+            padding: 1,
+        }
+    }
+}
+
+/// The eleven glyphs of one box-drawing set. Header and body can use different
+/// sets, which is how [`TableBorderStyle::Mixed`] draws a heavy header over a
+/// light body.
+#[derive(Debug, Clone, Copy)]
+struct BoxGlyphs {
+    top_left: char,
+    top_tee: char,
+    top_right: char,
+    horizontal: char,
+    vertical: char,
+    left_tee: char,
+    cross: char,
+    right_tee: char,
+    bottom_left: char,
+    bottom_tee: char,
+    bottom_right: char,
+}
+
+const LIGHT: BoxGlyphs = BoxGlyphs {
+    top_left: '┌',
+    top_tee: '┬',
+    top_right: '┐',
+    horizontal: '─',
+    vertical: '│',
+    left_tee: '├',
+    cross: '┼',
+    right_tee: '┤',
+    bottom_left: '└',
+    bottom_tee: '┴',
+    bottom_right: '┘',
+};
+
+const ROUNDED: BoxGlyphs = BoxGlyphs {
+    top_left: '╭',
+    top_right: '╮',
+    bottom_left: '╰',
+    bottom_right: '╯',
+    ..LIGHT
+};
+
+const HEAVY: BoxGlyphs = BoxGlyphs {
+    top_left: '┏',
+    top_tee: '┳',
+    top_right: '┓',
+    horizontal: '━',
+    vertical: '┃',
+    left_tee: '┣',
+    cross: '╋',
+    right_tee: '┫',
+    bottom_left: '┗',
+    bottom_tee: '┻',
+    bottom_right: '┛',
+};
+
+const DOUBLE: BoxGlyphs = BoxGlyphs {
+    top_left: '╔',
+    top_tee: '╦',
+    top_right: '╗',
+    horizontal: '═',
+    vertical: '║',
+    left_tee: '╠',
+    cross: '╬',
+    right_tee: '╣',
+    bottom_left: '╚',
+    bottom_tee: '╩',
+    bottom_right: '╝',
+};
+
+const ASCII: BoxGlyphs = BoxGlyphs {
+    top_left: '+',
+    top_tee: '+',
+    top_right: '+',
+    horizontal: '-',
+    vertical: '|',
+    left_tee: '+',
+    cross: '+',
+    right_tee: '+',
+    bottom_left: '+',
+    bottom_tee: '+',
+    bottom_right: '+',
+};
+
+struct TableBorders {
+    header: BoxGlyphs,
+    body: BoxGlyphs,
+    outer_top: bool,
+    outer_bottom: bool,
+    /// Draw column separators and outer verticals. Without them, columns are
+    /// separated by two spaces.
+    separators: bool,
+    /// Draw the header rule across the whole table instead of per column.
+    solid_header_rule: bool,
+}
+
+fn borders(style: TableBorderStyle) -> TableBorders {
+    match style {
+        TableBorderStyle::Light => TableBorders {
+            header: LIGHT,
+            body: LIGHT,
+            outer_top: true,
+            outer_bottom: true,
+            separators: true,
+            solid_header_rule: false,
+        },
+        TableBorderStyle::Rounded => TableBorders {
+            header: ROUNDED,
+            body: ROUNDED,
+            outer_top: true,
+            outer_bottom: true,
+            separators: true,
+            solid_header_rule: false,
+        },
+        TableBorderStyle::Heavy => TableBorders {
+            header: HEAVY,
+            body: HEAVY,
+            outer_top: true,
+            outer_bottom: true,
+            separators: true,
+            solid_header_rule: false,
+        },
+        TableBorderStyle::Double => TableBorders {
+            header: DOUBLE,
+            body: DOUBLE,
+            outer_top: true,
+            outer_bottom: true,
+            separators: true,
+            solid_header_rule: false,
+        },
+        TableBorderStyle::Mixed => TableBorders {
+            header: HEAVY,
+            body: LIGHT,
+            outer_top: true,
+            outer_bottom: true,
+            separators: true,
+            solid_header_rule: false,
+        },
+        TableBorderStyle::Minimal => TableBorders {
+            header: LIGHT,
+            body: LIGHT,
+            outer_top: false,
+            outer_bottom: false,
+            separators: false,
+            solid_header_rule: true,
+        },
+        TableBorderStyle::Ascii => TableBorders {
+            header: ASCII,
+            body: ASCII,
+            outer_top: true,
+            outer_bottom: true,
+            separators: true,
+            solid_header_rule: false,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellAlign {
+    Left,
+    Center,
+    Right,
+}
+
+struct ParsedTable {
+    headers: Vec<String>,
+    alignments: Vec<CellAlign>,
+    rows: Vec<Vec<String>>,
+}
+
+/// Render assistant prose. `width` is the content width the transcript will
+/// give the block; table layout never emits a wider line.
+pub fn markdown_text(
+    text: &str,
+    theme: Theme,
+    width: u16,
+    table_style: TableStyle,
+) -> Text<'static> {
+    let mut lines = Vec::new();
+    let raw: Vec<&str> = text.lines().collect();
+    let mut in_code = false;
+    let mut index = 0;
+    while index < raw.len() {
+        let line = raw[index];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            index += 1;
+            continue;
+        }
+        if in_code {
+            lines.push(Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(theme.success).bg(theme.element_bg),
+            )));
+            index += 1;
+            continue;
+        }
+        if let Some((table, next)) = parse_table(&raw, index) {
+            lines.extend(layout_table(&table, width, table_style, theme));
+            index = next;
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("### ") {
+            lines.push(heading_line(heading, theme));
+            index += 1;
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            lines.push(heading_line(heading, theme));
+            index += 1;
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("# ") {
+            lines.push(heading_line(heading, theme));
+            index += 1;
+            continue;
+        }
+        lines.push(Line::from(inline_spans(
+            line,
+            Style::default().fg(theme.text),
+            Style::default().fg(theme.success),
+        )));
+        index += 1;
+    }
+    Text::from(lines)
+}
+
+fn heading_line(text: &str, theme: Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default()
+            .fg(theme.primary)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+/// Split a line into styled spans, keeping the existing inline-code and
+/// emphasis-marker removal rules.
+fn inline_spans(text: &str, base: Style, code: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, part) in text.split('`').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if index % 2 == 1 {
+            spans.push(Span::styled(part.to_string(), code));
+        } else {
+            spans.push(Span::styled(part.replace("**", "").replace("__", ""), base));
+        }
+    }
+    spans
+}
+
+/// Parse a GFM table starting at `start`, returning the table and the index of
+/// the first line after it.
+fn parse_table(lines: &[&str], start: usize) -> Option<(ParsedTable, usize)> {
+    let header = split_row(lines.get(start)?)?;
+    let delimiter = split_row(lines.get(start + 1)?)?;
+    if header.is_empty() || delimiter.len() != header.len() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(delimiter.len());
+    for cell in &delimiter {
+        alignments.push(parse_alignment(cell)?);
+    }
+    let mut rows = Vec::new();
+    let mut index = start + 2;
+    while let Some(line) = lines.get(index) {
+        if line.trim().is_empty() || line.trim_start().starts_with("```") {
+            break;
+        }
+        // A line without a pipe ends the table. An incomplete last row (the
+        // streaming prefix) still has a pipe, so it is included with the cells
+        // parsed so far.
+        let Some(cells) = split_row(line) else {
+            break;
+        };
+        let mut row = cells;
+        row.resize(header.len(), String::new());
+        row.truncate(header.len());
+        rows.push(row);
+        index += 1;
+    }
+    Some((
+        ParsedTable {
+            headers: header,
+            alignments,
+            rows,
+        },
+        index,
+    ))
+}
+
+/// Split a table row on pipes outside inline code and escaped pipes. Returns
+/// `None` when the line has no plausible pipe structure.
+fn split_row(line: &str) -> Option<Vec<String>> {
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    let mut saw_pipe = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '`' => {
+                in_code = !in_code;
+                current.push(ch);
+            }
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+                current.push('|');
+            }
+            '|' if !in_code => {
+                saw_pipe = true;
+                cells.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !saw_pipe {
+        return None;
+    }
+    cells.push(current);
+    if cells.first().is_some_and(|cell| cell.trim().is_empty()) {
+        cells.remove(0);
+    }
+    if cells.last().is_some_and(|cell| cell.trim().is_empty()) {
+        cells.pop();
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    Some(
+        cells
+            .into_iter()
+            .map(|cell| cell.trim().to_string())
+            .collect(),
+    )
+}
+
+fn parse_alignment(cell: &str) -> Option<CellAlign> {
+    let trimmed = cell.trim();
+    let left = trimmed.starts_with(':');
+    let right = trimmed.ends_with(':');
+    let inner = trimmed.trim_matches(':');
+    if inner.is_empty() || !inner.chars().all(|ch| ch == '-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => CellAlign::Center,
+        (false, true) => CellAlign::Right,
+        _ => CellAlign::Left,
+    })
+}
+
+fn layout_table(
+    table: &ParsedTable,
+    width: u16,
+    style: TableStyle,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let columns = table.headers.len();
+    if columns == 0 {
+        return Vec::new();
+    }
+    let available = (width as usize).max(1);
+
+    let header_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
+    let code_style = Style::default().fg(theme.success);
+    let header_code_style = Style::default()
+        .fg(theme.success)
+        .add_modifier(Modifier::BOLD);
+    let text_style = Style::default().fg(theme.text);
+
+    let headers: Vec<Vec<Span<'static>>> = table
+        .headers
+        .iter()
+        .map(|cell| inline_spans(cell, header_style, header_code_style))
+        .collect();
+    let rows: Vec<Vec<Vec<Span<'static>>>> = table
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| inline_spans(cell, text_style, code_style))
+                .collect()
+        })
+        .collect();
+
+    let mut widths = vec![1usize; columns];
+    for (index, cell) in headers.iter().enumerate() {
+        widths[index] = widths[index].max(spans_width(cell));
+    }
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(spans_width(cell));
+        }
+    }
+
+    let glyphs = borders(style.border);
+    let separators = if glyphs.separators {
+        columns + 1
+    } else {
+        columns.saturating_sub(1) * 2
+    };
+    // Padding is a nicety; the width limit is not. Give it up before a table
+    // is allowed to exceed the content width.
+    let mut padding = style.padding;
+    while padding > 0 && columns * padding * 2 + separators > available {
+        padding -= 1;
+    }
+    let fixed = columns * padding * 2 + separators;
+    let budget = available.saturating_sub(fixed);
+    while widths.iter().sum::<usize>() > budget {
+        let Some((widest, _)) = widths.iter().enumerate().max_by_key(|(_, value)| **value) else {
+            break;
+        };
+        if widths[widest] == 0 {
+            break;
+        }
+        widths[widest] -= 1;
+    }
+    let total_width = fixed + widths.iter().sum::<usize>();
+
+    let segment_width = |index: usize| widths.get(index).copied().unwrap_or(0) + padding * 2;
+    let mut lines = Vec::new();
+
+    if glyphs.outer_top {
+        let mut spans = vec![border_span(theme, glyphs.header.top_left)];
+        for index in 0..columns {
+            spans.push(border_run(
+                theme,
+                glyphs.header.horizontal,
+                segment_width(index),
+            ));
+            let join = if index + 1 == columns {
+                glyphs.header.top_right
+            } else {
+                glyphs.header.top_tee
+            };
+            spans.push(border_span(theme, join));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(table_row(
+        &headers,
+        &widths,
+        &table.alignments,
+        padding,
+        header_style,
+        &glyphs,
+        glyphs.header.vertical,
+        theme,
+    ));
+
+    if glyphs.solid_header_rule {
+        lines.push(Line::from(border_run(
+            theme,
+            glyphs.header.horizontal,
+            total_width,
+        )));
+    } else {
+        let mut spans = vec![border_span(theme, glyphs.header.left_tee)];
+        for index in 0..columns {
+            spans.push(border_run(
+                theme,
+                glyphs.header.horizontal,
+                segment_width(index),
+            ));
+            let join = if index + 1 == columns {
+                glyphs.header.right_tee
+            } else {
+                glyphs.header.cross
+            };
+            spans.push(border_span(theme, join));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    for row in &rows {
+        lines.push(table_row(
+            row,
+            &widths,
+            &table.alignments,
+            padding,
+            text_style,
+            &glyphs,
+            glyphs.body.vertical,
+            theme,
+        ));
+    }
+
+    if glyphs.outer_bottom {
+        let mut spans = vec![border_span(theme, glyphs.body.bottom_left)];
+        for index in 0..columns {
+            spans.push(border_run(
+                theme,
+                glyphs.body.horizontal,
+                segment_width(index),
+            ));
+            let join = if index + 1 == columns {
+                glyphs.body.bottom_right
+            } else {
+                glyphs.body.bottom_tee
+            };
+            spans.push(border_span(theme, join));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    if total_width > available {
+        lines
+            .into_iter()
+            .map(|line| clamp_line(line, available))
+            .collect()
+    } else {
+        lines
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_row(
+    cells: &[Vec<Span<'static>>],
+    widths: &[usize],
+    alignments: &[CellAlign],
+    padding: usize,
+    base: Style,
+    glyphs: &TableBorders,
+    vertical: char,
+    theme: Theme,
+) -> Line<'static> {
+    let columns = widths.len();
+    let mut spans = Vec::new();
+    if glyphs.separators {
+        spans.push(border_span(theme, vertical));
+    }
+    for (index, &width) in widths.iter().enumerate() {
+        let content = cells.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let content = truncate_spans(content, width, base);
+        let content_width = spans_width(&content);
+        let remaining = width.saturating_sub(content_width);
+        let alignment = alignments.get(index).copied().unwrap_or(CellAlign::Left);
+        let (left, right) = alignment_padding(remaining, alignment);
+        if padding > 0 {
+            spans.push(Span::styled(" ".repeat(padding), base));
+        }
+        if left > 0 {
+            spans.push(Span::styled(" ".repeat(left), base));
+        }
+        spans.extend(content);
+        if right > 0 {
+            spans.push(Span::styled(" ".repeat(right), base));
+        }
+        if padding > 0 {
+            spans.push(Span::styled(" ".repeat(padding), base));
+        }
+        if index + 1 < columns {
+            if glyphs.separators {
+                spans.push(border_span(theme, vertical));
+            } else {
+                spans.push(Span::styled("  ", base));
+            }
+        }
+    }
+    if glyphs.separators {
+        spans.push(border_span(theme, vertical));
+    }
+    Line::from(spans)
+}
+
+fn alignment_padding(remaining: usize, alignment: CellAlign) -> (usize, usize) {
+    match alignment {
+        CellAlign::Right => (remaining, 0),
+        CellAlign::Center => (remaining / 2, remaining - remaining / 2),
+        CellAlign::Left => (0, remaining),
+    }
+}
+
+fn border_span(theme: Theme, glyph: char) -> Span<'static> {
+    Span::styled(glyph.to_string(), Style::default().fg(theme.border))
+}
+
+fn border_run(theme: Theme, glyph: char, count: usize) -> Span<'static> {
+    Span::styled(
+        glyph.to_string().repeat(count),
+        Style::default().fg(theme.border),
+    )
+}
+
+fn spans_width(spans: &[Span<'static>]) -> usize {
+    spans.iter().map(|span| span.content.as_ref().width()).sum()
+}
+
+/// Cut a cell to `max` cells on grapheme boundaries, reserving room for an
+/// ellipsis when something was removed. A wide glyph is never split.
+fn truncate_spans(
+    spans: &[Span<'static>],
+    max: usize,
+    ellipsis_style: Style,
+) -> Vec<Span<'static>> {
+    if spans_width(spans) <= max {
+        return spans.to_vec();
+    }
+    if max == 0 {
+        return Vec::new();
+    }
+    let budget = max - 1;
+    let mut out = Vec::new();
+    let mut used = 0;
+    for span in spans {
+        let mut text = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme.width();
+            if used + width > budget {
+                break;
+            }
+            text.push_str(grapheme);
+            used += width;
+        }
+        if !text.is_empty() {
+            out.push(Span::styled(text, span.style));
+        }
+        if used >= budget {
+            break;
+        }
+    }
+    out.push(Span::styled("…", ellipsis_style));
+    out
+}
+
+/// Hard-cut a rendered line to the content width. This only matters when the
+/// table has more columns than the terminal has cells; normal tables fit
+/// because their cells were shrunk above.
+fn clamp_line(line: Line<'static>, max: usize) -> Line<'static> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for span in line.spans {
+        let mut text = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme.width();
+            if used + width > max {
+                return Line::from(out);
+            }
+            text.push_str(grapheme);
+            used += width;
+        }
+        out.push(Span::styled(text, span.style));
+    }
+    Line::from(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme() -> Theme {
+        Theme::default()
+    }
+
+    fn render(text: &str, width: u16, border: TableBorderStyle) -> Vec<String> {
+        let style = TableStyle { border, padding: 1 };
+        plain_lines(&markdown_text(text, theme(), width, style))
+    }
+
+    fn plain_lines(text: &Text<'static>) -> Vec<String> {
+        text.lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn table_text() -> &'static str {
+        "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    }
+
+    #[test]
+    fn default_border_is_rounded() {
+        assert_eq!(TableStyle::default().border, TableBorderStyle::Rounded);
+    }
+
+    #[test]
+    fn every_border_style_renders_exact_lines() {
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Light),
+            [
+                "┌───┬───┐",
+                "│ A │ B │",
+                "├───┼───┤",
+                "│ 1 │ 2 │",
+                "└───┴───┘",
+            ]
+        );
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Rounded),
+            [
+                "╭───┬───╮",
+                "│ A │ B │",
+                "├───┼───┤",
+                "│ 1 │ 2 │",
+                "╰───┴───╯",
+            ]
+        );
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Heavy),
+            [
+                "┏━━━┳━━━┓",
+                "┃ A ┃ B ┃",
+                "┣━━━╋━━━┫",
+                "┃ 1 ┃ 2 ┃",
+                "┗━━━┻━━━┛",
+            ]
+        );
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Double),
+            [
+                "╔═══╦═══╗",
+                "║ A ║ B ║",
+                "╠═══╬═══╣",
+                "║ 1 ║ 2 ║",
+                "╚═══╩═══╝",
+            ]
+        );
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Mixed),
+            [
+                "┏━━━┳━━━┓",
+                "┃ A ┃ B ┃",
+                "┣━━━╋━━━┫",
+                "│ 1 │ 2 │",
+                "└───┴───┘",
+            ]
+        );
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Minimal),
+            [" A    B ", "────────", " 1    2 "]
+        );
+        assert_eq!(
+            render(table_text(), 80, TableBorderStyle::Ascii),
+            [
+                "+---+---+",
+                "| A | B |",
+                "+---+---+",
+                "| 1 | 2 |",
+                "+---+---+",
+            ]
+        );
+    }
+
+    #[test]
+    fn alignment_is_honoured_per_column() {
+        let text = "| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | b | c |";
+        let lines = render(text, 80, TableBorderStyle::Light);
+        assert_eq!(lines[3], "│ a    │   b    │     c │");
+    }
+
+    #[test]
+    fn wide_combining_and_emoji_cells_keep_the_borders_aligned() {
+        let text = "| Wide | Emoji | Combine |\n| --- | --- | --- |\n| 世界 | 👍 | e\u{301} |";
+        let lines = render(text, 80, TableBorderStyle::Light);
+        let width = lines[0].width();
+        for line in &lines {
+            assert_eq!(line.width(), width, "misaligned line: {line:?}");
+        }
+        assert_eq!(lines[3], "│ 世界 │ 👍    │ e\u{301}       │");
+    }
+
+    #[test]
+    fn a_long_table_shrinks_to_the_content_width_and_truncates_cells() {
+        let text = "| Language | Files | Code |\n| --- | --- | --- |\n| Rust | 120 | 90000 |";
+        let lines = render(text, 24, TableBorderStyle::Light);
+        for line in &lines {
+            assert!(
+                line.width() <= 24,
+                "line is {} cells wide, limit 24: {line:?}",
+                line.width()
+            );
+        }
+        assert!(
+            lines.iter().any(|line| line.contains('…')),
+            "expected a truncated cell: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_wide_glyph_is_never_split_by_truncation() {
+        let text = "| Glyph |\n| --- |\n| 世界世界 |";
+        let lines = render(text, 12, TableBorderStyle::Light);
+        for line in &lines {
+            assert!(line.width() <= 12, "too wide: {line:?}");
+        }
+        let body = &lines[3];
+        assert!(body.contains('世'), "{body:?}");
+        assert!(!body.contains('\u{200b}'));
+    }
+
+    #[test]
+    fn a_table_grows_from_header_to_full_and_widens_when_a_longer_cell_arrives() {
+        let style = TableStyle {
+            border: TableBorderStyle::Light,
+            padding: 1,
+        };
+
+        // Header alone is still prose.
+        let header = plain_lines(&markdown_text("| Language | Files |", theme(), 80, style));
+        assert_eq!(header, ["| Language | Files |"]);
+
+        // Header + delimiter opens the frame with no body rows.
+        let open = plain_lines(&markdown_text(
+            "| Language | Files |\n| --- | --- |",
+            theme(),
+            80,
+            style,
+        ));
+        assert_eq!(
+            open,
+            [
+                "┌──────────┬───────┐",
+                "│ Language │ Files │",
+                "├──────────┼───────┤",
+                "└──────────┴───────┘",
+            ]
+        );
+
+        // A partial body row is included with the cells parsed so far.
+        let partial = plain_lines(&markdown_text(
+            "| Language | Files |\n| --- | --- |\n| Rust |",
+            theme(),
+            80,
+            style,
+        ));
+        assert_eq!(partial[3], "│ Rust     │       │");
+
+        // A longer cell in a later row widens the first column.
+        let full = plain_lines(&markdown_text(
+            "| Language | Files |\n| --- | --- |\n| Rust | 12 |\n| Scheme | 3 |",
+            theme(),
+            80,
+            style,
+        ));
+        assert_eq!(
+            full,
+            [
+                "┌──────────┬───────┐",
+                "│ Language │ Files │",
+                "├──────────┼───────┤",
+                "│ Rust     │ 12    │",
+                "│ Scheme   │ 3     │",
+                "└──────────┴───────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn code_fences_and_inline_code_are_not_tables() {
+        let fenced = plain_lines(&markdown_text(
+            "```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```",
+            theme(),
+            80,
+            TableStyle::default(),
+        ));
+        assert_eq!(fenced, ["| A | B |", "| --- | --- |", "| 1 | 2 |"]);
+        assert!(fenced.iter().all(|line| !line.contains('┌')));
+
+        let inline = plain_lines(&markdown_text(
+            "`| A | B |`\n`| --- | --- |`",
+            theme(),
+            80,
+            TableStyle::default(),
+        ));
+        assert_eq!(inline, ["| A | B |", "| --- | --- |"]);
+        assert!(inline.iter().all(|line| !line.contains('┌')));
+    }
+
+    #[test]
+    fn a_malformed_delimiter_falls_back_to_literal_text() {
+        let lines = plain_lines(&markdown_text(
+            "| A | B |\n| nope | --- |\n| 1 | 2 |",
+            theme(),
+            80,
+            TableStyle::default(),
+        ));
+        assert_eq!(lines, ["| A | B |", "| nope | --- |", "| 1 | 2 |"]);
+        assert!(lines.iter().all(|line| !line.contains('┌')));
+
+        let mismatched = plain_lines(&markdown_text(
+            "| A | B |\n| --- |\n| 1 | 2 |",
+            theme(),
+            80,
+            TableStyle::default(),
+        ));
+        assert_eq!(mismatched[0], "| A | B |");
+    }
+
+    #[test]
+    fn one_line_without_a_pipe_ends_the_table() {
+        let lines = plain_lines(&markdown_text(
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\ndone",
+            theme(),
+            80,
+            TableStyle::default(),
+        ));
+        assert_eq!(lines[3], "│ 1 │ 2 │");
+        assert_eq!(lines[5], "done");
+    }
+
+    #[test]
+    fn a_second_table_after_prose_is_rendered_too() {
+        let lines = plain_lines(&markdown_text(
+            "intro\n\n| A |\n| --- |\n| 1 |\n\ntail",
+            theme(),
+            80,
+            TableStyle::default(),
+        ));
+        assert_eq!(lines[0], "intro");
+        assert!(lines[2].starts_with('╭'), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("tail"));
+    }
+}

@@ -76,6 +76,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Misc
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
+unicode-segmentation = "1"
 unicode-width = "0.2"
 base64 = "0.22"
 # No image-data: the composer only moves text, and the Wayland data-control

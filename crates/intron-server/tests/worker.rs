@@ -69,4 +69,15 @@ async fn mock_model_listing_and_provider_switching_stay_coherent() {
     );
     assert_eq!(worker.provider_name(), "mock");
     assert_eq!(worker.model(), "mock/other");
+
+    // `,set` reaches the same host settings the TUI samples, and state_json
+    // reports the value the UI will use.
+    assert_eq!(worker.state_json()["tableStyle"], "rounded");
+    let result = worker.eval(",set tableStyle heavy").await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(worker.state_json()["tableStyle"], "heavy");
+    assert_eq!(
+        intron_core::settings::Settings::load().table_style,
+        intron_core::table::TableBorderStyle::Heavy
+    );
 }

@@ -1,0 +1,7 @@
+{
+  "turns": [
+    {
+      "text": "Here is the breakdown from the code report.\n\n## Lines by language\n\n| Language | files | blank | comment | code |\n| --- | ---: | ---: | ---: | ---: |\n| Rust | 58 | 1,204 | 812 | 9,876 |\n| Scheme | 12 | 210 | 144 | 1,338 |\n| Nix | 7 | 62 | 18 | 287 |\n| JSON | 4 | 0 | 0 | 96 |\n| **Total** | **81** | **1,476** | **974** | **11,597** |\n\n## Rust per crate\n\n| Crate | files | code | tests |\n| --- | ---: | ---: | ---: |\n| intron-core | 12 | 1,842 | 46 |\n| intron-ui | 19 | 3,401 | 22 |\n| intron-server | 8 | 1,207 | 9 |\n| intron-scheme | 7 | 2,015 | 12 |\n| intron-agent | 5 | 906 | 8 |\n"
+    }
+  ]
+}

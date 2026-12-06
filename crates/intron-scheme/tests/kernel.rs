@@ -1,4 +1,5 @@
 use intron_core::settings::Settings;
+use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolRegistry;
 use intron_scheme::kernel::SchemeKernel;
 use intron_scheme::value::values_to_json;
@@ -66,4 +67,34 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     let help = kernel.run_comma(",help").await;
     assert!(help.ok);
     assert!(help.repr.contains(",tools"));
+
+    // `,set tableStyle rounded` accepts an unquoted keyword and persists it.
+    let set = kernel.run_comma(",set tableStyle heavy").await;
+    assert!(set.ok, "{set:?}");
+    assert_eq!(
+        kernel.host.settings.read().expect("settings").table_style,
+        TableBorderStyle::Heavy
+    );
+    let path = config.join("intron/settings.json");
+    let saved = Settings::load_from(&path).expect("persisted settings");
+    assert_eq!(saved.table_style, TableBorderStyle::Heavy);
+
+    // The Scheme bridge writes the same setting and the same file.
+    kernel
+        .eval(r#"(host/set-setting! "tableStyle" 'double)"#)
+        .await
+        .expect("set-setting bridge");
+    assert_eq!(
+        kernel.host.settings.read().expect("settings").table_style,
+        TableBorderStyle::Double
+    );
+    let saved = Settings::load_from(&path).expect("persisted settings");
+    assert_eq!(saved.table_style, TableBorderStyle::Double);
+
+    // An unknown style is rejected by the setting layer, not accepted as text.
+    let rejected = kernel.run_comma(",set tableStyle sparkles").await;
+    assert!(!rejected.ok);
+    let error = rejected.error.unwrap_or_default();
+    assert!(error.contains("unknown table style"), "{error}");
+    assert!(error.contains("rounded"), "{error}");
 }

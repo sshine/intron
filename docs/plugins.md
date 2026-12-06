@@ -158,6 +158,7 @@ binding, so the plugin can replace it without a config flag.
 | `(session/messages id)` | One session's context messages. |
 | `(host/millis)`, `(host/now)` | Wall-clock milliseconds and an ISO timestamp. |
 | `(host/cwd)`, `(host/model)`, `(host/mode)` | The focused root, model and mode. |
+| `(host/settings)`, `(host/set-setting! "tableStyle" 'rounded)` | Read settings, or persist one. Table border keywords: `light`, `rounded`, `heavy`, `double`, `mixed`, `minimal`, `ascii`. |
 
 Set a model in `plugins.json`. There is no default, so a plugin never spends
 money unless you asked it to:

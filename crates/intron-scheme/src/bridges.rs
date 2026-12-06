@@ -114,6 +114,9 @@ pub fn host_set_setting(name: Value, value: Value) -> Result<Value, Exception> {
     {
         *model = value.as_str().unwrap_or_default().to_string();
     }
+    // A Scheme settings write is persistent: plugins and `,set` share the same
+    // settings.json, so a restart sees the same table style or model.
+    settings.save().map_err(Exception::error)?;
     drop(settings);
     host.bump();
     Ok(text(name))

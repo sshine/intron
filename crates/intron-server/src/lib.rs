@@ -29,6 +29,7 @@ use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
 use intron_core::skill::SkillSet;
+use intron_core::table::TableBorderStyle;
 use intron_core::tool::{ToolContext, ToolRegistry, ToolResult};
 use intron_provider::{MockProvider, OpenCodeProvider, ProviderRegistry};
 use intron_scheme::hooks::SchemeHooks;
@@ -593,6 +594,13 @@ impl Worker {
     }
 
     pub fn state_json(&self) -> Value {
+        // `,set` and `(host/set-setting! ...)` write the Scheme host copy, so
+        // state reports that copy. Reading the older worker copy here would
+        // show a stale tableStyle after a live settings change.
+        let (settings, table_style) = match self.inner.scheme.host.settings.read() {
+            Ok(settings) => (settings.as_json(), settings.table_style),
+            Err(_) => (Value::Null, TableBorderStyle::default()),
+        };
         json!({
             "model": self.model(),
             "provider": self.provider_name(),
@@ -601,11 +609,12 @@ impl Worker {
             "sessionFile": self.session_file().map(|path| path.display().to_string()),
             "cwd": self.inner.cwd.display().to_string(),
             "projectId": self.inner.project_id,
+            "tableStyle": table_style.as_str(),
             "tools": self.inner.tools.names(),
             "toolsGeneration": self.inner.tools.generation(),
             "schemeGeneration": self.inner.scheme.host.generation(),
             "providers": self.inner.provider_registry.names(),
-            "settings": self.inner.settings.lock().map(|settings| settings.as_json()).unwrap_or(Value::Null),
+            "settings": settings,
         })
     }
 

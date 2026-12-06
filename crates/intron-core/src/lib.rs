@@ -22,6 +22,7 @@ pub mod session;
 pub mod session_index;
 pub mod settings;
 pub mod skill;
+pub mod table;
 pub mod tool;
 pub mod util;
 

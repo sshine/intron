@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::table::TableBorderStyle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -22,6 +23,9 @@ pub struct Settings {
     pub auto_persist: bool,
     #[serde(rename = "recapAfterRun")]
     pub recap_after_run: bool,
+    /// Border style for assistant-prose tables.
+    #[serde(rename = "tableStyle", default)]
+    pub table_style: TableBorderStyle,
 }
 
 impl Default for Settings {
@@ -36,6 +40,7 @@ impl Default for Settings {
             eval_time_limit: 10,
             auto_persist: true,
             recap_after_run: true,
+            table_style: TableBorderStyle::Rounded,
         }
     }
 }
@@ -104,6 +109,9 @@ impl Settings {
             "eval-time-limit" | "evalTimeLimit" => Some(Value::from(self.eval_time_limit)),
             "auto-persist" | "autoPersist" => Some(Value::Bool(self.auto_persist)),
             "recap-after-run" | "recapAfterRun" => Some(Value::Bool(self.recap_after_run)),
+            "table-style" | "tableStyle" => {
+                Some(Value::String(self.table_style.as_str().to_string()))
+            }
             _ => None,
         }
     }
@@ -133,6 +141,15 @@ impl Settings {
             }
             "recap-after-run" | "recapAfterRun" => {
                 self.recap_after_run = value.as_bool().ok_or_else(value_error)?
+            }
+            "table-style" | "tableStyle" => {
+                let style = value.as_str().ok_or_else(|| {
+                    Error::message(format!(
+                        "bad value for setting {key}: {value}; expected one of: {}",
+                        TableBorderStyle::keywords()
+                    ))
+                })?;
+                self.table_style = style.parse()?;
             }
             _ => return Err(Error::message(format!("unknown setting: {key}"))),
         }
