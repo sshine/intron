@@ -64,6 +64,21 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     let ctx = intron_core::tool::ToolContext::new(dir.path(), "s1");
     let result = tool.execute(&ctx, "call-1", serde_json::json!({})).await;
     assert_eq!(result.content, "ok");
+
+    // A Scheme empty list in `(properties)` becomes JSON null. ToolSpec must
+    // normalize it to `{}`, or strict providers reject the whole tool list.
+    kernel
+        .eval(
+            r#"(define-tool "git"
+                 (description "git")
+                 (parameters '((type . "object") (properties)))
+                 (execute (lambda (args id) "ok")))"#,
+        )
+        .await
+        .expect("define-tool with empty properties");
+    let git = tools.get("git").expect("git tool");
+    assert_eq!(git.spec().parameters["properties"], serde_json::json!({}));
+    assert_eq!(git.spec().parameters["required"], serde_json::json!([]));
     let help = kernel.run_comma(",help").await;
     assert!(help.ok);
     assert!(help.repr.contains(",tools"));

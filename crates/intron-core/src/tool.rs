@@ -33,6 +33,64 @@ pub fn empty_parameters() -> Value {
     json!({"type": "object", "properties": {}, "required": []})
 }
 
+/// Make a function-parameters schema safe for strict providers.
+///
+/// A Scheme alist cannot distinguish an empty object from an empty list, so
+/// `(parameters '((type . "object") (properties)))` arrives as
+/// `{"properties": null}`. Anthropic-style endpoints reject that with
+/// `input_schema.properties: Input should be an object`. Every function schema
+/// needs an object `properties` and an array `required`; normalize those
+/// recursively while leaving ordinary value schemas alone.
+pub fn normalize_parameters(parameters: Value) -> Value {
+    let mut parameters = if parameters.is_object() {
+        parameters
+    } else {
+        empty_parameters()
+    };
+    if let Some(object) = parameters.as_object_mut() {
+        object
+            .entry("type".to_string())
+            .or_insert_with(|| json!("object"));
+    }
+    normalize_schema(&mut parameters);
+    parameters
+}
+
+fn normalize_schema(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let is_object_schema = object.get("type").and_then(Value::as_str) == Some("object")
+        || object.contains_key("properties")
+        || object.contains_key("required");
+    if !is_object_schema {
+        return;
+    }
+    match object.get_mut("properties") {
+        Some(properties) if properties.is_object() => {
+            if let Some(entries) = properties.as_object_mut() {
+                for value in entries.values_mut() {
+                    normalize_schema(value);
+                }
+            }
+        }
+        Some(properties) => *properties = json!({}),
+        None => {
+            object.insert("properties".to_string(), json!({}));
+        }
+    }
+    match object.get_mut("required") {
+        Some(required) if required.is_array() => {}
+        Some(required) => *required = json!([]),
+        None => {
+            object.insert("required".to_string(), json!([]));
+        }
+    }
+    if let Some(items) = object.get_mut("items") {
+        normalize_schema(items);
+    }
+}
+
 impl ToolSpec {
     pub fn new(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
         let name = name.into();
@@ -40,7 +98,7 @@ impl ToolSpec {
             label: name.clone(),
             name,
             description: description.into(),
-            parameters,
+            parameters: normalize_parameters(parameters),
             group: default_group(),
         }
     }
@@ -306,5 +364,67 @@ impl ToolRegistry {
 
     pub fn next_call_number(&self) -> u64 {
         self.calls.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_null_properties_schema_becomes_an_empty_object() {
+        // `(parameters '((type . "object") (properties)))` from a Scheme tool.
+        let spec = ToolSpec::new(
+            "repo-status",
+            "show git status",
+            json!({"type": "object", "properties": null}),
+        );
+        assert_eq!(spec.parameters["type"], json!("object"));
+        assert_eq!(spec.parameters["properties"], json!({}));
+        assert_eq!(spec.parameters["required"], json!([]));
+    }
+
+    #[test]
+    fn nested_object_schemas_are_normalized_too() {
+        let spec = ToolSpec::new(
+            "nested",
+            "nested options",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "options": {"type": "object", "properties": null}
+                }
+            }),
+        );
+        assert_eq!(
+            spec.parameters["properties"]["text"],
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            spec.parameters["properties"]["options"]["properties"],
+            json!({})
+        );
+        assert_eq!(
+            spec.parameters["properties"]["options"]["required"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn a_valid_schema_is_left_alone() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"]
+        });
+        let spec = ToolSpec::new("shout", "shout", parameters.clone());
+        assert_eq!(spec.parameters, parameters);
+    }
+
+    #[test]
+    fn a_non_object_parameters_value_falls_back_to_empty() {
+        let spec = ToolSpec::new("broken", "broken", json!(["not", "an", "object"]));
+        assert_eq!(spec.parameters, empty_parameters());
     }
 }
