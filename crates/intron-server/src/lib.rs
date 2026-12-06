@@ -674,6 +674,69 @@ impl Worker {
         self.resolve_effort(&self.model())
     }
 
+    /// The active agent label. This is display state for now: agent profiles
+    /// arrive with the subagent work, which can replace this with a session's
+    /// own agent id.
+    pub fn agent(&self) -> String {
+        self.inner
+            .scheme
+            .host
+            .settings
+            .read()
+            .ok()
+            .map(|settings| settings.agent.clone())
+            .or_else(|| {
+                self.inner
+                    .settings
+                    .lock()
+                    .ok()
+                    .map(|settings| settings.agent.clone())
+            })
+            .unwrap_or_else(|| intron_core::settings::DEFAULT_AGENT.to_string())
+    }
+
+    /// The agent catalog, defaults first and configured extras after them.
+    pub fn agents(&self) -> Vec<String> {
+        self.inner
+            .scheme
+            .host
+            .settings
+            .read()
+            .ok()
+            .map(|settings| settings.agent_catalog())
+            .or_else(|| {
+                self.inner
+                    .settings
+                    .lock()
+                    .ok()
+                    .map(|settings| settings.agent_catalog())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Choose the active agent and persist it to settings.json. The catalog is
+    /// the display-only seam the subagent work will extend; an unknown name is
+    /// rejected so a typo cannot silently stick.
+    pub fn select_agent(&self, name: &str) -> Result<String> {
+        let selected = {
+            let mut settings = self
+                .inner
+                .settings
+                .lock()
+                .map_err(|_| Error::message("settings poisoned"))?;
+            let selected = settings.set_agent(name)?;
+            if let Err(error) = settings.save() {
+                tracing::warn!(%error, "could not persist the agent selection");
+            }
+            selected
+        };
+        if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
+            settings.agent = selected.clone();
+            settings.agents = settings.agent_catalog();
+        }
+        Ok(selected)
+    }
+
     fn persist_effort(&self, model: &str, effort: &str) {
         if self.stored_effort(model).as_deref() == Some(effort) {
             return;

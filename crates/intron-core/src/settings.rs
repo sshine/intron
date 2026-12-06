@@ -8,6 +8,14 @@ use crate::error::{Error, Result};
 use crate::palette::{Palette, Rgb};
 use crate::table::TableBorderStyle;
 
+/// The agents every catalog has, in display order. The two names mirror
+/// OpenCode's defaults; a fuller profile (tools, model, permissions) belongs
+/// with the subagent work, not with this display-only setting.
+pub const DEFAULT_AGENTS: [&str; 2] = ["Build", "Plan"];
+
+/// The agent a fresh settings file starts on.
+pub const DEFAULT_AGENT: &str = "Build";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub model: String,
@@ -41,6 +49,26 @@ pub struct Settings {
     /// absent here starts at its advertised default.
     #[serde(rename = "modelEffort", default)]
     pub model_effort: BTreeMap<String, String>,
+    /// The agent catalog. [`DEFAULT_AGENTS`] always come first; a hand-written
+    /// file may add names after them. The names are labels for now: selecting
+    /// one does not yet swap tools, model or permissions.
+    #[serde(default = "default_agents")]
+    pub agents: Vec<String>,
+    /// The active agent label. It must be one of `agents`; [`Settings::normalize`]
+    /// repairs an unknown or missing value back to [`DEFAULT_AGENT`].
+    #[serde(default = "default_agent")]
+    pub agent: String,
+}
+
+fn default_agents() -> Vec<String> {
+    DEFAULT_AGENTS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+fn default_agent() -> String {
+    DEFAULT_AGENT.to_string()
 }
 
 fn default_orange() -> Rgb {
@@ -77,6 +105,8 @@ impl Default for Settings {
             color_blue: default_blue(),
             color_purple: default_purple(),
             model_effort: BTreeMap::new(),
+            agents: default_agents(),
+            agent: default_agent(),
         }
     }
 }
@@ -155,11 +185,87 @@ impl Settings {
             .insert(model.to_string(), level.to_string());
     }
 
+    /// The agent catalog with the defaults first and any configured extras
+    /// kept in order, without duplicates.
+    pub fn agent_catalog(&self) -> Vec<String> {
+        let mut names: Vec<String> = DEFAULT_AGENTS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        for name in &self.agents {
+            let name = name.trim();
+            if !name.is_empty() && !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                names.push(name.to_string());
+            }
+        }
+        names
+    }
+
+    /// Select an agent by name, case-insensitively, returning its canonical
+    /// spelling from the catalog. An unknown name is rejected rather than
+    /// silently replaced, so `/agent buidl` can say what is available.
+    pub fn set_agent(&mut self, name: &str) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::message("agent needs a name, e.g. /agent Plan"));
+        }
+        self.agents = self.agent_catalog();
+        match self
+            .agents
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+        {
+            Some(canonical) => {
+                self.agent = canonical.clone();
+                Ok(canonical.clone())
+            }
+            None => Err(Error::message(format!(
+                "unknown agent `{name}`; choose one of: {}",
+                self.agents.join(", ")
+            ))),
+        }
+    }
+
+    /// Add an agent name to the configurable catalog. Defaults are never
+    /// duplicated; an existing name is returned as-is.
+    pub fn add_agent(&mut self, name: &str) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::message("agent needs a name"));
+        }
+        self.agents = self.agent_catalog();
+        if let Some(canonical) = self
+            .agents
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+        {
+            return Ok(canonical.clone());
+        }
+        let name = name.to_string();
+        self.agents.push(name.clone());
+        Ok(name)
+    }
+
+    /// Make the catalog contain the defaults and the selected agent one of the
+    /// catalog, keeping an explicit extra name intact.
+    fn normalize_agents(&mut self) {
+        self.agents = self.agent_catalog();
+        match self
+            .agents
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(self.agent.trim()))
+        {
+            Some(canonical) => self.agent = canonical.clone(),
+            None => self.agent = DEFAULT_AGENT.to_string(),
+        }
+    }
+
     /// Make `provider` a bare provider id and `model` a full provider/model id.
     pub fn normalize(&mut self) -> Result<()> {
         let selection = self.selection()?;
         self.provider = selection.provider;
         self.model = selection.model;
+        self.normalize_agents();
         Ok(())
     }
 
@@ -185,6 +291,10 @@ impl Settings {
                 serde_json::to_value(&self.model_effort)
                     .unwrap_or(Value::Object(Default::default())),
             ),
+            "agent" => Some(Value::String(self.agent.clone())),
+            "agents" => {
+                Some(serde_json::to_value(&self.agents).unwrap_or(Value::Array(Default::default())))
+            }
             _ => None,
         }
     }
@@ -252,6 +362,42 @@ impl Settings {
                     efforts.insert(model.clone(), level.to_string());
                 }
                 self.model_effort = efforts;
+            }
+            "agent" => {
+                let name = value.as_str().ok_or_else(value_error)?;
+                self.set_agent(name)?;
+            }
+            "agents" => {
+                let list = value.as_array().ok_or_else(|| {
+                    Error::message(format!(
+                        "bad value for setting {key}: {value}; expected a list of agent names"
+                    ))
+                })?;
+                let mut names: Vec<String> = DEFAULT_AGENTS
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .collect();
+                for name in list {
+                    let name = name.as_str().ok_or_else(|| {
+                        Error::message(format!(
+                            "bad value for setting {key}: every agent name must be a string"
+                        ))
+                    })?;
+                    let name = name.trim();
+                    if !name.is_empty()
+                        && !names.iter().any(|known| known.eq_ignore_ascii_case(name))
+                    {
+                        names.push(name.to_string());
+                    }
+                }
+                self.agents = names;
+                if !self
+                    .agents
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(self.agent.trim()))
+                {
+                    self.agent = DEFAULT_AGENT.to_string();
+                }
             }
             _ => return Err(Error::message(format!("unknown setting: {key}"))),
         }
@@ -417,5 +563,53 @@ mod tests {
             .expect_err("a number is not a level");
         assert!(error.to_string().contains("must be a string"), "{error}");
         assert_eq!(settings.effort_for("mock/a"), Some("low"));
+    }
+
+    #[test]
+    fn the_agent_catalog_starts_with_build_and_plan() {
+        let settings = Settings::default();
+        assert_eq!(settings.agent_catalog(), ["Build", "Plan"]);
+        assert_eq!(settings.agent, DEFAULT_AGENT);
+        assert_eq!(
+            settings.get("agent"),
+            Some(Value::String("Build".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_configured_agent_list_keeps_the_defaults_and_adds_extras() {
+        let mut settings = Settings::default();
+        settings
+            .set(
+                "agents",
+                serde_json::json!(["Plan", "Review", "review", ""]),
+            )
+            .expect("a list of names");
+        assert_eq!(settings.agent_catalog(), ["Build", "Plan", "Review"]);
+        settings
+            .set("agent", Value::String("review".to_string()))
+            .expect("a known agent, case-insensitively");
+        assert_eq!(settings.agent, "Review");
+
+        let error = settings
+            .set("agent", Value::String("Missing".to_string()))
+            .expect_err("an unknown agent is rejected");
+        assert!(error.to_string().contains("unknown agent"), "{error}");
+        assert_eq!(settings.agent, "Review");
+    }
+
+    #[test]
+    fn an_old_or_unknown_agent_repairs_to_build_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            agent: "Missing".to_string(),
+            agents: vec!["Plan".to_string()],
+            ..Settings::default()
+        };
+        settings.save_to(&path).expect("save");
+        let loaded = Settings::load_from(&path).expect("load");
+        assert_eq!(loaded.agent, "Build");
+        assert_eq!(loaded.agent_catalog(), ["Build", "Plan"]);
     }
 }
