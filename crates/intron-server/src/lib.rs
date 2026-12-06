@@ -123,7 +123,9 @@ impl Worker {
             let _ = index.save();
         }
 
-        let mut settings = Settings::default();
+        // Persisted /model and /provider choices win over the built-in defaults;
+        // explicit CLI flags still override them for this run.
+        let mut settings = Settings::load();
         let selection = ModelSelection::resolve(
             options.provider.as_deref(),
             options.model.as_deref(),
@@ -522,6 +524,9 @@ impl Worker {
                 .map_err(|_| Error::message("settings poisoned"))?;
             settings.provider = selection.provider.clone();
             settings.model = selection.model.clone();
+            if let Err(error) = settings.save() {
+                tracing::warn!(%error, "could not persist the model selection");
+            }
         }
         if let Ok(mut current) = self.inner.scheme.host.model.write() {
             *current = selection.model.clone();

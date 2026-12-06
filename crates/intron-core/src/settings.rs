@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,6 +41,45 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Load the persisted settings file, falling back to the defaults when it
+    /// is missing or malformed. A malformed file is reported and ignored rather
+    /// than preventing the harness from starting.
+    pub fn load() -> Self {
+        let path = crate::config::settings_file();
+        if !path.exists() {
+            return Self::default();
+        }
+        match Self::load_from(&path) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(%error, "could not load settings; using defaults");
+                Self::default()
+            }
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut settings: Self = serde_json::from_str(&text)?;
+        settings.normalize()?;
+        Ok(settings)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&crate::config::settings_file())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            crate::config::ensure_dir(parent)?;
+        }
+        let temp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(&temp, format!("{text}\n"))?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    }
+
     /// Resolve and normalize the stored provider and model pair.
     pub fn selection(&self) -> Result<crate::selection::ModelSelection> {
         crate::selection::ModelSelection::from_current(&self.provider, &self.model)

@@ -46,6 +46,9 @@ async fn mock_model_listing_and_provider_switching_stay_coherent() {
     assert!(choices[0].current);
 
     let selection = worker.select_model("mock/other").expect("select model");
+    let persisted = intron_core::settings::Settings::load();
+    assert_eq!(persisted.model, "mock/other");
+    assert_eq!(persisted.provider, "mock");
     assert_eq!(selection.provider, "mock");
     assert_eq!(selection.model, "mock/other");
     let choices = worker.list_models().await.expect("list models");

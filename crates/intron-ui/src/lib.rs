@@ -75,6 +75,7 @@ pub struct App {
     input_state: TextInputState,
     input_area: Rect,
     quit_modal: bool,
+    clear_screen: bool,
     clipboard: Arc<dyn clipboard::ClipboardBackend>,
     clipboard_tx: mpsc::UnboundedSender<Option<String>>,
     clipboard_rx: mpsc::UnboundedReceiver<Option<String>>,
@@ -149,6 +150,7 @@ impl App {
             input_state: TextInputState::default(),
             input_area: Rect::default(),
             quit_modal: false,
+            clear_screen: false,
             clipboard: Arc::new(clipboard::SystemClipboard::default()),
             clipboard_tx,
             clipboard_rx,
@@ -170,6 +172,10 @@ impl App {
         let mut events = crossterm::event::EventStream::new();
         let mut ticker = interval(Duration::from_millis(66));
         let result = loop {
+            if self.clear_screen {
+                terminal.clear()?;
+                self.clear_screen = false;
+            }
             if self.last_refresh.elapsed() > Duration::from_millis(400) {
                 self.refresh_scheme().await;
                 self.last_refresh = std::time::Instant::now();
@@ -452,6 +458,12 @@ impl App {
                     }
                     return;
                 }
+                // ^L redraws from scratch, which is useful after a terminal
+                // multiplexer or a stray external write has damaged the frame.
+                KeyCode::Char('l') => {
+                    self.clear_screen = true;
+                    return;
+                }
                 // ^Y is an app-level action: it prefers the system clipboard
                 // over the controller's kill ring. The read happens on a
                 // blocking worker; the result arrives on the clipboard channel
@@ -479,12 +491,16 @@ impl App {
             }
             _ => {}
         }
-        let sink = self.kill_sink();
+        // Word deletion must not initialize the OS clipboard: it is a local
+        // edit and arboard may warn on a compositor without data-control,
+        // which would corrupt the TUI. Only whole-buffer/line kills mirror.
+        let sink = mirrors_clipboard(input).then(|| self.kill_sink());
+        let sink = sink.as_ref().map(|sink| sink as &dyn ClipboardSink);
         let outcome = self.input_state.handle_with_clipboard(
             &mut self.input,
             input,
             self.input_area.width,
-            Some(&sink),
+            sink,
         );
         match outcome {
             InputOutcome::Submit(text) => {
@@ -1518,6 +1534,16 @@ fn markdown_text(text: &str, theme: Theme) -> Text<'static> {
         lines.push(Line::from(spans));
     }
     Text::from(lines)
+}
+
+/// Only explicit whole-buffer or line kills are mirrored to the OS clipboard.
+/// Word deletion is a local edit; initializing arboard for it can produce
+/// compositor warnings that corrupt a TUI.
+fn mirrors_clipboard(input: Input) -> bool {
+    matches!(
+        input,
+        Input::ClearAll | Input::KillToLineStart | Input::KillToLineEnd
+    )
 }
 
 #[cfg(test)]

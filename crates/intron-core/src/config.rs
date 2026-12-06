@@ -60,6 +60,10 @@ pub fn projects_file() -> PathBuf {
     config_dir().join("projects.json")
 }
 
+pub fn settings_file() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
 pub fn session_index_file() -> PathBuf {
     data_dir().join("sessions.json")
 }

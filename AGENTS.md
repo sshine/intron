@@ -52,6 +52,11 @@ editing a dispatcher.
   cursor and prefers the system clipboard; ^U always mirrors to it.
 - Keyboard enhancement flags are required for Shift+Enter; bracketed paste is
   required for the paste branch to exist at all.
+- Only whole-buffer/line kills mirror to the OS clipboard. Word deletion must
+  not initialize arboard; a compositor warning in the terminal corrupts the TUI.
+- TUI logs go to the state log file, never stderr. ^L clears and redraws.
+- `/model`, `/provider` and `,set model` persist to settings.json; the startup
+  path must load that file before choosing a provider.
 - The three composer prefixes are entry points, not prompts: `/` commands, `,`
   Scheme and `!` shell never reach the model, and each has its own border
   colour. `!` runs through the `bash` tool so the timeout, output cap and

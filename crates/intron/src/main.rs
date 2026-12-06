@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -17,7 +18,6 @@ use intron_protocol::{read_value, write_value};
 use intron_provider::OpenCodeProvider;
 use intron_server::serve::{serve_stdio, serve_unix};
 use intron_server::{Worker, WorkerOptions};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -128,20 +128,71 @@ enum SessionCommand {
     Show { id: String },
 }
 
+#[derive(Clone)]
+struct SharedLog(Arc<Mutex<Box<dyn Write + Send>>>);
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut log = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        log.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut log = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        log.flush()
+    }
+}
+
+fn tui_log_writer() -> Arc<Mutex<Box<dyn Write + Send>>> {
+    let path = intron_core::config::log_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(file) => Arc::new(Mutex::new(Box::new(file) as Box<dyn Write + Send>)),
+        Err(_) => Arc::new(Mutex::new(
+            Box::new(std::io::sink()) as Box<dyn Write + Send>
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let level = match cli.log_level.as_str() {
-        "trace" => tracing::Level::TRACE,
-        "debug" => tracing::Level::DEBUG,
-        "info" => tracing::Level::INFO,
-        "error" => tracing::Level::ERROR,
-        _ => tracing::Level::WARN,
+    let directive = match cli.log_level.as_str() {
+        "trace" => "trace",
+        "debug" => "debug",
+        "info" => "info",
+        "error" => "error",
+        _ => "warn",
     };
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_writer(std::io::stderr)
-        .try_init();
+    let filter = format!("{directive},arboard=off,wl_clipboard_rs=off,smithay_clipboard=off");
+    let tui_mode = cli.command.is_none() && cli.prompt.is_none() && !cli.rpc;
+    if tui_mode {
+        // A TUI owns the terminal: a log line on stderr becomes stray pixels
+        // in the composer. Keep logs in the state directory instead.
+        let log = tui_log_writer();
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_ansi(false)
+            .with_writer(move || SharedLog(Arc::clone(&log)))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
 
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,

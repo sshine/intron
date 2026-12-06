@@ -88,6 +88,7 @@ while the TUI is open.
 | `^W`, `Ctrl+Backspace`, `Alt+Backspace`, `^H` | delete word backward |
 | `^C` | abort a running turn; idle, show the quit confirmation |
 | `^C` twice | quit |
+| `^L` | clear and redraw the terminal |
 | `Esc` | dismiss a popup or the quit confirmation |
 | `^X` | unbound |
 
@@ -194,6 +195,12 @@ A failed run leaves the input usable and names the reason:
 ### Quit confirmation
 
 ![quit confirmation](docs/screenshot-quit.png)
+
+## Persisted settings
+
+`/model`, `/provider` and `/model NAME` write `~/.config/intron/settings.json`.
+A later run starts with that model and provider; command-line flags still
+override them for one run.
 
 ## License
 
