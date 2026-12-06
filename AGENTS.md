@@ -44,16 +44,21 @@ editing a dispatcher.
   key can carry the wrong JSON kind. Every value that becomes a wire schema
   (`define-tool`/`register-tool!` parameters, a Rust `ToolSpec`) is normalized
   and then validated by `intron_core::tool` at the boundary.
+- `register-tool!` converts `parameters` with a schema-aware walk, not
+  `value_to_json`: `()` under `properties` is `{}`, `(properties (("name" . schema)))` is an object, and `(required ("name"))` is `["name"]`. A bare `()`
+  elsewhere is still an empty array.
 - `validate_parameters` checks the structural rules a provider needs: the root
   and every `properties` value are objects, `required` is an array of names
   that exist in `properties`, `type` is a JSON Schema type, and `items`,
   `additionalProperties`, `enum` and the combinators have the right shape.
   Failures carry a dotted path such as `properties.options.properties`.
-- Nothing is repaired silently. `normalize_parameters` returns
-  `(schema, Vec<SchemaProblem>)`, `ToolSpec::schema_warnings` keeps them, and
-  `register-tool!` logs a note naming the tool and path. `register-tool!`
-  raises after normalization if the schema is still invalid, so an init.scm or
-  plugin mistake fails at registration.
+- `normalize_parameters` returns `(schema, Vec<SchemaProblem>)`.
+  `ToolSpec::schema_warnings` keeps the lossy repairs and `register-tool!`
+  reports each by tool name and path. Missing defaults and `()`/`null`
+  container values are benign shorthand and log only at `debug!`; replacing a
+  value of the wrong JSON kind remains a warning.
+- `register-tool!` raises after normalization if the schema is still invalid,
+  so an init.scm or plugin mistake fails at registration.
 - A Rust tool registered through `ToolRegistry::register` is checked without
   panicking. An invalid tool stays reportable through `invalid_tools()`,
   `,tools` and `state_json()["invalidTools"]`, and is omitted from

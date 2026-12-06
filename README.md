@@ -207,10 +207,24 @@ on an error, unless it passes `persist: true`. `,scope` lists the current owner
 and the registration counts.
 
 Omit `parameters` from `define-tool` when a tool takes no arguments:
-`register-tool!` supplies the empty object schema. A Scheme empty list in
-`(properties)` becomes JSON `null`; intron normalizes it to `{}` and names the
-tool and path in a transcript note. See [docs/plugins.md](docs/plugins.md#tools)
-for argument schemas and the validation rules.
+`register-tool!` supplies the empty object schema. An explicit empty object is
+`(parameters '((type . "object")))`, and `(properties)` is accepted as the
+empty object it means. For arguments, `properties` is an alist and `required`
+is a flat list of names:
+
+```scheme
+(parameters
+  '((type . "object")
+    (properties (("text" . (("type" . "string")))))
+    (required ("text"))))
+```
+
+This becomes `{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`.
+The bridge understands the shorthand, so `()` under `properties` and a
+one-element `required` list no longer produce normalization warnings; missing
+defaults are debug-level, while a genuinely wrong JSON kind stays visible. See
+[docs/plugins.md](docs/plugins.md#tools) for nested schemas and the validation
+rules.
 `,r PATH` re-evaluates one source; `,swap` re-evaluates every loaded source.
 
 A shell-mode command is the shell next to the transcript: press `!` at an empty

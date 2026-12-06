@@ -322,13 +322,17 @@ fn validate_type(value: &Value, path: &str) -> Result<(), SchemaProblem> {
 /// Make a function-parameters schema safe for strict providers, returning every
 /// repair alongside the result.
 ///
-/// A Scheme alist cannot distinguish an empty object from an empty list, so
-/// `(parameters '((type . "object") (properties)))` arrives as
-/// `{"properties": null}`. Anthropic-style endpoints reject that with
+/// A dynamic value cannot distinguish an object from an array when it is empty,
+/// so `(properties)` from Scheme may arrive as `{"properties": null}`.
+/// Anthropic-style endpoints reject that with
 /// `input_schema.properties: Input should be an object`. Every function schema
 /// needs an object `properties` and an array `required`; normalize those
-/// recursively while leaving ordinary value schemas alone. A caller that is a
-/// dynamic boundary logs the warnings; nothing is repaired silently.
+/// recursively while leaving ordinary value schemas alone.
+///
+/// Missing defaults and `null` placeholders are benign shorthand: they are
+/// logged at `debug!` and do not become warnings. Replacing a value with the
+/// wrong JSON kind is lossy, so it stays in the returned warnings for the
+/// dynamic boundary to show.
 pub fn normalize_parameters(parameters: Value) -> (Value, Vec<SchemaProblem>) {
     let mut warnings = Vec::new();
     let mut parameters = if parameters.is_object() {
@@ -347,10 +351,11 @@ pub fn normalize_parameters(parameters: Value) -> (Value, Vec<SchemaProblem>) {
         && !object.contains_key("type")
     {
         object.insert("type".to_string(), json!("object"));
-        warnings.push(SchemaProblem::new(
-            "type",
-            "type was missing; added \"object\"",
-        ));
+        tracing::debug!(
+            path = "type",
+            reason = "type was missing; added \"object\"",
+            "tool parameter schema was normalized"
+        );
     }
     normalize_schema(&mut parameters, "", &mut warnings);
     (parameters, warnings)
@@ -370,13 +375,19 @@ fn normalize_schema(schema: &mut Value, path: &str, warnings: &mut Vec<SchemaPro
     match object.get_mut("properties") {
         Some(properties) => {
             if !properties.is_object() {
-                warnings.push(SchemaProblem::new(
-                    &properties_path,
-                    format!(
-                        "properties was {}; replaced with an empty object",
-                        describe(properties)
-                    ),
-                ));
+                let reason = format!(
+                    "properties was {}; replaced with an empty object",
+                    describe(properties)
+                );
+                if properties.is_null() {
+                    tracing::debug!(
+                        path = %properties_path,
+                        reason = %reason,
+                        "tool parameter schema was normalized"
+                    );
+                } else {
+                    warnings.push(SchemaProblem::new(&properties_path, reason));
+                }
                 *properties = json!({});
             }
             if let Some(entries) = properties.as_object_mut() {
@@ -388,31 +399,39 @@ fn normalize_schema(schema: &mut Value, path: &str, warnings: &mut Vec<SchemaPro
         }
         None => {
             object.insert("properties".to_string(), json!({}));
-            warnings.push(SchemaProblem::new(
-                properties_path,
-                "properties was missing; added an empty object",
-            ));
+            tracing::debug!(
+                path = %properties_path,
+                reason = "properties was missing; added an empty object",
+                "tool parameter schema was normalized"
+            );
         }
     }
     let required_path = child_path(path, "required");
     match object.get_mut("required") {
         Some(required) if required.is_array() => {}
         Some(required) => {
-            warnings.push(SchemaProblem::new(
-                &required_path,
-                format!(
-                    "required was {}; replaced with an empty array",
-                    describe(required)
-                ),
-            ));
+            let reason = format!(
+                "required was {}; replaced with an empty array",
+                describe(required)
+            );
+            if required.is_null() {
+                tracing::debug!(
+                    path = %required_path,
+                    reason = %reason,
+                    "tool parameter schema was normalized"
+                );
+            } else {
+                warnings.push(SchemaProblem::new(&required_path, reason));
+            }
             *required = json!([]);
         }
         None => {
             object.insert("required".to_string(), json!([]));
-            warnings.push(SchemaProblem::new(
-                required_path,
-                "required was missing; added an empty array",
-            ));
+            tracing::debug!(
+                path = %required_path,
+                reason = "required was missing; added an empty array",
+                "tool parameter schema was normalized"
+            );
         }
     }
     if let Some(items) = object.get_mut("items") {
@@ -817,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn a_null_properties_schema_becomes_an_empty_object_and_warns() {
+    fn a_null_properties_schema_becomes_an_empty_object_without_a_warning() {
         // `(parameters '((type . "object") (properties)))` from a Scheme tool.
         let spec = ToolSpec::new(
             "repo-status",
@@ -829,16 +848,14 @@ mod tests {
         assert_eq!(spec.parameters["required"], json!([]));
         assert!(validate_parameters(&spec.parameters).is_ok());
         assert!(
-            spec.schema_warnings
-                .iter()
-                .any(|warning| warning.path() == "properties" && warning.reason.contains("null")),
-            "{:?}",
+            spec.schema_warnings.is_empty(),
+            "an empty properties object is benign shorthand: {:?}",
             spec.schema_warnings
         );
     }
 
     #[test]
-    fn nested_object_schemas_are_normalized_and_warn_at_the_nested_path() {
+    fn nested_object_schemas_are_normalized_without_warnings() {
         let spec = ToolSpec::new(
             "nested",
             "nested options",
@@ -863,11 +880,42 @@ mod tests {
             json!([])
         );
         assert!(
-            spec.schema_warnings.iter().any(|warning| {
-                warning.path() == "properties.options.properties" && warning.reason.contains("null")
-            }),
-            "{:?}",
+            spec.schema_warnings.is_empty(),
+            "a nested empty properties object is benign shorthand: {:?}",
             spec.schema_warnings
+        );
+    }
+
+    #[test]
+    fn lossy_replacements_are_still_reported() {
+        let properties = ToolSpec::new(
+            "lossy-properties",
+            "wrong kind",
+            json!({"type": "object", "properties": "x"}),
+        );
+        assert_eq!(properties.parameters["properties"], json!({}));
+        assert!(
+            properties
+                .schema_warnings
+                .iter()
+                .any(|warning| warning.path() == "properties" && warning.reason.contains("string")),
+            "{:?}",
+            properties.schema_warnings
+        );
+
+        let required = ToolSpec::new(
+            "lossy-required",
+            "wrong kind",
+            json!({"type": "object", "properties": {}, "required": "text"}),
+        );
+        assert_eq!(required.parameters["required"], json!([]));
+        assert!(
+            required
+                .schema_warnings
+                .iter()
+                .any(|warning| warning.path() == "required" && warning.reason.contains("string")),
+            "{:?}",
+            required.schema_warnings
         );
     }
 
@@ -941,6 +989,26 @@ mod tests {
         assert_eq!(
             problem_path(json!({"type": "object", "properties": {}, "additionalProperties": null})),
             "additionalProperties"
+        );
+    }
+
+    #[test]
+    fn malformed_schemas_are_rejected_at_their_paths() {
+        assert_eq!(
+            problem_path(json!({"type": "object", "properties": "x"})),
+            "properties"
+        );
+        assert_eq!(
+            problem_path(json!({"type": "object", "properties": {}, "required": "text"})),
+            "required"
+        );
+        assert_eq!(problem_path(json!({"type": "unknown"})), "type");
+        assert_eq!(
+            problem_path(json!({
+                "type": "object",
+                "properties": {"tags": {"type": "array", "items": null}}
+            })),
+            "properties.tags.items"
         );
     }
 
