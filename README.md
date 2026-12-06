@@ -49,14 +49,30 @@ nix run . -- -p "say hi" -o json
 nix run .
 ```
 
+The `websearch` tool needs a Tavily key. It is stored in the system keyring
+through SecretSpec, never in `auth.json`:
+
+```sh
+cat tavily.token | intron auth set-secret tavily
+intron auth secret-status tavily   # found TAVILY_API_KEY, without printing it
+```
+
+`TAVILY_API_KEY` in the environment wins over the keyring, so a one-off shell
+can override it without changing the stored value. A missing key does not stop
+intron from booting; the tool reports how to set it when it is called. Tavily
+bills searches to your Tavily account and receives the query and the pages it
+fetches; see the [Tavily privacy policy](https://tavily.com/privacy).
+
 ## What works
 
 - Streaming OpenCode Zen chat: `x-opencode-session`, SSE tool calls, usage,
   stop reasons and errors.
 - Agent loop with the two safety rules: a `length` stop runs no tool calls, and
   a batch ends the run only if every call asked to terminate.
-- `read`, `write`, `edit`, `bash`, `eval`, `skill_*`, `project_*` and
-  `session_*`; read-before-write; focused-project paths without chdir.
+- `read`, `write`, `edit`, `bash`, `websearch`, `eval`, `skill_*`, `project_*`
+  and `session_*`; read-before-write; focused-project paths without chdir.
+  `websearch` uses Tavily and resolves `TAVILY_API_KEY` from the environment or
+  the system keyring.
 - JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
   and `recap` entries; attach, serve and restart supervision.
 - promptui TUI with an OpenCode-style transparent layout: airy margins, a panel
@@ -77,7 +93,7 @@ nix run .
 | `intron-core` | config, messages, sessions, projects, auth, skills, tools, traits |
 | `intron-provider` | OpenCode SSE and mock providers |
 | `intron-scheme` | scheme-rs runtime, bridges, registries, comma REPL |
-| `intron-tools` | filesystem, process and skill tools |
+| `intron-tools` | filesystem, process, web search and skill tools |
 | `intron-agent` | the loop, hooks, tool dispatch, run ends |
 | `intron-protocol` | JSONL framing and command/response types |
 | `intron-server` | the worker: session + agent + tools + provider |

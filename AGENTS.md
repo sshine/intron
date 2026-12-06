@@ -61,6 +61,18 @@ editing a dispatcher.
 - The agent validates again while building `request.tools` and logs an error
   naming each omitted tool. Never send an unvalidated schema to a provider.
 
+## Secrets
+
+- Tool keys such as `TAVILY_API_KEY` go through `intron_core::secrets`: the
+  environment first, then the system keyring through SecretSpec's manifest at
+  `~/.config/intron/secretspec.toml`. Store one with
+  `intron auth set-secret tavily`; inspect it with `intron auth secret-status tavily`. Neither command prints the value.
+- `AuthStore` and `auth.json` are only for model-provider keys. Never copy a
+  tool key there, into a log, a commit or an error string. A tool resolves its
+  key at call time, so intron boots without one and only the call fails.
+- Live-check tokens stay outside the repository (`tavily.token` is ignored).
+  Tests use a canned local server; they never call the real API or the keyring.
+
 ## Plugin rules
 
 - A plugin is a `.scm` file in `~/.config/intron/plugins` (or a directory with

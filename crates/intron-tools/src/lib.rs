@@ -1,7 +1,8 @@
 //! Built-in tools. The eval and skill-specific tools live where their state
-//! lives; everything here is pure filesystem/process work.
+//! lives; everything here is filesystem, process or network work.
 
 pub mod runtime;
+pub mod websearch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -446,12 +447,13 @@ impl ToolExecutor for SkillReloadTool {
     }
 }
 
-/// Register the filesystem, process and skill tools.
+/// Register the filesystem, process, web and skill tools.
 pub fn register_defaults(registry: &ToolRegistry, cwd: &Path) -> SkillTools {
     registry.register(Arc::new(ReadTool));
     registry.register(Arc::new(WriteTool));
     registry.register(Arc::new(EditTool));
     registry.register(Arc::new(BashTool));
+    registry.register(Arc::new(websearch::WebSearchTool));
     let state = SkillTools {
         skills: Arc::new(std::sync::RwLock::new(SkillSet::discover(cwd))),
     };
