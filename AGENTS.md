@@ -27,6 +27,11 @@ editing a dispatcher.
   worker; the supervisor restart is the backstop. Document, do not pretend.
 - The scheme-rs git pin exists because crates.io 0.2.0 does not compile on
   rustc 1.99 (`pin!` changed). Keep it exact until upstream fixes it.
+- Scheme `display`, `write`, `newline` and `write-char` are proxied to the host
+  output buffer, never stdout: an eval's text is `ReplResult.output`, and
+  output outside an eval becomes a transcript note. An explicit port (or
+  `put-string` on `(current-output-port)`) still bypasses the proxy because
+  scheme-rs keeps `push_dyn_stack` private.
 - promptui is pinned to the GitHub 0.4.0 revision with the popup components and
   the `TextInputState` composer controller. A version bump does not publish;
   use a git rev until a release is deliberate.

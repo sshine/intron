@@ -1192,11 +1192,29 @@ impl App {
         let shown = source.clone();
         tokio::spawn(async move {
             let result = worker.eval(&source).await;
-            let text = if result.ok {
-                format!("=> {}", result.repr)
+            // Scheme `display`, `write` and `newline` are captured into
+            // `output` instead of being written to the terminal, where they
+            // would corrupt the ratatui frame. Show them as part of the system
+            // note, before the result marker.
+            let mut text = result.output.trim_end_matches('\n').to_string();
+            let status = if result.ok {
+                if result.repr.is_empty() {
+                    String::new()
+                } else {
+                    format!("=> {}", result.repr)
+                }
             } else {
                 format!("!! {}", result.error.unwrap_or_default())
             };
+            if !status.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&status);
+            }
+            if text.is_empty() {
+                text = "=> ".to_string();
+            }
             let _ = tx.send(text);
         });
         self.messages.push(UiMessage::plain(Role::System, shown));

@@ -33,6 +33,32 @@ pub const PRELUDE: &str = r#"
   (syntax-rules ()
     ((_ id description body ...)
      (register-plugin! id description (lambda (context) body ...)))))
+
+;; The default output procedures must not write to the process stdout while a
+;; ratatui frame owns the terminal. scheme-rs's current output port lives on a
+;; private continuation barrier, so the prelude proxies the default arities
+;; through the host output buffer. An explicit port still reaches the original
+;; procedure, and the captured text is returned as the REPL result output.
+(define %intron-display display)
+(define %intron-write write)
+(define %intron-newline newline)
+(define %intron-write-char write-char)
+(define (display object . port)
+  (if (null? port)
+      (host/display-output object)
+      (%intron-display object (car port))))
+(define (write object . port)
+  (if (null? port)
+      (host/write-output object)
+      (%intron-write object (car port))))
+(define (newline . port)
+  (if (null? port)
+      (host/newline-output)
+      (%intron-newline (car port))))
+(define (write-char chr . port)
+  (if (null? port)
+      (host/write-char-output chr)
+      (%intron-write-char chr (car port))))
 "#;
 
 #[derive(Debug, Clone)]
@@ -261,7 +287,12 @@ impl SchemeKernel {
     async fn eval_and_persist(&self, source: &str) -> ReplResult {
         let before = self.host.generation();
         let started = std::time::Instant::now();
-        match self.eval(source).await {
+        // `display`, `write`, `newline` and `write-char` are proxied to the
+        // host buffer. Capturing under the interpreter lock makes a
+        // `(begin ...)` with several writes concatenate in source order, and
+        // an eval that fails still returns what it produced before the error.
+        let (result, output) = self.host.runtime.eval_captured(source).await;
+        match result {
             Ok(values) => {
                 let changed = self.host.generation() != before;
                 let json = values_to_json(&values);
@@ -277,7 +308,7 @@ impl SchemeKernel {
                 ReplResult {
                     ok: true,
                     repr,
-                    output: String::new(),
+                    output,
                     changed,
                     persisted,
                     error: None,
@@ -286,7 +317,7 @@ impl SchemeKernel {
             Err(error) => ReplResult {
                 ok: false,
                 repr: String::new(),
-                output: String::new(),
+                output,
                 changed: false,
                 persisted: false,
                 error: Some(format!("{error} ({} ms)", started.elapsed().as_millis())),
