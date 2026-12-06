@@ -1,12 +1,15 @@
 //! The promptui terminal interface.
 
 mod activity;
+mod agent;
 mod clipboard;
 mod code_panel;
+mod labels;
 mod log;
 mod markdown;
 mod scroll;
 mod shell_block;
+mod statusline;
 mod syntax;
 mod theme;
 mod transcript;
@@ -36,6 +39,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::{MissedTickBehavior, interval};
 
 use activity::ActivityHit;
+use agent::AgentCatalog;
 use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
@@ -43,6 +47,7 @@ use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
+use labels::{model_label, provider_label};
 use markdown::{TableStyle, markdown_text};
 use promptui_core::input::Input;
 use promptui_core::selection::Position;
@@ -58,6 +63,9 @@ use promptui_core::widgets::turn_activity::{
 };
 use scroll::{ScrollAccumulator, WheelDirection};
 use shell_block::ShellBlock;
+use statusline::{
+    STATUS_SEPARATOR, below_left, below_right, fit_composer_statusline, spinner_width,
+};
 use transcript::{CellPos, Selection, SelectionState, Transcript, TranscriptSnapshot};
 
 /// Why a model list was requested. The cache is warmed at boot; the full
@@ -112,6 +120,9 @@ pub struct App {
     model: String,
     /// The effective reasoning effort for `model`, when it advertises levels.
     effort: Option<String>,
+    /// The display-only agent catalog and its active label. A later subagent
+    /// session can replace this with the session's own agent id.
+    agent: AgentCatalog,
     session_id: String,
     cwd: String,
     context_tokens: u64,
@@ -164,6 +175,7 @@ pub struct App {
     command_popup: CommandPopup,
     scheme_generation: u64,
     model_picker: Option<Popup<PopupEntry>>,
+    agent_picker: Option<Popup<PopupEntry>>,
     model_tx: mpsc::UnboundedSender<Result<Vec<ModelChoice>, String>>,
     model_rx: mpsc::UnboundedReceiver<Result<Vec<ModelChoice>, String>>,
     /// The last fetched model choices, so `/model` argument completion renders
@@ -221,14 +233,16 @@ impl App {
             .unwrap_or_default();
         let theme = theme::theme_from_palette(palette);
         let mut input = TextField::new(theme);
-        // Match irciii: one cell of padding around the content and a composer
-        // that starts at two content rows (4 outer rows with the padding).
-        input.set_padding(promptui_core::widgets::padding::Padding::uniform(1));
-        input.set_min_height(2);
+        // One cell of horizontal padding keeps the text off the left rail; the
+        // statusline supplies the only interior row below the text, so vertical
+        // padding stays at zero and the panel does not double-space itself.
+        input.set_padding(promptui_core::widgets::padding::Padding::symmetric(1, 0));
+        input.set_min_height(1);
         input.set_max_height(8);
         let session_id = worker.session_id();
         let model = worker.model();
         let effort = worker.effort();
+        let agent = AgentCatalog::new(worker.agents(), Some(&worker.agent()));
         let state = worker.state_json();
         let cwd = state
             .get("cwd")
@@ -264,6 +278,7 @@ impl App {
             activity: "ready".to_string(),
             model,
             effort,
+            agent,
             session_id,
             cwd,
             context_tokens: 0,
@@ -296,6 +311,7 @@ impl App {
             command_popup,
             scheme_generation,
             model_picker: None,
+            agent_picker: None,
             model_tx,
             model_rx,
             model_choices: Vec::new(),
@@ -642,6 +658,10 @@ impl App {
             let commands = merge_commands(builtin_commands(), scheme_commands(&self.worker));
             self.command_popup.set_commands(commands);
             self.sync_command_popup();
+            // A `,set agent` or a reload can change the catalog; mirror it into
+            // the display-only statusline without restarting the TUI.
+            self.agent
+                .refresh(self.worker.agents(), Some(&self.worker.agent()));
             changed = true;
         }
         changed
@@ -672,23 +692,35 @@ impl App {
             let pane_height = self.pane_height();
             let footer_height = self.slot_height(&self.footer_lines);
             let composer_height = self.slot_height(&self.composer_lines);
+            let panel_height = composer_panel_height(input_height);
             let chunks = Layout::vertical([
                 Constraint::Min(3),
                 Constraint::Length(pane_height),
-                Constraint::Length(footer_height),
-                Constraint::Length(2),
-                Constraint::Length(composer_height),
-                // Breathing room between the status area and the composer,
-                // mirroring the space under the input at the screen bottom.
+                // The composer panel: a half-step top edge, the editable text,
+                // the agent/model statusline, and a half-step bottom edge.
+                Constraint::Length(panel_height),
+                // Everything else the old status rows carried lives below the
+                // composer, led by the spinner.
                 Constraint::Length(1),
-                Constraint::Length(input_height),
-                // One blank row below the input so the composer does not touch
-                // the bottom edge, matching the gap above it.
+                Constraint::Length(footer_height),
+                Constraint::Length(composer_height),
+                // One blank breathing row so the composer does not touch the
+                // bottom edge.
                 Constraint::Length(1),
             ])
             .split(area);
-            let status_area = chunks[3];
-            let input_area = chunks[6];
+            let panel_area = chunks[2];
+            let input_area = Rect {
+                y: panel_area.y.saturating_add(COMPOSER_EDGE_ROWS / 2),
+                height: input_height,
+                ..panel_area
+            };
+            let composer_status_area = Rect {
+                y: input_area.y.saturating_add(input_height),
+                height: COMPOSER_STATUS_ROWS,
+                ..panel_area
+            };
+            let below_status_area = chunks[3];
             self.input_area = input_area;
 
             if self.theme.bg != Color::Reset {
@@ -712,26 +744,31 @@ impl App {
             if pane_height > 0 {
                 self.render_panes(chunks[1], frame.buffer_mut());
             }
-            if footer_height > 0 {
-                self.render_slot_lines(chunks[2], frame.buffer_mut(), &self.footer_lines);
-            }
-            self.render_status(status_area, frame.buffer_mut());
-            if composer_height > 0 {
-                self.render_slot_lines(chunks[4], frame.buffer_mut(), &self.composer_lines);
-            }
+            self.render_composer_edge(panel_area, Edge::Top, frame.buffer_mut());
             (&self.input).render(input_area, frame.buffer_mut());
+            self.render_composer_status(composer_status_area, frame.buffer_mut());
+            self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
+            self.render_below_status(below_status_area, frame.buffer_mut());
+            if footer_height > 0 {
+                self.render_slot_lines(chunks[4], frame.buffer_mut(), &self.footer_lines);
+            }
+            if composer_height > 0 {
+                self.render_slot_lines(chunks[5], frame.buffer_mut(), &self.composer_lines);
+            }
             if self.quit_modal {
                 self.render_quit_modal(screen_area, frame.buffer_mut());
             } else {
-                // The overlay sits above the status and input rows, so neither
-                // is ever covered by the palette or the model picker.
+                // Overlays grow upward from the composer's top edge, so they
+                // never cover the input or the statusline inside it.
                 let anchor = Rect {
-                    y: status_area.y,
+                    y: panel_area.y,
                     ..input_area
                 };
                 if let Some(picker) = self.model_picker.as_mut() {
                     picker.render(anchor, area, frame.buffer_mut());
                 } else if let Some(picker) = self.effort_picker.as_mut() {
+                    picker.render(anchor, area, frame.buffer_mut());
+                } else if let Some(picker) = self.agent_picker.as_mut() {
                     picker.render(anchor, area, frame.buffer_mut());
                 } else if let Some(completion) = self
                     .argument_completion
@@ -813,63 +850,144 @@ impl App {
             .render(rect, buf);
     }
 
-    fn render_status(&self, area: Rect, buf: &mut Buffer) {
+    /// A half-block edge gives the composer panel a half-row transition to the
+    /// terminal background instead of a full blank line. The tint is the
+    /// palette-derived `element_bg`, so the panel and its edge agree.
+    fn render_composer_edge(&self, panel: Rect, edge: Edge, buf: &mut Buffer) {
+        if panel.width == 0 || panel.height < COMPOSER_EDGE_ROWS {
+            return;
+        }
+        let y = match edge {
+            Edge::Top => panel.y,
+            Edge::Bottom => panel.y.saturating_add(panel.height).saturating_sub(1),
+        };
+        let glyph = match edge {
+            // The lower half is the panel, joining the interior below it.
+            Edge::Top => '▄',
+            // The upper half is the panel, joining the interior above it.
+            Edge::Bottom => '▀',
+        };
+        let style = Style::default().fg(self.theme.element_bg);
+        for x in panel.x..panel.x.saturating_add(panel.width) {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_char(glyph);
+                cell.set_style(style);
+            }
+        }
+    }
+
+    /// The agent · activity · model · provider · effort line on the composer
+    /// panel's bottom interior row. Empty segments are omitted and the text is
+    /// truncated to the panel width.
+    fn render_composer_status(&self, area: Rect, buf: &mut Buffer) {
+        if area.height == 0 || area.width < 4 {
+            return;
+        }
+        let theme = self.theme;
+        let background = Style::default().bg(theme.element_bg);
+        for x in area.x..area.x.saturating_add(area.width) {
+            if let Some(cell) = buf.cell_mut((x, area.y)) {
+                cell.set_char(' ');
+                cell.set_style(background);
+            }
+        }
+        let border_color = composer_border(
+            theme,
+            self.shell_mode,
+            &self.input.content(),
+            self.input_state.history.current_is_sent(),
+        );
+        if let Some(cell) = buf.cell_mut((area.x, area.y)) {
+            cell.set_char('┃');
+            cell.set_style(Style::default().fg(border_color).bg(theme.element_bg));
+        }
+
+        // "ready" is noise: idle means no activity segment at all.
+        let activity = if self.activity == "ready" {
+            ""
+        } else {
+            self.activity.as_str()
+        };
+        let provider = self.worker.provider_name();
+        let text = fit_composer_statusline(
+            self.agent.current(),
+            activity,
+            &model_label(&self.model),
+            &provider_label(&provider),
+            self.effort.as_deref(),
+            area.width.saturating_sub(3) as usize,
+        );
+        let mut remaining = area.width.saturating_sub(3) as usize;
+        let mut spans = Vec::new();
+        if let Some((agent, rest)) = text.split_once(STATUS_SEPARATOR) {
+            push_status_span(&mut spans, agent, theme.accent, &mut remaining);
+            push_status_span(
+                &mut spans,
+                STATUS_SEPARATOR,
+                theme.text_muted,
+                &mut remaining,
+            );
+            push_status_span(&mut spans, rest, theme.text_muted, &mut remaining);
+        } else {
+            push_status_span(&mut spans, &text, theme.text_muted, &mut remaining);
+        }
+        let line = Line::from(spans);
+        let row = Rect {
+            x: area.x.saturating_add(2),
+            width: area.width.saturating_sub(3),
+            height: 1,
+            ..area
+        };
+        Paragraph::new(line).style(background).render(row, buf);
+    }
+
+    /// The row below the composer: the spinner keeps the left edge, then the
+    /// path, session and plugin segments, with context and the remaining
+    /// plugin segments right-aligned.
+    fn render_below_status(&self, area: Rect, buf: &mut Buffer) {
         if area.height == 0 {
             return;
         }
         let theme = self.theme;
         let path = shorten_home(&self.cwd);
-        let scheme_right = self.status_right(1);
-        let right_text = status_right_text(&self.model, self.effort.as_deref(), &scheme_right);
-        let right_width = display_width(&right_text);
-        let scheme_left = self.status_left(1);
-        let mut left_text = status_left_text(&path, &self.session_id, &scheme_left);
-        if display_width(&left_text) + right_width >= area.width as usize {
-            left_text = format!(" {path}");
-        }
-        let max_left = (area.width as usize).saturating_sub(right_width + 1);
-        left_text = truncate_width(&left_text, max_left);
-        let left = Line::from(Span::styled(
-            left_text,
-            Style::default()
-                .fg(theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ));
-        let right = Line::from(Span::styled(
-            right_text,
-            Style::default().fg(theme.secondary),
-        ));
-        let row1 = Rect { height: 1, ..area };
-        Paragraph::new(left)
-            .alignment(Alignment::Left)
-            .style(Style::default().bg(theme.bg))
-            .render(row1, buf);
-        Paragraph::new(right)
-            .alignment(Alignment::Right)
-            .style(Style::default().bg(theme.bg))
-            .render(row1, buf);
-
-        // The right of the second row is the session context (total and
-        // window percentage, when the provider advertises one) followed by
-        // plugin status segments such as the turn timer.
-        let scheme_right2 = self.status_right(2);
-        let mut right_parts = Vec::new();
-        if let Some(context) = context_status(self.context_tokens, self.context_window) {
-            right_parts.push(context);
-        }
-        if !scheme_right2.is_empty() {
-            right_parts.push(scheme_right2);
-        }
-        let right2_text = status_parts_text(&right_parts);
-        let right2_width = display_width(&right2_text);
+        let scheme_left1 = self.status_left(1);
         let scheme_left2 = self.status_left(2);
+        let scheme_right1 = self.status_right(1);
+        let scheme_right2 = self.status_right(2);
+        let context = context_status(self.context_tokens, self.context_window);
+        let right_text = below_right(&scheme_right1, context.as_deref(), &scheme_right2);
+        let right_width = display_width(&right_text);
+
+        let busy = self.busy || self.shell_running;
+        let spinner = spinner_width(&self.spinner_spec).min(area.width);
+        let spinner_color = self
+            .spinner_spec
+            .color
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(theme.primary);
+        if busy {
+            let elapsed = self.spinner_started.elapsed();
+            let frame = self.spinner_spec.frame_at(elapsed);
+            let colors = self.spinner_spec.frame_colors_at(elapsed);
+            for (offset, cell) in frame.chars().take(spinner as usize).enumerate() {
+                let color = colors
+                    .and_then(|colors| colors.get(offset))
+                    .and_then(|color| parse_hex_color(color))
+                    .unwrap_or(spinner_color);
+                if let Some(cell_buf) = buf.cell_mut((area.x + offset as u16, area.y)) {
+                    cell_buf.set_char(cell);
+                    cell_buf.set_style(Style::default().fg(color));
+                }
+            }
+        }
+
         // Scrolling up pauses follow mode. Say so, or new output silently
         // accumulates below a viewport that looks frozen.
         let following = self.scroll.is_following();
         // The status row is another palette surface: thinking is the primary
         // orange, a finished/idle session is the success green, a `!` line is
-        // purple, and a paused follow mode is blue. Errors keep the red
-        // semantic colour wherever they are reported.
+        // purple, and a paused follow mode is blue.
         let base = if self.busy {
             theme.primary
         } else if self.shell_running {
@@ -879,83 +997,36 @@ impl App {
         } else {
             theme.success
         };
-        let spinner_color = self
-            .spinner_spec
-            .color
-            .as_deref()
-            .and_then(parse_hex_color)
-            .unwrap_or(theme.primary);
-        let max_left2 = (area.width as usize).saturating_sub(right2_width + 1);
-        let mut remaining = max_left2;
-        let mut spans = Vec::new();
-        let mut started = false;
-        let separator =
-            |spans: &mut Vec<Span<'static>>, remaining: &mut usize, started: &mut bool| {
-                if *started {
-                    push_status_span(spans, STATUS_SEPARATOR, base, remaining);
-                } else {
-                    push_status_span(spans, " ", base, remaining);
-                    *started = true;
-                }
-            };
-        // A copy confirmation borrows the status row for a moment. It is not
-        // a permanent segment, so an idle status bar stays quiet.
+        let mut left = below_left(&path, &self.session_id, &scheme_left1, &scheme_left2);
         if let Some(flash) = self.flash_text() {
-            push_status_span(&mut spans, " ", theme.success, &mut remaining);
-            push_status_span(&mut spans, flash, theme.success, &mut remaining);
-            started = true;
-        }
-        if !scheme_left2.is_empty() {
-            separator(&mut spans, &mut remaining, &mut started);
-            push_status_span(&mut spans, &scheme_left2, base, &mut remaining);
-        }
-        // "ready" is noise: idle means no activity line at all.
-        let activity = if self.activity == "ready" {
-            ""
-        } else {
-            self.activity.as_str()
-        };
-        if self.busy {
-            separator(&mut spans, &mut remaining, &mut started);
-            let elapsed = self.spinner_started.elapsed();
-            let frame = self.spinner_spec.frame_at(elapsed);
-            if let Some(colors) = self.spinner_spec.frame_colors_at(elapsed) {
-                for (cell, color) in frame.chars().zip(colors.iter()) {
-                    let color = parse_hex_color(color).unwrap_or(spinner_color);
-                    push_status_span(&mut spans, &cell.to_string(), color, &mut remaining);
-                }
-            } else {
-                push_status_span(&mut spans, frame, spinner_color, &mut remaining);
-            }
-            if !activity.is_empty() {
-                push_status_span(&mut spans, " ", base, &mut remaining);
-                push_status_span(&mut spans, activity, base, &mut remaining);
-            }
-        } else if !activity.is_empty() {
-            separator(&mut spans, &mut remaining, &mut started);
-            push_status_span(&mut spans, activity, base, &mut remaining);
+            left = format!(" {flash}{STATUS_SEPARATOR}{}", left.trim_start());
         }
         if !following {
-            separator(&mut spans, &mut remaining, &mut started);
-            push_status_span(&mut spans, "PgDn to follow", base, &mut remaining);
+            left.push_str(STATUS_SEPARATOR);
+            left.push_str("PgDn to follow");
         }
-        let left2 = Line::from(spans);
-        let right2 = Line::from(Span::styled(
-            right2_text,
-            Style::default().fg(theme.text_muted),
-        ));
-        let row2 = Rect {
-            y: area.y + 1,
+
+        let left_x = area.x.saturating_add(spinner);
+        let max_left = (area.width as usize)
+            .saturating_sub(spinner as usize)
+            .saturating_sub(right_width + 1);
+        let left = truncate_width(&left, max_left);
+        let left_line = Line::from(Span::styled(left, Style::default().fg(theme.text_muted)));
+        let left_area = Rect {
+            x: left_x,
+            width: area.width.saturating_sub(spinner),
             height: 1,
             ..area
         };
-        Paragraph::new(left2)
+        Paragraph::new(left_line)
             .style(Style::default().bg(theme.bg))
-            .render(row2, buf);
-        Paragraph::new(right2)
+            .render(left_area, buf);
+
+        let right = Line::from(Span::styled(right_text, Style::default().fg(base)));
+        Paragraph::new(right)
             .alignment(Alignment::Right)
             .style(Style::default().bg(theme.bg))
-            .render(row2, buf);
+            .render(area, buf);
     }
 
     /// Route one terminal event and report whether it needs a frame now or
@@ -1459,6 +1530,9 @@ impl App {
         if self.effort_picker.is_some() {
             return self.handle_effort_picker_key(input);
         }
+        if self.agent_picker.is_some() {
+            return self.handle_agent_picker_key(input);
+        }
         if self
             .argument_completion
             .as_ref()
@@ -1553,6 +1627,73 @@ impl App {
                 self.effort_picker = Some(picker);
                 false
             }
+        }
+    }
+
+    fn handle_agent_picker_key(&mut self, input: Input) -> bool {
+        let Some(mut picker) = self.agent_picker.take() else {
+            return false;
+        };
+        match input {
+            Input::Up
+            | Input::Down
+            | Input::PageUp
+            | Input::PageDown
+            | Input::Home
+            | Input::End => {
+                picker.handle_input(input);
+                self.agent_picker = Some(picker);
+                true
+            }
+            Input::Enter | Input::Tab => {
+                let accepted = matches!(picker.handle_input(input), PopupAction::Accept(_));
+                if accepted && let Some(name) = model_selection_target(&picker) {
+                    self.accept_agent(name);
+                    return true;
+                }
+                self.agent_picker = Some(picker);
+                false
+            }
+            Input::Esc => {
+                picker.handle_input(input);
+                true
+            }
+            _ => {
+                self.agent_picker = Some(picker);
+                false
+            }
+        }
+    }
+
+    /// The agent picker is the same list-only popup as the model and effort
+    /// pickers. The catalog is display state for now; the async-subagent work
+    /// can later replace the current label with a session's own agent id.
+    fn open_agent_picker(&mut self) {
+        self.command_popup.popup_mut().close();
+        self.argument_completion = None;
+        self.model_picker = None;
+        self.effort_picker = None;
+        let names = self.agent.names().to_vec();
+        let current = names.iter().position(|name| name == self.agent.current());
+        let mut picker = Popup::new(self.theme, names.into_iter().map(PopupEntry::new).collect());
+        picker.set_placement(PopupPlacement::Above);
+        picker.set_max_rows(8);
+        picker.set_current(current);
+        if let Some(current) = current {
+            picker.set_selected(current);
+        }
+        picker.open();
+        self.agent_picker = Some(picker);
+    }
+
+    fn accept_agent(&mut self, name: String) {
+        match self.worker.select_agent(&name) {
+            Ok(selected) => {
+                self.agent.refresh(self.worker.agents(), Some(&selected));
+                self.agent.select(&selected);
+                self.note(format!("agent = {selected}"));
+            }
+            Err(error) => self.note(format!("!! {error}")),
         }
     }
 
@@ -1656,6 +1797,7 @@ impl App {
     fn open_model_picker(&mut self) {
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
+        self.agent_picker = None;
         self.request_models(ModelRequest::Picker);
     }
 
@@ -1669,6 +1811,7 @@ impl App {
     fn open_effort_picker(&mut self) {
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
+        self.agent_picker = None;
         let Some(choice) = self.current_choice() else {
             self.effort_picker_pending = true;
             self.request_models(ModelRequest::Cache);
@@ -1755,7 +1898,11 @@ impl App {
     }
 
     fn sync_command_popup(&mut self) {
-        if self.shell_mode || self.model_picker.is_some() || self.effort_picker.is_some() {
+        if self.shell_mode
+            || self.model_picker.is_some()
+            || self.effort_picker.is_some()
+            || self.agent_picker.is_some()
+        {
             self.command_popup.popup_mut().close();
             self.argument_completion = None;
             return;
@@ -1773,7 +1920,11 @@ impl App {
     /// is deliberately inert unless the input is exactly a `/model` argument,
     /// so it can never steal keys from a prompt.
     fn sync_argument_completion(&mut self) {
-        if self.shell_mode || self.model_picker.is_some() || self.effort_picker.is_some() {
+        if self.shell_mode
+            || self.model_picker.is_some()
+            || self.effort_picker.is_some()
+            || self.agent_picker.is_some()
+        {
             self.argument_completion = None;
             return;
         }
@@ -2150,8 +2301,9 @@ impl App {
         match name {
             "quit" | "q" => self.should_quit = true,
             "help" => self.note(
-                "/help /quit /clear /model [QUERY] [EFFORT] /effort [LEVEL] /provider NAME /abort /tools /skills /session /recap\n\
+                "/help /quit /clear /model [QUERY] [EFFORT] /effort [LEVEL] /agent [NAME] /provider NAME /abort /tools /skills /session /recap\n\
                  /model with no query opens the picker; /model haiku applies the best match; /model haiku high sets both\n\
+                 /agent with no name opens the agent picker; /agent Plan selects an agent label\n\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
                  ! at an empty composer enters shell mode; Enter runs the command in the focused project root",
             ),
@@ -2186,6 +2338,8 @@ impl App {
             }
             "effort" if rest.is_empty() => self.open_effort_picker(),
             "effort" => self.accept_effort(rest.to_string()),
+            "agent" if rest.is_empty() => self.open_agent_picker(),
+            "agent" => self.accept_agent(rest.to_string()),
             "provider" if !rest.is_empty() => match self.worker.select_provider(rest) {
                 Ok(selection) => {
                     self.model = selection.model.clone();
@@ -2686,6 +2840,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("clear", "Clear the transcript"),
         CommandSpec::new("model", "Choose a model, or /model QUERY [EFFORT]"),
         CommandSpec::new("effort", "Set reasoning effort: /effort LEVEL"),
+        CommandSpec::new("agent", "Choose the active agent, or /agent NAME"),
         CommandSpec::new("provider", "Switch provider: /provider NAME"),
         CommandSpec::new("abort", "Abort the running turn"),
         CommandSpec::new("tools", "List registered tools"),
@@ -2992,41 +3147,6 @@ fn display_width(text: &str) -> usize {
     text.width()
 }
 
-/// The one separator between status segments. A single space on each side
-/// keeps a dense second row readable without looking like a column break.
-const STATUS_SEPARATOR: &str = " · ";
-
-/// The left half of the first status row: path, session id, then any plugin
-/// segment for that row.
-fn status_left_text(path: &str, session_id: &str, scheme_left: &str) -> String {
-    if scheme_left.is_empty() {
-        format!(" {path}{STATUS_SEPARATOR}{session_id}")
-    } else {
-        format!(" {path}{STATUS_SEPARATOR}{session_id}{STATUS_SEPARATOR}{scheme_left}")
-    }
-}
-
-/// The model segment of the first status row, with its optional plugin part.
-fn status_right_text(model: &str, effort: Option<&str>, scheme_right: &str) -> String {
-    let mut parts = vec![model.to_string()];
-    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
-        parts.push(effort.to_string());
-    }
-    if !scheme_right.is_empty() {
-        parts.push(scheme_right.to_string());
-    }
-    format!("{} ", parts.join(STATUS_SEPARATOR))
-}
-
-/// Join the second row's right-hand parts (context, then plugin segments).
-fn status_parts_text(parts: &[String]) -> String {
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("{} ", parts.join(STATUS_SEPARATOR))
-    }
-}
-
 /// The second status row's context readout: `123.4K (24%)` when the provider
 /// advertises a window, or just the total when it does not.
 fn context_status(tokens: u64, window: Option<u64>) -> Option<String> {
@@ -3188,6 +3308,25 @@ impl App {
             .collect::<Vec<_>>()
             .join(" · ")
     }
+}
+
+/// Which half-block edge of the composer panel is being drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Top,
+    Bottom,
+}
+
+/// The half-step edge rows: one above the text and one below the statusline.
+const COMPOSER_EDGE_ROWS: u16 = 2;
+/// The agent/model statusline row inside the panel.
+const COMPOSER_STATUS_ROWS: u16 = 1;
+
+/// The panel height for an editable text area of `input_height` rows.
+fn composer_panel_height(input_height: u16) -> u16 {
+    input_height
+        .saturating_add(COMPOSER_STATUS_ROWS)
+        .saturating_add(COMPOSER_EDGE_ROWS)
 }
 
 fn darken(color: Color) -> Color {
@@ -3425,8 +3564,8 @@ mod tests {
         );
         let names: Vec<&str> = merged.iter().map(|command| command.name.as_str()).collect();
         for expected in [
-            "help", "quit", "clear", "model", "effort", "provider", "abort", "tools", "skills",
-            "session", "recap", "deploy",
+            "help", "quit", "clear", "model", "effort", "agent", "provider", "abort", "tools",
+            "skills", "session", "recap", "deploy",
         ] {
             assert!(
                 names.contains(&expected),
@@ -3912,34 +4051,19 @@ mod tests {
     }
 
     #[test]
+    fn the_composer_panel_is_a_half_step_around_input_and_statusline() {
+        // The text area keeps its own required height; the statusline sits on
+        // the bottom interior row and the two half-block edges surround it.
+        assert_eq!(composer_panel_height(1), 1 + 1 + 2);
+        assert_eq!(composer_panel_height(3), 3 + 1 + 2);
+        assert_eq!(COMPOSER_STATUS_ROWS, 1);
+        assert_eq!(COMPOSER_EDGE_ROWS, 2);
+    }
+
+    #[test]
     fn status_segments_use_single_space_separators() {
         assert_eq!(STATUS_SEPARATOR, " · ");
-        let left = status_left_text("~/p", "ses_1", "ctx");
-        assert_eq!(left, " ~/p · ses_1 · ctx");
-        assert_eq!(
-            status_left_text("~/p", "ses_1", ""),
-            " ~/p · ses_1",
-            "no plugin segment leaves no dangling separator"
-        );
-        let right = status_right_text("mock/scripted", Some("high"), "turn 3");
-        assert_eq!(right, "mock/scripted · high · turn 3 ");
-        assert_eq!(
-            status_right_text("mock/scripted", None, "turn 3"),
-            "mock/scripted · turn 3 "
-        );
-        assert_eq!(
-            status_right_text("mock/scripted", Some("medium"), ""),
-            "mock/scripted · medium "
-        );
-        let parts = status_parts_text(&["1.2K (24%)".to_string(), "0:03".to_string()]);
-        assert_eq!(parts, "1.2K (24%) · 0:03 ");
-        assert_eq!(status_parts_text(&[]), "");
-        for text in [left, right, parts] {
-            assert!(
-                !text.contains("  ·  "),
-                "double-space separator leaked into {text:?}"
-            );
-        }
+        assert!(!STATUS_SEPARATOR.contains("  ·  "));
     }
 
     /// Tests that boot a worker touch the process-wide Scheme host and XDG
@@ -4103,6 +4227,16 @@ mod tests {
         );
         app.sync_command_popup();
         assert!(app.argument_completion.is_some());
+
+        // The agent catalog is display state: /agent Plan selects and persists
+        // the label without touching the model or the tool registry.
+        assert_eq!(app.agent.current(), "Build");
+        app.accept_agent("plan".to_string());
+        assert_eq!(app.agent.current(), "Plan");
+        assert_eq!(app.worker.agent(), "Plan");
+        assert_eq!(app.worker.agents(), ["Build", "Plan"]);
+        app.accept_agent("Missing".to_string());
+        assert_eq!(app.agent.current(), "Plan", "a typo changes nothing");
     }
 
     /// Blocks in transcript order, with activity placeholders named by what

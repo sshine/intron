@@ -127,7 +127,7 @@ wait_for() {
 	return 1
 }
 
-wait_for 'mock/scripted' 45 || die "the TUI never reached the idle state"
+wait_for 'Scripted' 45 || die "the TUI never reached the idle state"
 tmux -L "$socket" send-keys -l -t "$session" "$prompt"
 tmux -L "$socket" send-keys -t "$session" Enter
 wait_for 'mock provider \(0\)' 20 || die "the mock reply never completed"
@@ -141,6 +141,6 @@ grep -Fq 'mock provider (0)' "$text" || die "reply missing; see $text"
 if grep -Fq 'done after' "$text"; then
 	die "the old done-after-turn status widget is still visible; see $text"
 fi
-grep -Fq 'mock/scripted' "$text" || die "model status missing; see $text"
+grep -Fq 'Scripted' "$text" || die "model status missing; see $text"
 
 printf 'tmux-capture: wrote %s and %s\n' "$text" "$ansi"
