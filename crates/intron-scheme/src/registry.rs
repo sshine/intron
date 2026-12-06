@@ -9,10 +9,12 @@ use intron_core::provider::ProviderSpec;
 use intron_core::tool::{ToolExecutor, ToolResult, ToolSpec};
 
 use crate::runtime::SchemeRuntime;
+use crate::scope::Scope;
 use crate::value::{json_to_value, value_to_json, value_to_string};
 
 pub struct CommandEntry {
     pub plugin: String,
+    pub scope: Scope,
     pub name: String,
     pub summary: String,
     pub procedure: Procedure,
@@ -20,12 +22,14 @@ pub struct CommandEntry {
 
 pub struct KeyEntry {
     pub plugin: String,
+    pub scope: Scope,
     pub key: String,
     pub procedure: Procedure,
 }
 
 pub struct StatusEntry {
     pub plugin: String,
+    pub scope: Scope,
     pub name: String,
     pub row: u8,
     pub side: String,
@@ -34,11 +38,13 @@ pub struct StatusEntry {
 
 pub struct PaneEntry {
     pub plugin: String,
+    pub scope: Scope,
     pub name: String,
     pub procedure: Procedure,
 }
 
 pub struct PromptEntry {
+    pub scope: Scope,
     pub name: String,
     pub order: i32,
     pub body: String,

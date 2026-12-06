@@ -22,11 +22,24 @@ impl SchemeHooks {
     }
 
     async fn call(&self, name: &str, args: Vec<Value>) -> Option<Vec<Value>> {
-        let procedure = {
+        let (owner, procedure) = {
             let hooks = self.host.hooks.read().ok()?;
             hooks.get(name).cloned()
         }?;
-        match self.host.runtime.call(&procedure, &args).await {
+        let _serial = self.host.plugin_scope.lock().await;
+        let plugin = owner.plugin_id().unwrap_or("init").to_string();
+        let previous = self
+            .host
+            .current_plugin
+            .write()
+            .map(|mut current| current.replace(plugin))
+            .unwrap_or(None);
+        let _reset = self.host.enter_scope(owner);
+        let result = self.host.runtime.call(&procedure, &args).await;
+        if let Ok(mut current) = self.host.current_plugin.write() {
+            *current = previous;
+        }
+        match result {
             Ok(values) => Some(values),
             Err(error) => {
                 tracing::error!(hook = name, %error, "hook raised");

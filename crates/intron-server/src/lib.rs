@@ -386,7 +386,11 @@ impl Worker {
             return Ok(PromptResult::Queued);
         }
         self.inner.abort.store(false, Ordering::Relaxed);
+        // Everything the model's `eval` tool registers belongs to this run and
+        // is removed when it ends, including on an error or an abort.
+        self.inner.scheme.begin_turn();
         let outcome = self.run(text).await;
+        self.inner.scheme.end_turn().await;
         self.inner.busy.store(false, Ordering::Relaxed);
         outcome.map(|outcome| PromptResult::Ran(Box::new(outcome)))
     }

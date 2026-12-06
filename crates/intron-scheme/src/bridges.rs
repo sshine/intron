@@ -17,6 +17,7 @@ use crate::host::require_host;
 use crate::registry::{
     CommandEntry, KeyEntry, PaneEntry, PromptEntry, SchemeTool, StatusEntry, parse_provider_spec,
 };
+use crate::scope::Scope;
 use crate::value::{json_to_value, value_to_json, value_to_string};
 
 fn text(value: impl Into<String>) -> Value {
@@ -273,6 +274,9 @@ pub fn register_tool(name: Value, options_value: Value) -> Result<Value, Excepti
         execute,
         host.runtime.clone(),
     )));
+    if let Ok(mut scopes) = host.tool_scopes.write() {
+        scopes.insert(name.clone(), host.current_scope());
+    }
     host.bump();
     Ok(text(name))
 }
@@ -282,6 +286,9 @@ pub fn unregister_tool(name: Value) -> Result<Value, Exception> {
     let host = require_host()?;
     let name = value_to_string(&name)?;
     let removed = host.tools.unregister(&name);
+    if let Ok(mut scopes) = host.tool_scopes.write() {
+        scopes.remove(&name);
+    }
     if removed {
         host.bump();
     }
@@ -296,7 +303,7 @@ pub fn set_hook(name: Value, procedure_value: Value) -> Result<Value, Exception>
     host.hooks
         .write()
         .map_err(|_| Exception::error("hooks poisoned"))?
-        .insert(name.clone(), procedure);
+        .insert(name.clone(), (host.current_scope(), procedure));
     host.bump();
     Ok(text(name))
 }
@@ -334,6 +341,7 @@ pub fn register_command(
     commands.retain(|entry| entry.name != name);
     commands.push(CommandEntry {
         plugin: host.current_plugin_name(),
+        scope: host.current_scope(),
         name: name.clone(),
         summary,
         procedure,
@@ -355,6 +363,7 @@ pub fn register_key(key: Value, procedure_value: Value) -> Result<Value, Excepti
     keys.retain(|entry| entry.key != key);
     keys.push(KeyEntry {
         plugin: host.current_plugin_name(),
+        scope: host.current_scope(),
         key: key.clone(),
         procedure,
     });
@@ -381,6 +390,7 @@ pub fn register_status(
     status.retain(|entry| entry.name != name);
     status.push(StatusEntry {
         plugin: host.current_plugin_name(),
+        scope: host.current_scope(),
         name: name.clone(),
         row: row as u8,
         side,
@@ -403,6 +413,7 @@ pub fn register_pane(name: Value, procedure_value: Value) -> Result<Value, Excep
     panes.retain(|entry| entry.name != name);
     panes.push(PaneEntry {
         plugin: host.current_plugin_name(),
+        scope: host.current_scope(),
         name: name.clone(),
         procedure,
     });
@@ -422,6 +433,7 @@ pub fn register_prompt_section(name: Value, order: f64, body: Value) -> Result<V
         .map_err(|_| Exception::error("prompt sections poisoned"))?;
     sections.retain(|entry| entry.name != name);
     sections.push(PromptEntry {
+        scope: host.current_scope(),
         name: name.clone(),
         order: order as i32,
         body,
@@ -441,11 +453,37 @@ pub fn register_provider(name: Value, options: Value) -> Result<Value, Exception
         .providers
         .write()
         .map_err(|_| Exception::error("providers poisoned"))?;
-    providers.retain(|entry| entry.name != name);
-    providers.push(spec);
+    providers.retain(|(_, entry)| entry.name != name);
+    providers.push((host.current_scope(), spec));
     drop(providers);
     host.bump();
     Ok(text(name))
+}
+
+/// Remove everything owned by the session or the active turn. `plugin` is left
+/// to `,plugins-reload`, and `init` cannot be cleared from Scheme.
+#[bridge(name = "host/clear-scope!", lib = "(intron host)")]
+pub fn clear_scope(scope: Value) -> Result<Value, Exception> {
+    let host = require_host()?;
+    let name = match scope.clone().unpack() {
+        UnpackedValue::Symbol(symbol) => symbol.to_str().to_string(),
+        _ => value_to_string(&scope)?,
+    };
+    let target = match name.as_str() {
+        "session" => host.session_scope(),
+        "turn" => {
+            let Some(turn) = host.active_turn() else {
+                return Ok(Value::from(0u64));
+            };
+            Scope::turn(host.session_id(), turn)
+        }
+        other => {
+            return Err(Exception::error(format!(
+                "clear-scope!: expected 'session or 'turn, got {other}"
+            )));
+        }
+    };
+    Ok(Value::from(host.clear_scope_tree(&target) as u64))
 }
 
 #[bridge(name = "set-model!", lib = "(intron host)")]

@@ -16,10 +16,12 @@ use intron_core::tool::ToolRegistry;
 use crate::output::OutputCapture;
 use crate::registry::{CommandEntry, KeyEntry, PaneEntry, PromptEntry, StatusEntry};
 use crate::runtime::SchemeRuntime;
+use crate::scope::Scope;
 
 /// A Scheme procedure subscribed to an agent event.
 pub struct EventEntry {
     pub plugin: String,
+    pub scope: Scope,
     pub event: String,
     pub procedure: Procedure,
 }
@@ -27,6 +29,7 @@ pub struct EventEntry {
 /// A Scheme procedure contributing lines to a named TUI region.
 pub struct SlotEntry {
     pub plugin: String,
+    pub scope: Scope,
     pub name: String,
     /// `footer` or `composer`. Status segments and panes keep their own
     /// registries for compatibility.
@@ -46,13 +49,15 @@ pub struct HostState {
     pub model: RwLock<String>,
     pub settings: RwLock<Settings>,
     pub tools: ToolRegistry,
-    pub hooks: RwLock<HashMap<String, Procedure>>,
+    pub hooks: RwLock<HashMap<String, (Scope, Procedure)>>,
     pub commands: RwLock<Vec<CommandEntry>>,
     pub keys: RwLock<Vec<KeyEntry>>,
     pub status: RwLock<Vec<StatusEntry>>,
     pub panes: RwLock<Vec<PaneEntry>>,
     pub prompt_sections: RwLock<Vec<PromptEntry>>,
-    pub providers: RwLock<Vec<ProviderSpec>>,
+    pub providers: RwLock<Vec<(Scope, ProviderSpec)>>,
+    /// The owner of each registered tool, so a scope can remove it.
+    pub tool_scopes: RwLock<HashMap<String, Scope>>,
     /// Event subscriptions from Scheme plugins. Hooks are one-per-name and
     /// shape the agent; events are many-per-name and observe it.
     pub events: RwLock<Vec<EventEntry>>,
@@ -69,6 +74,14 @@ pub struct HostState {
     /// interpreter serialized by the runtime lock, so a process-global
     /// "current plugin" is unambiguous while `plugin_scope` is held.
     pub current_plugin: RwLock<Option<String>>,
+    /// The owner recorded on a registration. `init.scm` runs in `Init`, plugin
+    /// setup in `Plugin(id)`, a REPL eval in `Session(id)` and an agent eval in
+    /// `Turn`.
+    pub current_scope: RwLock<Scope>,
+    /// The active agent run, if any. `eval` from the loop can then register
+    /// into a `Turn` scope that is cleared when the run ends.
+    pub current_turn: RwLock<Option<u64>>,
+    turn_counter: AtomicU64,
     /// `plugins.json`: `{ "plugin-id": { ...options... } }`.
     pub plugin_options: RwLock<Json>,
     /// Per-plugin persisted state, cached and written on demand.
@@ -122,12 +135,16 @@ impl HostState {
             panes: RwLock::new(Vec::new()),
             prompt_sections: RwLock::new(Vec::new()),
             providers: RwLock::new(Vec::new()),
+            tool_scopes: RwLock::new(HashMap::new()),
             events: RwLock::new(Vec::new()),
             slots: RwLock::new(Vec::new()),
             plugin_setups: RwLock::new(Vec::new()),
             plugin_teardowns: RwLock::new(HashMap::new()),
             plugin_scope: tokio::sync::Mutex::new(()),
             current_plugin: RwLock::new(None),
+            current_scope: RwLock::new(Scope::init()),
+            current_turn: RwLock::new(None),
+            turn_counter: AtomicU64::new(0),
             plugin_options: RwLock::new(
                 intron_core::config::read_json(&intron_core::config::plugin_options_file())
                     .unwrap_or(Json::Null),
@@ -154,6 +171,170 @@ impl HostState {
     /// owned by `init` and survive a plugin reload.
     pub fn current_plugin_name(&self) -> String {
         self.current_plugin().unwrap_or_else(|| "init".to_string())
+    }
+
+    /// The scope new registrations are recorded in.
+    pub fn current_scope(&self) -> Scope {
+        match self.current_scope.read() {
+            Ok(scope) => scope.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn set_scope(&self, scope: Scope) {
+        match self.current_scope.write() {
+            Ok(mut current) => *current = scope,
+            Err(poisoned) => *poisoned.into_inner() = scope,
+        }
+    }
+
+    /// Replace the current scope and return the previous one.
+    pub fn swap_scope(&self, scope: Scope) -> Scope {
+        match self.current_scope.write() {
+            Ok(mut current) => std::mem::replace(&mut *current, scope),
+            Err(poisoned) => std::mem::replace(&mut *poisoned.into_inner(), scope),
+        }
+    }
+
+    /// Run a call in `scope`, restoring the previous scope on drop.
+    pub fn enter_scope(&self, scope: Scope) -> ScopeReset<'_> {
+        let previous = self.swap_scope(scope);
+        ScopeReset {
+            host: self,
+            previous,
+        }
+    }
+
+    pub fn session_scope(&self) -> Scope {
+        Scope::session(self.session_id())
+    }
+
+    /// The active turn, or `None` outside an agent run.
+    pub fn active_turn(&self) -> Option<u64> {
+        match self.current_turn.read() {
+            Ok(turn) => *turn,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// The scope an agent eval should register into: its turn when a run is
+    /// active, otherwise the session.
+    pub fn turn_scope(&self) -> Scope {
+        match self.active_turn() {
+            Some(turn) => Scope::turn(self.session_id(), turn),
+            None => self.session_scope(),
+        }
+    }
+
+    /// Open a turn. The caller must `take_turn` and clear its scope when the
+    /// run ends, on every exit path.
+    pub fn begin_turn(&self) -> u64 {
+        let turn = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.current_turn.write() {
+            Ok(mut current) => *current = Some(turn),
+            Err(poisoned) => *poisoned.into_inner() = Some(turn),
+        }
+        turn
+    }
+
+    pub fn take_turn(&self) -> Option<u64> {
+        match self.current_turn.write() {
+            Ok(mut current) => current.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    /// Remove every registration `scope` owns, including its descendants.
+    /// Returns the number removed. `Init` is never removable from Scheme.
+    pub fn clear_scope_tree(&self, scope: &Scope) -> usize {
+        if scope.is_init() {
+            return 0;
+        }
+        let mut removed = 0;
+        macro_rules! clear_entries {
+            ($field:ident) => {{
+                if let Ok(mut entries) = self.$field.write() {
+                    let before = entries.len();
+                    entries.retain(|entry| !scope.owns(&entry.scope));
+                    removed += before - entries.len();
+                }
+            }};
+        }
+        clear_entries!(commands);
+        clear_entries!(keys);
+        clear_entries!(status);
+        clear_entries!(panes);
+        clear_entries!(events);
+        clear_entries!(slots);
+        clear_entries!(prompt_sections);
+        if let Ok(mut providers) = self.providers.write() {
+            let before = providers.len();
+            providers.retain(|(owner, _)| !scope.owns(owner));
+            removed += before - providers.len();
+        }
+        if let Ok(mut hooks) = self.hooks.write() {
+            let before = hooks.len();
+            hooks.retain(|_, (owner, _)| !scope.owns(owner));
+            removed += before - hooks.len();
+        }
+        if let Ok(mut tool_scopes) = self.tool_scopes.write() {
+            let names: Vec<String> = tool_scopes
+                .iter()
+                .filter(|(_, owner)| scope.owns(owner))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in &names {
+                self.tools.unregister(name);
+                tool_scopes.remove(name);
+            }
+            removed += names.len();
+        }
+        if removed > 0 {
+            self.bump();
+        }
+        removed
+    }
+
+    /// Registration counts keyed by scope tag, for `,scope`.
+    pub fn scope_counts(&self) -> Vec<(String, usize)> {
+        fn add(counts: &mut HashMap<String, usize>, scope: &Scope) {
+            *counts.entry(scope.to_string()).or_default() += 1;
+        }
+        let mut counts = HashMap::new();
+        macro_rules! count_entries {
+            ($field:ident) => {
+                if let Ok(entries) = self.$field.read() {
+                    for entry in entries.iter() {
+                        add(&mut counts, &entry.scope);
+                    }
+                }
+            };
+        }
+        count_entries!(commands);
+        count_entries!(keys);
+        count_entries!(status);
+        count_entries!(panes);
+        count_entries!(events);
+        count_entries!(slots);
+        count_entries!(prompt_sections);
+        if let Ok(providers) = self.providers.read() {
+            for (owner, _) in providers.iter() {
+                add(&mut counts, owner);
+            }
+        }
+        if let Ok(hooks) = self.hooks.read() {
+            for (owner, _) in hooks.values() {
+                add(&mut counts, owner);
+            }
+        }
+        if let Ok(tool_scopes) = self.tool_scopes.read() {
+            for owner in tool_scopes.values() {
+                add(&mut counts, owner);
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort();
+        out
     }
 
     pub fn set_generator(&self, generator: Arc<dyn TextGenerator>) {
@@ -265,6 +446,19 @@ impl HostState {
             .read()
             .map(|hooks| hooks.keys().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+/// Restores the previous registration scope when a scoped call returns, even
+/// on an early return or a cancelled future.
+pub struct ScopeReset<'a> {
+    host: &'a HostState,
+    previous: Scope,
+}
+
+impl Drop for ScopeReset<'_> {
+    fn drop(&mut self) {
+        self.host.set_scope(self.previous.clone());
     }
 }
 

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use intron_core::tool::{ToolContext, ToolExecutor, ToolRegistry, ToolResult, ToolSpec};
 
 use crate::kernel::SchemeKernel;
+use crate::scope::Scope;
 
 /// The `eval` tool reaches the same live image as a comma line. It is strictly
 /// more dangerous than `bash`: it runs inside the process holding credentials
@@ -33,7 +34,8 @@ impl ToolExecutor for EvalTool {
                     "properties": {
                         "source": {"type": "string", "description": "Scheme source for mode=eval"},
                         "module": {"type": "string", "description": "source path for mode=reload"},
-                        "mode": {"type": "string", "enum": ["eval", "reload", "describe"]}
+                        "mode": {"type": "string", "enum": ["eval", "reload", "describe"]},
+                        "persist": {"type": "boolean", "description": "append a registration change to init.scm instead of leaving it in the turn scope (default false)"}
                     },
                     "required": []
                 }),
@@ -73,11 +75,25 @@ impl ToolExecutor for EvalTool {
                 let Some(source) = args.get("source").and_then(|value| value.as_str()) else {
                     return ToolResult::error("eval: missing source");
                 };
+                // An agent's eval is temporary by default: its registrations
+                // live for the current turn and are removed when the run ends.
+                // `persist` opts into init.scm, which is what makes a change
+                // survive a restart.
+                let persist = args
+                    .get("persist")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let scope = if persist {
+                    Scope::init()
+                } else {
+                    self.kernel.host.turn_scope()
+                };
                 let before = self.kernel.host.generation();
-                match self.kernel.eval(source).await {
+                match self.kernel.eval_in_scope(scope, source).await {
                     Ok(values) => {
                         let changed = self.kernel.host.generation() != before;
-                        let persisted = changed
+                        let persisted = persist
+                            && changed
                             && self
                                 .kernel
                                 .host

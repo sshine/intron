@@ -39,6 +39,7 @@ use intron_core::plugin::{ComposerAction, PluginInfo, SpinnerSpec};
 
 use crate::host::{EventEntry, HostState, SlotEntry, require_host};
 use crate::kernel::SchemeKernel;
+use crate::scope::Scope;
 use crate::value::{json_to_value, value_to_json, value_to_string};
 
 /// Plugins that make up the default appearance. They are ordinary editable
@@ -125,6 +126,7 @@ impl SchemeKernel {
             .write()
             .map(|mut current| current.replace(plugin.to_string()))
             .unwrap_or(None);
+        let _reset = self.host.enter_scope(Scope::plugin(plugin));
         let result = self.call(procedure, args).await;
         if let Ok(mut current) = self.host.current_plugin.write() {
             *current = previous;
@@ -195,29 +197,53 @@ impl SchemeKernel {
         if let Ok(mut current) = self.host.current_plugin.write() {
             *current = None;
         }
+        self.host.set_scope(Scope::init());
         if let Ok(mut setups) = self.host.plugin_setups.write() {
             setups.clear();
         }
         if let Ok(mut plugins) = self.host.plugins.write() {
             plugins.clear();
         }
+        // A reload drops every plugin-owned registration and keeps init,
+        // session and turn scopes. Session tweaks survive a reload; the agent
+        // clears its own turn when the run ends.
         if let Ok(mut commands) = self.host.commands.write() {
-            commands.retain(|entry| entry.plugin == "init");
+            commands.retain(|entry| !entry.scope.is_plugin());
         }
         if let Ok(mut keys) = self.host.keys.write() {
-            keys.retain(|entry| entry.plugin == "init");
+            keys.retain(|entry| !entry.scope.is_plugin());
         }
         if let Ok(mut status) = self.host.status.write() {
-            status.retain(|entry| entry.plugin == "init");
+            status.retain(|entry| !entry.scope.is_plugin());
         }
         if let Ok(mut panes) = self.host.panes.write() {
-            panes.retain(|entry| entry.plugin == "init");
+            panes.retain(|entry| !entry.scope.is_plugin());
         }
         if let Ok(mut events) = self.host.events.write() {
-            events.retain(|entry| entry.plugin == "init");
+            events.retain(|entry| !entry.scope.is_plugin());
         }
         if let Ok(mut slots) = self.host.slots.write() {
-            slots.retain(|entry| entry.plugin == "init");
+            slots.retain(|entry| !entry.scope.is_plugin());
+        }
+        if let Ok(mut sections) = self.host.prompt_sections.write() {
+            sections.retain(|entry| !entry.scope.is_plugin());
+        }
+        if let Ok(mut providers) = self.host.providers.write() {
+            providers.retain(|(owner, _)| !owner.is_plugin());
+        }
+        if let Ok(mut hooks) = self.host.hooks.write() {
+            hooks.retain(|_, (owner, _)| !owner.is_plugin());
+        }
+        if let Ok(mut tool_scopes) = self.host.tool_scopes.write() {
+            let names: Vec<String> = tool_scopes
+                .iter()
+                .filter(|(_, owner)| owner.is_plugin())
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in &names {
+                self.host.tools.unregister(name);
+                tool_scopes.remove(name);
+            }
         }
         if let Ok(mut spinner) = self.host.spinner.write() {
             *spinner = SpinnerSpec::default();
@@ -439,6 +465,7 @@ pub fn register_event(name: Value, procedure_value: Value) -> Result<Value, Exce
         .map_err(|_| Exception::error("events poisoned"))?
         .push(EventEntry {
             plugin,
+            scope: host.current_scope(),
             event: event.clone(),
             procedure,
         });
@@ -472,6 +499,7 @@ pub fn register_slot(
     slots.retain(|entry| !(entry.plugin == plugin && entry.name == name));
     slots.push(SlotEntry {
         plugin,
+        scope: host.current_scope(),
         name: name.clone(),
         region,
         procedure,

@@ -11,6 +11,7 @@ use intron_core::tool::ToolRegistry;
 
 use crate::host::{HostState, install};
 use crate::runtime::SchemeRuntime;
+use crate::scope::Scope;
 use crate::value::{json_to_value, value_to_json, values_to_json};
 
 pub const DEFAULT_INIT: &str = include_str!("../../../assets/init.scm");
@@ -169,6 +170,43 @@ impl SchemeKernel {
         self.host.runtime.eval(source).await
     }
 
+    /// Evaluate `source` so registrations it makes are owned by `scope`.
+    ///
+    /// The scope is serialized by the same mutex as `call_as`, so two tasks
+    /// cannot observe each other's scope, and it is restored on every exit.
+    pub async fn eval_in_scope(&self, scope: Scope, source: &str) -> Result<Vec<Value>> {
+        let _serial = self.host.plugin_scope.lock().await;
+        let _reset = self.host.enter_scope(scope);
+        self.eval(source).await
+    }
+
+    /// The captured-output form of [`eval_in_scope`].
+    pub async fn eval_captured_in_scope(
+        &self,
+        scope: Scope,
+        source: &str,
+    ) -> (Result<Vec<Value>>, String) {
+        let _serial = self.host.plugin_scope.lock().await;
+        let _reset = self.host.enter_scope(scope);
+        self.host.runtime.eval_captured(source).await
+    }
+
+    /// Open the turn an agent eval registers into. The worker calls this before
+    /// each run and [`end_turn`](Self::end_turn) after it.
+    pub fn begin_turn(&self) -> u64 {
+        self.host.begin_turn()
+    }
+
+    /// Close the active turn and remove every registration it made.
+    pub async fn end_turn(&self) {
+        let _serial = self.host.plugin_scope.lock().await;
+        let Some(turn) = self.host.take_turn() else {
+            return;
+        };
+        let scope = Scope::turn(self.host.session_id(), turn);
+        self.host.clear_scope_tree(&scope);
+    }
+
     pub async fn eval_json(&self, source: &str) -> Result<Json> {
         let values = self.eval(source).await?;
         Ok(values_to_json(&values))
@@ -270,6 +308,7 @@ impl SchemeKernel {
             "plugins" => self.ok(self.plugin_lines()),
             "plugins-reload" => self.comma_plugins_reload().await,
             "settings" | "set" => self.comma_set(rest).await,
+            "scope" => self.comma_scope(rest).await,
             "r" => self.comma_reload(rest).await,
             "swap" => self.comma_swap().await,
             "m" => {
@@ -287,11 +326,16 @@ impl SchemeKernel {
     async fn eval_and_persist(&self, source: &str) -> ReplResult {
         let before = self.host.generation();
         let started = std::time::Instant::now();
+        // The REPL owns what it registers only for this session: a `,expr`
+        // that adds a status row or a key binding must not become part of
+        // `init.scm`, or the next boot would resurrect an experiment. Settings
+        // persist through their own path (`comma_set`).
         // `display`, `write`, `newline` and `write-char` are proxied to the
         // host buffer. Capturing under the interpreter lock makes a
         // `(begin ...)` with several writes concatenate in source order, and
         // an eval that fails still returns what it produced before the error.
-        let (result, output) = self.host.runtime.eval_captured(source).await;
+        let scope = self.host.session_scope();
+        let (result, output) = self.eval_captured_in_scope(scope, source).await;
         match result {
             Ok(values) => {
                 let changed = self.host.generation() != before;
@@ -300,17 +344,12 @@ impl SchemeKernel {
                     Json::Null => String::new(),
                     value => value.to_string(),
                 };
-                let persisted = if changed {
-                    self.append_to_init(source).is_ok()
-                } else {
-                    false
-                };
                 ReplResult {
                     ok: true,
                     repr,
                     output,
                     changed,
-                    persisted,
+                    persisted: false,
                     error: None,
                 }
             }
@@ -405,6 +444,40 @@ impl SchemeKernel {
         }
     }
 
+    async fn comma_scope(&self, rest: &str) -> ReplResult {
+        let mut parts = rest.split_whitespace();
+        match parts.next() {
+            None | Some("current") => {
+                let current = self.host.current_scope();
+                let mut lines = vec![format!("current scope: {current}")];
+                for (scope, count) in self.host.scope_counts() {
+                    lines.push(format!("  {scope}: {count}"));
+                }
+                self.ok(lines.join("\n"))
+            }
+            Some("clear") => {
+                let target = parts.next().unwrap_or("session");
+                let scope = match target {
+                    "session" => self.host.session_scope(),
+                    "turn" => match self.host.active_turn() {
+                        Some(turn) => Scope::turn(self.host.session_id(), turn),
+                        None => return self.fail("no turn is active"),
+                    },
+                    other => {
+                        return self
+                            .fail(format!("usage: ,scope clear session|turn (got {other})"));
+                    }
+                };
+                let removed = {
+                    let _serial = self.host.plugin_scope.lock().await;
+                    self.host.clear_scope_tree(&scope)
+                };
+                self.ok(format!("cleared {removed} registration(s) from {scope}"))
+            }
+            Some(other) => self.fail(format!("usage: ,scope [clear session|turn] (got {other})")),
+        }
+    }
+
     fn plugin_lines(&self) -> String {
         let plugins = self.plugin_listing();
         if plugins.is_empty() {
@@ -483,6 +556,9 @@ impl SchemeKernel {
             ",plugins-reload       re-read and re-run the plugin directory",
             ",settings             show settings",
             ",set KEY VALUE        change a setting",
+            ",scope                show registration scopes and counts",
+            ",scope clear session  drop session-owned registrations",
+            ",scope clear turn     drop the active turn's registrations",
             ",r PATH               re-evaluate a Scheme source file",
             ",swap                 re-evaluate every loaded source",
             ",m                    list loaded sources",

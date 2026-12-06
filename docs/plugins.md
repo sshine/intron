@@ -85,6 +85,31 @@ Status rows 1 and 2 are the existing two lines. Slots are sampled every 400 ms,
 so a timer updates a few times a second without a Scheme ticker. `footer` and
 `composer` are capped at six lines each.
 
+### Registration scopes
+
+Every registration records an owner, and the owner decides what clears it:
+
+| Scope | Created by | Cleared by |
+|---|---|---|
+| `init` | `init.scm`, boot defaults | never from Scheme |
+| `plugin:<id>` | a plugin's setup | `,plugins-reload` |
+| `session:<id>` | `,expr` in the REPL | `,scope clear session` |
+| `turn:<id>:<n>` | the model's `eval` tool | the end of every run |
+
+`,plugins-reload` removes only plugin-owned registrations and keeps init,
+session and turn ones, so a reload does not throw away a live experiment.
+`,scope` prints the current owner and the registration count per scope.
+`,scope clear session` and `,scope clear turn` remove a scope; Scheme can do the
+same with `(host/clear-scope! 'session)` and `(host/clear-scope! 'turn)`.
+`init.scm` is only evaluated at boot, so its registrations cannot be cleared
+from Scheme.
+
+A procedure called through `call_as` (commands, keys, status segments, hooks,
+events and slots) registers as its plugin. A REPL form registers as the session.
+Only the model's `eval` tool registers as the turn, and only when it does not
+pass `persist: true`; a persisted change is appended to `init.scm` and replayed
+at startup.
+
 ## Transcript activity
 
 The TUI groups each assistant turn's thoughts and tool calls into one
@@ -227,6 +252,5 @@ render tree.
 - intron has no subagent sessions yet, so `subagent-meta` has no exact
   equivalent.
 - `,plugins-reload` clears plugin commands, keys, status segments, panes,
-  events and slots. A tool registered by a plugin that has since been removed
-  stays registered until the next process start; registering the same tool name
-  again replaces it.
+  events, slots, prompt sections, hooks, providers and tools. Session and turn
+  registrations survive a reload and are removed by `,scope clear session|turn`.

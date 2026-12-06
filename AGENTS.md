@@ -49,6 +49,12 @@ editing a dispatcher.
 - `plugin/option` and `plugin/storage-*` are scoped by the current plugin.
   `SchemeKernel::call_as` holds `plugin_scope` across the interpreter call;
   never set `current_plugin` by hand.
+- Every registration carries a `Scope`. A reload drops only `Plugin` entries;
+  `Session` survives until `,scope clear session`; `Turn` is cleared by
+  `SchemeKernel::end_turn` on every exit. REPL evals are `Session`-scoped and
+  are not appended to `init.scm`; the model's `eval` tool is `Turn`-scoped
+  unless it passes `persist: true`. Do not add a registration type without a
+  scope or a clearing path.
 - Events are observed on an ordered task, away from the UI. Streaming deltas
   are coalesced to 100 ms; structural events are never throttled.
 - The UI samples slots and drains composer actions. Never await Scheme from the
