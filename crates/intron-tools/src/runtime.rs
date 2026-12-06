@@ -22,6 +22,9 @@ pub struct RuntimeState {
     pub projects: Arc<Mutex<ProjectRegistry>>,
     pub sessions: Arc<Mutex<SessionIndex>>,
     pub focus: Arc<Mutex<Focus>>,
+    /// The directory the session was started in. It is the relative root
+    /// unless a registered project is explicitly focused.
+    pub root: PathBuf,
 }
 
 impl RuntimeState {
@@ -29,11 +32,13 @@ impl RuntimeState {
         projects: Arc<Mutex<ProjectRegistry>>,
         sessions: Arc<Mutex<SessionIndex>>,
         focus: Focus,
+        root: PathBuf,
     ) -> Self {
         Self {
             projects,
             sessions,
             focus: Arc::new(Mutex::new(focus)),
+            root,
         }
     }
 
@@ -46,12 +51,17 @@ impl RuntimeState {
                 project_id: "scratchpad".to_string(),
                 session_id: String::new(),
             });
+        // Scratchpad is the absence of a project. The session directory is the
+        // default root; only an explicitly focused registered project overrides it.
+        if focus.project_id == "scratchpad" {
+            return self.root.clone();
+        }
         let projects = self.projects.lock().ok();
         projects
             .as_deref()
             .and_then(|projects| projects.get(&focus.project_id))
             .and_then(|project| project.root().map(Path::to_path_buf))
-            .unwrap_or_else(intron_core::config::scratchpad_dir)
+            .unwrap_or_else(|| self.root.clone())
     }
 
     pub fn cwd_override(&self) -> Arc<dyn Fn() -> PathBuf + Send + Sync> {
@@ -411,4 +421,43 @@ pub fn register(registry: &ToolRegistry, state: RuntimeState) {
     registry.register(Arc::new(SessionNewTool(state.clone())));
     registry.register(Arc::new(SessionFocusTool(state.clone())));
     registry.register(Arc::new(SessionMoveTool(state)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use intron_core::session_index::SessionIndex;
+
+    fn runtime(root: &Path, project: &str) -> RuntimeState {
+        let mut projects = ProjectRegistry::default();
+        projects.ensure_scratchpad();
+        projects.register("proj", "Project", vec![PathBuf::from("/tmp/project-root")]);
+        RuntimeState::new(
+            Arc::new(Mutex::new(projects)),
+            Arc::new(Mutex::new(SessionIndex::default())),
+            Focus {
+                project_id: project.to_string(),
+                session_id: "s1".to_string(),
+            },
+            root.to_path_buf(),
+        )
+    }
+
+    #[test]
+    fn scratchpad_resolves_to_the_session_directory() {
+        let runtime = runtime(Path::new("/tmp/session-root"), "scratchpad");
+        assert_eq!(runtime.current_dir(), PathBuf::from("/tmp/session-root"));
+    }
+
+    #[test]
+    fn a_focused_project_resolves_to_its_root() {
+        let runtime = runtime(Path::new("/tmp/session-root"), "proj");
+        assert_eq!(runtime.current_dir(), PathBuf::from("/tmp/project-root"));
+    }
+
+    #[test]
+    fn a_missing_project_falls_back_to_the_session_directory() {
+        let runtime = runtime(Path::new("/tmp/session-root"), "gone");
+        assert_eq!(runtime.current_dir(), PathBuf::from("/tmp/session-root"));
+    }
 }

@@ -195,10 +195,9 @@ impl Worker {
         prompt.set(
             "project_context",
             80,
-            format!(
-                "project: {project_id}\nroot: {}\nsession: {session_id}",
-                cwd.display()
-            ),
+            // The session root is the directory intron was started in. A
+            // registered project is an optional overlay, not a prerequisite.
+            format!("root: {}\nsession: {session_id}", cwd.display()),
         );
         prompt.set("cwd", 90, cwd.display().to_string());
 

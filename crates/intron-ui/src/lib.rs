@@ -1197,13 +1197,21 @@ impl App {
         } else {
             ActivityStatus::Done
         };
-        let details = tool_details(&outcome.result);
+        // `!` is a direct command, not a model tool call: show its output
+        // instead of making the user expand it. The exit status JSON is noise
+        // here; a failure already says "exit status N" in the output.
+        let details = clip_details(&outcome.result.content);
         let duration = Duration::from_millis(outcome.duration_ms);
         self.update_activity_item(outcome.block, outcome.item, |item| {
             item.details = details;
             item.duration = Some(duration);
             item.status = status;
         });
+        if let Some(activity) = self.activities.borrow_mut().get_mut(&outcome.block)
+            && activity.expanded_item() != Some(outcome.item)
+        {
+            activity.toggle_item(outcome.item);
+        }
         self.shell_running = false;
         if !self.busy {
             self.activity = "ready".to_string();
