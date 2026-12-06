@@ -7,12 +7,13 @@
 //! once per frame, so a table appears as soon as its header and delimiter rows
 //! arrive and then grows row by row as tokens stream in.
 //!
-//! Column widths are recomputed from the current rows on every render, so a
-//! column widens when a later cell is longer. Rows already rendered keep their
-//! text; only their padding changes. A cell longer than the available width is
-//! truncated with `…` on grapheme boundaries instead of wrapped: a table row is
-//! one screen row, which keeps the borders aligned and the streaming layout
-//! stable. There is no background panel behind a table.
+//! Column widths are recomputed from the current rows on every render. When
+//! the natural widths fit, they are used as-is; otherwise the available content
+//! width is shared in proportion to each column's demand, with a floor so a
+//! column always has a few cells. Cells wrap onto as many lines as they need,
+//! preserving inline spans and per-line alignment, and every visual row grows
+//! to its tallest cell so the borders stay aligned. Wide graphemes are never
+//! split. There is no background panel behind a table.
 
 use intron_core::table::TableBorderStyle;
 use promptui_core::theme::Theme;
@@ -510,40 +511,13 @@ fn layout_table(
         })
         .collect();
 
-    let mut widths = vec![1usize; columns];
-    for (index, cell) in headers.iter().enumerate() {
-        widths[index] = widths[index].max(spans_width(cell));
-    }
-    for row in &rows {
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(spans_width(cell));
-        }
-    }
-
     let glyphs = borders(style.border);
-    let separators = if glyphs.separators {
-        columns + 1
-    } else {
-        columns.saturating_sub(1) * 2
-    };
-    // Padding is a nicety; the width limit is not. Give it up before a table
-    // is allowed to exceed the content width.
-    let mut padding = style.padding;
-    while padding > 0 && columns * padding * 2 + separators > available {
-        padding -= 1;
-    }
-    let fixed = columns * padding * 2 + separators;
-    let budget = available.saturating_sub(fixed);
-    while widths.iter().sum::<usize>() > budget {
-        let Some((widest, _)) = widths.iter().enumerate().max_by_key(|(_, value)| **value) else {
-            break;
-        };
-        if widths[widest] == 0 {
-            break;
-        }
-        widths[widest] -= 1;
-    }
-    let total_width = fixed + widths.iter().sum::<usize>();
+    let (padding, gap) = choose_chrome(glyphs.separators, columns, available, style.padding);
+    let chrome = chrome_width(columns, padding, gap, glyphs.separators);
+    let budget = available.saturating_sub(chrome);
+    let (demands, glyph_floors, word_floors) = column_demands(&headers, &rows);
+    let widths = allocate_widths(&demands, &glyph_floors, &word_floors, budget);
+    let total_width = chrome + widths.iter().sum::<usize>();
 
     let segment_width = |index: usize| widths.get(index).copied().unwrap_or(0) + padding * 2;
     let mut lines = Vec::new();
@@ -566,11 +540,12 @@ fn layout_table(
         lines.push(Line::from(spans));
     }
 
-    lines.push(table_row(
+    lines.extend(table_row(
         &headers,
         &widths,
         &table.alignments,
         padding,
+        gap,
         header_style,
         &glyphs,
         glyphs.header.vertical,
@@ -602,11 +577,12 @@ fn layout_table(
     }
 
     for row in &rows {
-        lines.push(table_row(
+        lines.extend(table_row(
             row,
             &widths,
             &table.alignments,
             padding,
+            gap,
             text_style,
             &glyphs,
             glyphs.body.vertical,
@@ -642,54 +618,330 @@ fn layout_table(
     }
 }
 
+fn choose_chrome(
+    separators: bool,
+    columns: usize,
+    available: usize,
+    default_padding: usize,
+) -> (usize, usize) {
+    // Prefer the requested padding and, for the separator-less minimal style,
+    // two spaces between columns. Give both up before a table is allowed to
+    // exceed the content width or to squeeze a column below one cell.
+    let gaps: &[usize] = if separators { &[0] } else { &[2, 1, 0] };
+    for padding in (0..=default_padding).rev() {
+        for &gap in gaps {
+            let chrome = chrome_width(columns, padding, gap, separators);
+            if available >= chrome.saturating_add(columns) {
+                return (padding, gap);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn chrome_width(columns: usize, padding: usize, gap: usize, separators: bool) -> usize {
+    let padding = columns.saturating_mul(padding.saturating_mul(2));
+    if separators {
+        padding.saturating_add(columns.saturating_add(1))
+    } else {
+        padding.saturating_add(columns.saturating_sub(1).saturating_mul(gap))
+    }
+}
+
+/// The natural width of each column, the widest single grapheme in it, and its
+/// longest word. A column can never be narrower than a grapheme it contains
+/// without splitting that grapheme, and it prefers to keep whole words intact.
+fn column_demands(
+    headers: &[Vec<Span<'static>>],
+    rows: &[Vec<Vec<Span<'static>>>],
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let columns = headers.len();
+    let mut demands = vec![1usize; columns];
+    let mut glyph_floors = vec![1usize; columns];
+    let mut word_floors = vec![1usize; columns];
+    let mut observe = |cells: &[Vec<Span<'static>>]| {
+        for (index, cell) in cells.iter().enumerate().take(columns) {
+            demands[index] = demands[index].max(spans_width(cell));
+            glyph_floors[index] = glyph_floors[index].max(max_grapheme_width(cell));
+            word_floors[index] = word_floors[index].max(longest_word_width(cell));
+        }
+    };
+    observe(headers);
+    for row in rows {
+        observe(row);
+    }
+    (demands, glyph_floors, word_floors)
+}
+
+fn longest_word_width(spans: &[Span<'static>]) -> usize {
+    let text: String = spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    text.split_whitespace()
+        .map(|word| word.width())
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn max_grapheme_width(spans: &[Span<'static>]) -> usize {
+    spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(|grapheme| grapheme.width())
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Share `budget` cells between columns. Natural widths are kept when they fit;
+/// otherwise the width is distributed proportionally to demand above a floor.
+/// The floor preference is whole words, then three cells, then one, then a
+/// single cell as a last resort.
+fn allocate_widths(
+    demands: &[usize],
+    glyph_floors: &[usize],
+    word_floors: &[usize],
+    budget: usize,
+) -> Vec<usize> {
+    if demands.iter().sum::<usize>() <= budget {
+        return demands.to_vec();
+    }
+    let words: Vec<usize> = demands
+        .iter()
+        .zip(glyph_floors)
+        .zip(word_floors)
+        .map(|((demand, glyph), word)| (*demand).min((*word).max(*glyph).max(1)))
+        .collect();
+    if words.iter().sum::<usize>() <= budget {
+        return distribute_widths(demands, &words, budget);
+    }
+    let preferred: Vec<usize> = demands
+        .iter()
+        .zip(glyph_floors)
+        .map(|(demand, glyph)| (*demand).min((*glyph).max(3)))
+        .collect();
+    let floors = if preferred.iter().sum::<usize>() <= budget {
+        preferred
+    } else {
+        let minimal: Vec<usize> = demands
+            .iter()
+            .zip(glyph_floors)
+            .map(|(demand, glyph)| (*demand).min((*glyph).max(1)))
+            .collect();
+        if minimal.iter().sum::<usize>() <= budget {
+            minimal
+        } else {
+            vec![1; demands.len()]
+        }
+    };
+    distribute_widths(demands, &floors, budget)
+}
+
+fn distribute_widths(demands: &[usize], floors: &[usize], budget: usize) -> Vec<usize> {
+    let mut widths = floors.to_vec();
+    let used: usize = floors.iter().sum();
+    if used >= budget {
+        return widths;
+    }
+    let remaining = budget - used;
+    let weights: Vec<usize> = demands
+        .iter()
+        .zip(floors)
+        .map(|(demand, floor)| demand.saturating_sub(*floor))
+        .collect();
+    let weight_sum: usize = weights.iter().sum();
+    if weight_sum == 0 {
+        return widths;
+    }
+    let mut remainders = Vec::with_capacity(widths.len());
+    let mut allocated = 0;
+    for (index, weight) in weights.iter().enumerate() {
+        let numerator = weight.saturating_mul(remaining);
+        let share = numerator / weight_sum;
+        widths[index] = widths[index].saturating_add(share);
+        allocated += share;
+        remainders.push((numerator % weight_sum, index));
+    }
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    for &(_, index) in remainders.iter().take(remaining - allocated) {
+        widths[index] = widths[index].saturating_add(1);
+    }
+    widths
+}
+
+#[derive(Debug, Clone)]
+struct StyledGrapheme {
+    text: String,
+    width: usize,
+    style: Style,
+}
+
+/// Wrap a cell to `width` cells over as many lines as it needs. Spaces are
+/// preferred break points; a word wider than the column is broken between
+/// graphemes. Styles are carried onto every line.
+fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let graphemes: Vec<StyledGrapheme> = spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(|grapheme| StyledGrapheme {
+                    text: grapheme.to_string(),
+                    width: grapheme.width(),
+                    style: span.style,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if graphemes.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    // Whitespace runs separate words and are re-inserted as a single space.
+    let mut words: Vec<Vec<StyledGrapheme>> = Vec::new();
+    let mut word: Vec<StyledGrapheme> = Vec::new();
+    for grapheme in graphemes {
+        if grapheme.text.chars().all(char::is_whitespace) {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(grapheme);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+
+    let mut lines: Vec<Vec<StyledGrapheme>> = Vec::new();
+    let mut line: Vec<StyledGrapheme> = Vec::new();
+    let mut line_width = 0usize;
+    for word in words {
+        let word_width: usize = word.iter().map(|grapheme| grapheme.width).sum();
+        if !line.is_empty() {
+            if line_width + 1 + word_width <= width {
+                let style = word
+                    .first()
+                    .map(|grapheme| grapheme.style)
+                    .unwrap_or_default();
+                line.push(StyledGrapheme {
+                    text: " ".to_string(),
+                    width: 1,
+                    style,
+                });
+                line_width += 1;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+            }
+        }
+        if word_width <= width {
+            line.extend(word);
+            line_width += word_width;
+        } else {
+            for grapheme in word {
+                let grapheme_width = grapheme.width;
+                if line_width + grapheme_width > width && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_width = 0;
+                }
+                line.push(grapheme);
+                line_width += grapheme_width;
+            }
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines.into_iter().map(coalesce_spans).collect()
+}
+
+fn coalesce_spans(graphemes: Vec<StyledGrapheme>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for grapheme in graphemes {
+        if let Some(last) = spans.last_mut()
+            && last.style == grapheme.style
+        {
+            last.content.to_mut().push_str(&grapheme.text);
+            continue;
+        }
+        spans.push(Span::styled(grapheme.text, grapheme.style));
+    }
+    spans
+}
+
 #[allow(clippy::too_many_arguments)]
 fn table_row(
     cells: &[Vec<Span<'static>>],
     widths: &[usize],
     alignments: &[CellAlign],
     padding: usize,
+    gap: usize,
     base: Style,
     glyphs: &TableBorders,
     vertical: char,
     theme: Theme,
-) -> Line<'static> {
+) -> Vec<Line<'static>> {
     let columns = widths.len();
-    let mut spans = Vec::new();
-    if glyphs.separators {
-        spans.push(border_span(theme, vertical));
-    }
-    for (index, &width) in widths.iter().enumerate() {
-        let content = cells.get(index).map(Vec::as_slice).unwrap_or(&[]);
-        let content = truncate_spans(content, width, base);
-        let content_width = spans_width(&content);
-        let remaining = width.saturating_sub(content_width);
-        let alignment = alignments.get(index).copied().unwrap_or(CellAlign::Left);
-        let (left, right) = alignment_padding(remaining, alignment);
-        if padding > 0 {
-            spans.push(Span::styled(" ".repeat(padding), base));
-        }
-        if left > 0 {
-            spans.push(Span::styled(" ".repeat(left), base));
-        }
-        spans.extend(content);
-        if right > 0 {
-            spans.push(Span::styled(" ".repeat(right), base));
-        }
-        if padding > 0 {
-            spans.push(Span::styled(" ".repeat(padding), base));
-        }
-        if index + 1 < columns {
+    let wrapped: Vec<Vec<Vec<Span<'static>>>> = widths
+        .iter()
+        .enumerate()
+        .map(|(index, &width)| {
+            let content = cells.get(index).map(Vec::as_slice).unwrap_or(&[]);
+            wrap_spans(content, width)
+        })
+        .collect();
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+
+    (0..height)
+        .map(|line_index| {
+            let mut spans = Vec::new();
             if glyphs.separators {
                 spans.push(border_span(theme, vertical));
-            } else {
-                spans.push(Span::styled("  ", base));
             }
-        }
-    }
-    if glyphs.separators {
-        spans.push(border_span(theme, vertical));
-    }
-    Line::from(spans)
+            for (index, &width) in widths.iter().enumerate() {
+                let content = wrapped
+                    .get(index)
+                    .and_then(|lines| lines.get(line_index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let content_width = spans_width(content);
+                let remaining = width.saturating_sub(content_width);
+                let alignment = alignments.get(index).copied().unwrap_or(CellAlign::Left);
+                let (left, right) = alignment_padding(remaining, alignment);
+                if padding > 0 {
+                    spans.push(Span::styled(" ".repeat(padding), base));
+                }
+                if left > 0 {
+                    spans.push(Span::styled(" ".repeat(left), base));
+                }
+                spans.extend(content.iter().cloned());
+                if right > 0 {
+                    spans.push(Span::styled(" ".repeat(right), base));
+                }
+                if padding > 0 {
+                    spans.push(Span::styled(" ".repeat(padding), base));
+                }
+                if index + 1 < columns {
+                    if glyphs.separators {
+                        spans.push(border_span(theme, vertical));
+                    } else if gap > 0 {
+                        spans.push(Span::styled(" ".repeat(gap), base));
+                    }
+                }
+            }
+            if glyphs.separators {
+                spans.push(border_span(theme, vertical));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn alignment_padding(remaining: usize, alignment: CellAlign) -> (usize, usize) {
@@ -717,46 +969,9 @@ fn spans_width(spans: &[Span<'static>]) -> usize {
     spans.iter().map(|span| span.content.as_ref().width()).sum()
 }
 
-/// Cut a cell to `max` cells on grapheme boundaries, reserving room for an
-/// ellipsis when something was removed. A wide glyph is never split.
-fn truncate_spans(
-    spans: &[Span<'static>],
-    max: usize,
-    ellipsis_style: Style,
-) -> Vec<Span<'static>> {
-    if spans_width(spans) <= max {
-        return spans.to_vec();
-    }
-    if max == 0 {
-        return Vec::new();
-    }
-    let budget = max - 1;
-    let mut out = Vec::new();
-    let mut used = 0;
-    for span in spans {
-        let mut text = String::new();
-        for grapheme in span.content.graphemes(true) {
-            let width = grapheme.width();
-            if used + width > budget {
-                break;
-            }
-            text.push_str(grapheme);
-            used += width;
-        }
-        if !text.is_empty() {
-            out.push(Span::styled(text, span.style));
-        }
-        if used >= budget {
-            break;
-        }
-    }
-    out.push(Span::styled("…", ellipsis_style));
-    out
-}
-
 /// Hard-cut a rendered line to the content width. This only matters when the
 /// table has more columns than the terminal has cells; normal tables fit
-/// because their cells were shrunk above.
+/// because their columns were allocated above.
 fn clamp_line(line: Line<'static>, max: usize) -> Line<'static> {
     let mut out = Vec::new();
     let mut used = 0;
@@ -896,20 +1111,114 @@ mod tests {
     }
 
     #[test]
-    fn a_long_table_shrinks_to_the_content_width_and_truncates_cells() {
-        let text = "| Language | Files | Code |\n| --- | --- | --- |\n| Rust | 120 | 90000 |";
-        let lines = render(text, 24, TableBorderStyle::Light);
+    fn a_long_cell_wraps_across_several_lines_without_truncation() {
+        let text = "| ID | Role |\n| --- | --- |\n| ab | supervisor of the configuration subsystem and messages |";
+        let lines = render(text, 40, TableBorderStyle::Light);
+        assert!(
+            lines.iter().all(|line| !line.contains('…')),
+            "wrapping must not ellipsise: {lines:?}"
+        );
+        let body = &lines[3..lines.len() - 1];
+        assert!(body.len() >= 2, "expected a wrapped role: {lines:?}");
+        let joined = body.join(" ");
+        for word in ["supervisor", "configuration", "subsystem", "messages"] {
+            assert!(joined.contains(word), "missing {word:?} in {lines:?}");
+        }
         for line in &lines {
             assert!(
-                line.width() <= 24,
-                "line is {} cells wide, limit 24: {line:?}",
+                line.width() <= 40,
+                "line is {} cells wide, limit 40: {line:?}",
                 line.width()
             );
         }
-        assert!(
-            lines.iter().any(|line| line.contains('…')),
-            "expected a truncated cell: {lines:?}"
+    }
+
+    #[test]
+    fn every_table_line_fits_the_available_width_at_80_40_and_20() {
+        let text = "| crate | role | size | notes |\n| --- | --- | --- | --- |\n| intron-ui | renders tables that share the pane width | 3401 | wraps without ellipsis |";
+        let styles = [
+            TableBorderStyle::Light,
+            TableBorderStyle::Rounded,
+            TableBorderStyle::Heavy,
+            TableBorderStyle::Double,
+            TableBorderStyle::Mixed,
+            TableBorderStyle::Minimal,
+            TableBorderStyle::Ascii,
+        ];
+        for width in [80u16, 40, 20] {
+            for border in styles {
+                let lines = render(text, width, border);
+                assert!(!lines.is_empty(), "no table at {width} {border:?}");
+                for line in &lines {
+                    assert!(
+                        line.width() <= usize::from(width),
+                        "{border:?} at {width}: line is {} cells wide: {line:?}",
+                        line.width()
+                    );
+                }
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains('━') || line.contains('─') || line.contains('-')),
+                    "{border:?} at {width} lost its header rule: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tall_cell_pads_the_short_cells_and_keeps_the_borders_aligned() {
+        let text = "| A | B | C |\n| --- | --- | --- |\n| alpha beta gamma delta | x | y |";
+        let lines = render(text, 26, TableBorderStyle::Light);
+        let body = &lines[3..lines.len() - 1];
+        assert_eq!(body.len(), 2, "expected a two-line row: {lines:?}");
+        let width = lines[0].width();
+        for line in &lines {
+            assert_eq!(line.width(), width, "misaligned line: {line:?}");
+        }
+        assert!(body[0].contains("alpha beta"), "{body:?}");
+        assert!(body[1].contains("gamma delta"), "{body:?}");
+        assert!(body[0].contains('x'), "{body:?}");
+        assert!(body[0].contains('y'), "{body:?}");
+        assert!(!body[1].contains('x'), "{body:?}");
+        assert!(!body[1].contains('y'), "{body:?}");
+    }
+
+    #[test]
+    fn alignment_holds_on_every_wrapped_line() {
+        let text = "| L | C | R |\n| :--- | :---: | ---: |\n| aa bb | aa bb | aa bb |";
+        let lines = render(text, 21, TableBorderStyle::Light);
+        assert_eq!(
+            lines,
+            [
+                "┌──────┬──────┬─────┐",
+                "│ L    │  C   │   R │",
+                "├──────┼──────┼─────┤",
+                "│ aa   │  aa  │  aa │",
+                "│ bb   │  bb  │  bb │",
+                "└──────┴──────┴─────┘",
+            ]
         );
+    }
+
+    #[test]
+    fn wide_glyphs_wrap_without_being_split_or_overflowing() {
+        let text = "| Glyph | Note |\n| --- | --- |\n| 世界世界世界 | ok |";
+        let lines = render(text, 20, TableBorderStyle::Light);
+        assert!(
+            lines.iter().all(|line| !line.contains('…')),
+            "wide glyphs must not be ellipsised: {lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                line.width() <= 20,
+                "line is {} cells wide, limit 20: {line:?}",
+                line.width()
+            );
+        }
+        let joined = lines.join("");
+        assert_eq!(joined.matches('世').count(), 3, "{lines:?}");
+        assert_eq!(joined.matches('界').count(), 3, "{lines:?}");
     }
 
     #[test]
