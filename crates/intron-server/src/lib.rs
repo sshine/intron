@@ -111,7 +111,7 @@ impl Worker {
             session_index
                 .lock()
                 .map(|mut index| index.create(project_id.clone(), cwd.clone()).id)
-                .unwrap_or_else(|_| intron_core::util::new_id())
+                .unwrap_or_else(|_| intron_core::util::new_session_id())
         });
         let path = SessionIndex::path_for(&session_id);
         let session = if path.is_file() {

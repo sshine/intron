@@ -73,6 +73,10 @@ intron supervise --session demo  # restart the worker on the same session
 The default TUI also binds its session socket, so `intron attach <id>` works
 while the TUI is open.
 
+A session id is `intr_` plus 17 base-36 characters: nine of milliseconds and
+eight of randomness, so it is short, recognizable, a legal filename, and sorts
+by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
+
 ## Controls
 
 | Key | Action |
