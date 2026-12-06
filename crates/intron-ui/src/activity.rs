@@ -110,7 +110,7 @@ pub(crate) fn render(
 }
 
 fn rows(activity: &TurnActivity, width: u16) -> Vec<Row> {
-    let mut rows = vec![Row::Summary(activity.summary_line())];
+    let mut rows = vec![Row::Summary(summary_text(activity))];
     if !activity.is_expanded() {
         return rows;
     }
@@ -158,6 +158,84 @@ fn render_summary(text: &str, rect: Rect, buf: &mut Buffer, theme: Theme) {
         Span::styled(rest, Style::default().fg(theme.text_muted)),
     ]);
     render_line(line, rect, buf, theme);
+}
+
+/// The summary row, built from counts only.
+///
+/// `TurnActivity::summary_line` inserts a `●` running-item marker and a
+/// `— Running command: …` suffix while an item is running. The status row
+/// already says what is running, so repeating it here costs a row's worth of
+/// attention and pushes the counts around. The marker stays (`+` collapsed,
+/// `▾` expanded) because it is the click affordance.
+fn summary_text(activity: &TurnActivity) -> String {
+    let marker = if activity.is_expanded() { '▾' } else { '+' };
+    let mut parts = Vec::new();
+    let fixed = [
+        ActivityKind::Command,
+        ActivityKind::Edit,
+        ActivityKind::Thought,
+        ActivityKind::Read,
+        ActivityKind::Tool,
+        ActivityKind::Instruction,
+    ];
+    for kind in fixed {
+        let count = activity
+            .items()
+            .iter()
+            .filter(|item| item.kind == kind)
+            .count();
+        if count > 0 {
+            parts.push(count_label(count, kind.label()));
+        }
+    }
+    let mut others: Vec<(&str, usize)> = Vec::new();
+    for item in activity.items() {
+        let ActivityKind::Other(name) = &item.kind else {
+            continue;
+        };
+        if let Some(entry) = others.iter_mut().find(|(existing, _)| *existing == name) {
+            entry.1 += 1;
+        } else {
+            others.push((name, 1));
+        }
+    }
+    for (name, count) in others {
+        parts.push(count_label(count, name));
+    }
+    if parts.is_empty() {
+        format!("{marker} no activity")
+    } else {
+        format!("{marker} {}", parts.join(", "))
+    }
+}
+
+fn count_label(count: usize, label: &str) -> String {
+    if count == 1 {
+        format!("1 {label}")
+    } else {
+        format!("{count} {}", pluralize(label))
+    }
+}
+
+fn pluralize(label: &str) -> String {
+    let lower = label.to_lowercase();
+    if lower.ends_with('s')
+        || lower.ends_with("ch")
+        || lower.ends_with("sh")
+        || lower.ends_with('x')
+        || lower.ends_with('z')
+    {
+        format!("{label}es")
+    } else if lower.ends_with('y')
+        && !matches!(
+            lower.chars().rev().nth(1),
+            Some('a' | 'e' | 'i' | 'o' | 'u')
+        )
+    {
+        format!("{}ies", &label[..label.len() - 1])
+    } else {
+        format!("{label}s")
+    }
 }
 
 fn item_line(item: &ActivityItem, width: u16, theme: Theme) -> Line<'static> {
@@ -360,6 +438,47 @@ mod tests {
         let wide = height(&activity, 80);
         let narrow = height(&activity, 20);
         assert!(narrow > wide, "narrow={narrow} wide={wide}");
+    }
+
+    #[test]
+    fn the_summary_shows_counts_without_the_running_marker_or_verb() {
+        let mut activity = TurnActivity::new(Theme::default());
+        for _ in 0..7 {
+            activity.push(
+                ActivityItem::new(ActivityKind::Command, "cargo test")
+                    .with_status(ActivityStatus::Running),
+            );
+        }
+        for _ in 0..13 {
+            activity.push(ActivityItem::new(ActivityKind::Thought, "thinking"));
+        }
+        for _ in 0..25 {
+            activity.push(ActivityItem::new(ActivityKind::Tool, "skill_load"));
+        }
+        assert_eq!(
+            summary_text(&activity),
+            "+ 7 commands, 13 thoughts, 25 tools"
+        );
+        assert!(!summary_text(&activity).contains('●'));
+        assert!(!summary_text(&activity).contains("Running"));
+        activity.toggle_summary();
+        assert_eq!(
+            summary_text(&activity),
+            "▾ 7 commands, 13 thoughts, 25 tools"
+        );
+    }
+
+    #[test]
+    fn the_summary_pluralizes_singular_and_other_kinds() {
+        let mut activity = TurnActivity::new(Theme::default());
+        activity.push(ActivityItem::new(ActivityKind::Command, "pwd"));
+        activity.push(ActivityItem::new(ActivityKind::Other("patch".into()), "x"));
+        activity.push(ActivityItem::new(ActivityKind::Other("patch".into()), "y"));
+        assert_eq!(summary_text(&activity), "+ 1 command, 2 patches");
+        assert_eq!(
+            summary_text(&TurnActivity::new(Theme::default())),
+            "+ no activity"
+        );
     }
 
     #[test]
