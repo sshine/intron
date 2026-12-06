@@ -701,15 +701,15 @@ fn alignment_padding(remaining: usize, alignment: CellAlign) -> (usize, usize) {
 }
 
 fn border_span(theme: Theme, glyph: char) -> Span<'static> {
-    // Table rules use the text colour; the subtle border grey disappears
-    // against the transparent transcript.
-    Span::styled(glyph.to_string(), Style::default().fg(theme.text))
+    // Table rules use the palette's blue (`secondary`), like the code panel.
+    // The darker neutral border disappears against the transparent transcript.
+    Span::styled(glyph.to_string(), Style::default().fg(theme.secondary))
 }
 
 fn border_run(theme: Theme, glyph: char, count: usize) -> Span<'static> {
     Span::styled(
         glyph.to_string().repeat(count),
-        Style::default().fg(theme.text),
+        Style::default().fg(theme.secondary),
     )
 }
 

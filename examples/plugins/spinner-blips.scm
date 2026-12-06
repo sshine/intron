@@ -1,15 +1,21 @@
-;;; intron default plugin: spinner-blips v2
+;;; intron default plugin: spinner-blips v3
 ;;;
 ;;; An orange firework: one sweep left, one sweep right on a sixteen-cell
 ;;; strip. The head glyph twinkles, the trail glyphs vary, and the colour fades
-;;; through dark orange nuances. This is the default intron appearance and a
-;;; worked example of a Scheme plugin.
+;;; through dark orange nuances. The orange comes from `(host/palette)`, so the
+;;; animation follows `,set colorOrange`. Changing the palette live takes effect
+;;; when the plugin reloads or intron restarts.
+;;;
+;;; This is the default intron appearance and a worked example of a Scheme
+;;; plugin.
 
 (define blip-width 16)
 (define blip-trail 8)
 (define blip-blank 3)
 (define blip-sweeps 1)
 (define blip-cycle-hold 5)
+;; Fallbacks for an interpreter without a palette (or an older host); the
+;; setup below replaces both with shades derived from the configured orange.
 (define trail-colors
   '("#fab283" "#e8a077" "#d28c66" "#b97654" "#9c6042" "#7d4a32" "#5f3725" "#3f2518"))
 (define inactive-color "#2a1a12")
@@ -124,10 +130,16 @@
 (define-plugin
   "spinner-blips"
   "An orange firework that sweeps once each way"
-  (let* ((built (build))
-         (frames (car built))
-         (colors (cdr built)))
-    (register-spinner! frames 80)
-    (spinner-frame-colors! colors)
-    (spinner-color! "#fab283")
-    #f))
+  (let* ((palette (host/palette))
+         (orange (cdr (assoc "orange" palette)))
+         (shades (cdr (assoc "orangeShades" palette)))
+         (inactive (cdr (assoc "orangeInactive" palette))))
+    (set! trail-colors shades)
+    (set! inactive-color inactive)
+    (let* ((built (build))
+           (frames (car built))
+           (colors (cdr built)))
+      (register-spinner! frames 80)
+      (spinner-frame-colors! colors)
+      (spinner-color! orange)
+      #f)))

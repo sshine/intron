@@ -66,6 +66,12 @@ editing a dispatcher.
 - Streaming updates mutate the block by index; do not call
   `set_last_content` unless the block really is last.
 - The status rows are drawn from the same theme as the widgets.
+- All UI colours derive from `intron_core::palette::Palette`: the four settings
+  `colorOrange` `#fab283`, `colorGreen` #7fd88f, `colorBlue` #5c9cf5 and
+  `colorPurple` #9d7cd8. `intron-ui/src/theme.rs` is the only place that maps
+  them to a promptui `Theme`; do not hardcode hex in widgets. Red is the
+  semantic failure colour and deliberately stays outside the palette. The
+  seeded spinner reads `(host/palette)` when it loads.
 - Capture screenshots with the `agentic-tui-capture-nix` skill and open them.
   A behavior test can pass while the screen is broken.
 - Popups render above the status/input rows; the quit modal owns the keyboard

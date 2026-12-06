@@ -35,7 +35,7 @@ pub const BLIP_INACTIVE: &str = "#2a1a12";
 pub struct SpinnerSpec {
     pub frames: Vec<String>,
     pub interval_ms: u64,
-    /// A `#rrggbb` colour, or `None` for the status warning colour.
+    /// A `#rrggbb` colour, or `None` for the theme's primary (orange) colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     /// Per-cell colours matching `frames`; empty fall back to `color`.

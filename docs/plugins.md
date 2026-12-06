@@ -66,6 +66,11 @@ status segments and panes. Plugins add:
 | `(spinner-color! "#ff4d3d")` | The fallback colour for frames without per-cell colours. |
 | `(register-plugin! ...)` | Declare a plugin (usually via `define-plugin`). |
 
+The seeded `spinner-blips` plugin calls `(host/palette)` in its setup and uses
+the configured `orange`, `orangeShades` and `orangeInactive` instead of a
+hard-coded orange. It reads the palette when it loads: after changing
+`colorOrange`, run `,plugins-reload` (or restart) to recolour the animation.
+
 The existing registrations work inside a plugin too, with the plugin recorded
 as their owner so reloads can remove them:
 
@@ -161,7 +166,8 @@ binding, so the plugin can replace it without a config flag.
 | `(session/messages id)` | One session's context messages. |
 | `(host/millis)`, `(host/now)` | Wall-clock milliseconds and an ISO timestamp. |
 | `(host/cwd)`, `(host/model)`, `(host/mode)` | The focused root, model and mode. |
-| `(host/settings)`, `(host/set-setting! "tableStyle" 'rounded)` | Read settings, or persist one. Table border keywords: `light`, `rounded`, `heavy`, `double`, `mixed`, `minimal`, `ascii`. |
+| `(host/settings)`, `(host/set-setting! "tableStyle" 'rounded)` | Read settings, or persist one. Table border keywords: `light`, `rounded`, `heavy`, `double`, `mixed`, `minimal`, `ascii`. Palette keys: `colorOrange`, `colorGreen`, `colorBlue`, `colorPurple` (also kebab-case), values `#rrggbb` or `#rgb`. |
+| `(host/palette)` | The four base colours and the semantic colours derived from them as an alist: `orange`, `green`, `blue`, `purple`, `primary`, `secondary`, `accent`, `success`, `info`, `warning`, `error`, `text`, `muted`, `bg`, `panelBg`, `elementBg`, `border`, plus `orangeShades` and `orangeInactive` for the seeded spinner. Values are `#rrggbb` strings. |
 
 Set a model in `plugins.json`. There is no default, so a plugin never spends
 money unless you asked it to:
