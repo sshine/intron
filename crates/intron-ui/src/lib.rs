@@ -4,6 +4,7 @@ mod activity;
 mod clipboard;
 mod log;
 mod markdown;
+mod theme;
 mod transcript;
 
 pub use log::{LogWriter, TuiLog};
@@ -32,6 +33,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use activity::ActivityHit;
 use intron_core::event::{AgentEvent, MessageUpdate};
+use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::ModelChoice;
 use intron_core::table::TableBorderStyle;
@@ -55,6 +57,9 @@ use transcript::Transcript;
 pub struct App {
     worker: Worker,
     theme: Theme,
+    /// The four base colours `theme` was built from, used to notice a live
+    /// `,set colorOrange` (or any other base colour) from the sampler.
+    palette: Palette,
     messages: MessageList,
     scroll: ScrollBox,
     input: TextField,
@@ -133,12 +138,17 @@ pub struct App {
 impl App {
     pub fn new(worker: Worker) -> Self {
         // The terminal background shows through everything except the surfaces
-        // that should read as a panel. This is the OpenCode look.
-        let theme = Theme {
-            bg: Color::Reset,
-            panel_bg: Color::Reset,
-            ..Theme::default()
-        };
+        // that should read as a panel. This is the OpenCode look. The four
+        // accents come from the settings file the worker already loaded, so a
+        // palette saved on an earlier run is visible from the first frame.
+        let palette = worker
+            .scheme()
+            .host
+            .settings
+            .read()
+            .map(|settings| settings.palette())
+            .unwrap_or_default();
+        let theme = theme::theme_from_palette(palette);
         let mut input = TextField::new(theme);
         // Match irciii: one cell of padding around the content and a composer
         // that starts at two content rows (4 outer rows with the padding).
@@ -172,6 +182,7 @@ impl App {
             events: worker.subscribe(),
             worker,
             theme,
+            palette,
             messages,
             scroll: ScrollBox::new(),
             input,
@@ -398,11 +409,11 @@ impl App {
                 ticker.tick().await;
                 let footer = kernel.slot_lines("footer").await;
                 let composer = kernel.slot_lines("composer").await;
-                let table_border = kernel
+                let (table_border, palette) = kernel
                     .host
                     .settings
                     .read()
-                    .map(|settings| settings.table_style)
+                    .map(|settings| (settings.table_style, settings.palette()))
                     .unwrap_or_default();
                 let snapshot = SchemeSnapshot {
                     context_window: worker.context_window(),
@@ -412,6 +423,7 @@ impl App {
                     composer: composer.into_iter().flat_map(|(_, lines)| lines).collect(),
                     generation: kernel.host.generation(),
                     table_border,
+                    palette,
                     spinner: kernel
                         .host
                         .spinner
@@ -457,6 +469,25 @@ impl App {
             if self.assistant_index.is_some() && !self.assistant_text.is_empty() {
                 self.set_assistant_text_from_current();
             }
+        }
+        if self.palette != snapshot.palette {
+            self.palette = snapshot.palette;
+            self.theme = theme::theme_from_palette(self.palette);
+            // The composer border follows the theme immediately, and the
+            // command popup is cheap to rebuild with the new accents. An open
+            // model picker keeps its old colours until it is reopened; its
+            // selection state is more valuable than a recolour mid-list.
+            self.refresh_input_color();
+            let commands = self.command_popup.commands().to_vec();
+            self.command_popup = CommandPopup::new(self.theme, commands);
+            self.sync_command_popup();
+            // A live palette change re-renders only the reply that is still
+            // streaming. Earlier blocks keep the colours they were baked with,
+            // because their spans are already owned by the message list.
+            if self.assistant_index.is_some() && !self.assistant_text.is_empty() {
+                self.set_assistant_text_from_current();
+            }
+            changed = true;
         }
         if self.context_window != snapshot.context_window {
             self.context_window = snapshot.context_window;
@@ -697,8 +728,16 @@ impl App {
         // Scrolling up pauses follow mode. Say so, or new output silently
         // accumulates below a viewport that looks frozen.
         let following = self.scroll.is_following();
-        let base = if self.busy || self.shell_running || !following {
-            theme.warning
+        // The status row is another palette surface: thinking is the primary
+        // orange, a finished/idle session is the success green, a `!` line is
+        // purple, and a paused follow mode is blue. Errors keep the red
+        // semantic colour wherever they are reported.
+        let base = if self.busy {
+            theme.primary
+        } else if self.shell_running {
+            theme.accent
+        } else if !following {
+            theme.secondary
         } else {
             theme.success
         };
@@ -707,7 +746,7 @@ impl App {
             .color
             .as_deref()
             .and_then(parse_hex_color)
-            .unwrap_or(theme.warning);
+            .unwrap_or(theme.primary);
         let max_left2 = (area.width as usize).saturating_sub(right2_width + 1);
         let mut remaining = max_left2;
         let mut spans = Vec::new();
@@ -2272,6 +2311,7 @@ struct SchemeSnapshot {
     composer: Vec<String>,
     generation: u64,
     table_border: TableBorderStyle,
+    palette: Palette,
     context_window: Option<u64>,
     spinner: SpinnerSpec,
     notes: Vec<String>,

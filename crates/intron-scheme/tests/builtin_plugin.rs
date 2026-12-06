@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use intron_core::event::AgentEvent;
+use intron_core::palette::Palette;
 use intron_core::settings::Settings;
 use intron_core::tool::ToolRegistry;
 use intron_scheme::kernel::SchemeKernel;
@@ -51,9 +52,13 @@ async fn first_boot_seeds_and_loads_the_red_blip_spinner() {
         assert!(seeded.is_file(), "{name} should be seeded");
     }
 
+    let palette = Palette::default();
     let spinner = kernel.host.spinner.read().expect("spinner").clone();
     assert_eq!(spinner.interval_ms, 80);
-    assert_eq!(spinner.color.as_deref(), Some("#fab283"));
+    assert_eq!(
+        spinner.color.as_deref(),
+        Some(palette.orange.to_hex().as_str())
+    );
     assert_eq!(spinner.frames.len(), 59);
     assert_eq!(spinner.frame_colors.len(), 59);
     assert_eq!(spinner.frame_at(Duration::ZERO), "···············✶");
@@ -64,8 +69,16 @@ async fn first_boot_seeds_and_loads_the_red_blip_spinner() {
     let colors = spinner
         .frame_colors_at(Duration::ZERO)
         .expect("first frame has colours");
-    assert_eq!(colors[15], "#fab283", "the head is the brightest orange");
-    assert_eq!(colors[0], "#2a1a12", "the empty cells are dark orange");
+    assert_eq!(
+        colors[15],
+        palette.orange.to_hex(),
+        "the head is the brightest orange"
+    );
+    assert_eq!(
+        colors[0],
+        palette.orange_inactive().to_hex(),
+        "the empty cells are dark orange"
+    );
     let heads = ["✦", "✧", "✶", "✷"];
     for (frame, colors) in spinner.frames.iter().zip(&spinner.frame_colors) {
         assert_eq!(frame.chars().count(), 16, "{frame}");
@@ -75,9 +88,40 @@ async fn first_boot_seeds_and_loads_the_red_blip_spinner() {
             .enumerate()
             .find(|(_, glyph)| heads.contains(&glyph.to_string().as_str()))
         {
-            assert_eq!(colors[cell], "#fab283", "head colour in {frame}");
+            assert_eq!(
+                colors[cell],
+                palette.orange.to_hex(),
+                "head colour in {frame}"
+            );
         }
     }
+
+    // The spinner reads `(host/palette)` in its setup. A palette change followed
+    // by a plugin reload must recolour it, not leave it on the built-in orange.
+    {
+        use serde_json::Value;
+        let mut settings = kernel.host.settings.write().expect("settings");
+        settings
+            .set("colorOrange", Value::String("#ff8800".to_string()))
+            .expect("set orange");
+    }
+    let errors = kernel.reload_plugins().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    kernel.run_plugins().await;
+    let custom = Palette {
+        orange: intron_core::palette::Rgb::parse("#ff8800").expect("orange"),
+        ..Palette::default()
+    };
+    let spinner = kernel.host.spinner.read().expect("spinner").clone();
+    assert_eq!(
+        spinner.color.as_deref(),
+        Some(custom.orange.to_hex().as_str())
+    );
+    let colors = spinner
+        .frame_colors_at(Duration::ZERO)
+        .expect("first frame has colours");
+    assert_eq!(colors[15], "#ff8800", "reloaded head follows the palette");
+    assert_eq!(colors[0], custom.orange_inactive().to_hex());
 
     // The seeded timer contributes a right-hand status segment once a run
     // starts. It has no value before that.

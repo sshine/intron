@@ -61,12 +61,15 @@ fn seed_default_plugins(dir: &Path) {
         let _ = config::ensure_dir(dir);
     }
     // v1 of the seeded spinner predates per-cell colours and the firework
-    // design. Replace exactly that seeded file; a user-edited one is left
-    // alone unless it still has the v1 signature.
+    // design. v2 still hard-codes the orange instead of reading the palette.
+    // Replace exactly those seeded files; a user-edited one is left alone
+    // unless it still has the default signature.
     let spinner = dir.join("spinner-blips.scm");
     if let Ok(text) = std::fs::read_to_string(&spinner)
-        && text.starts_with(";;; A red Knight Rider blip")
-        && !text.contains("spinner-frame-colors!")
+        && ((text.starts_with(";;; A red Knight Rider blip")
+            && !text.contains("spinner-frame-colors!"))
+            || (text.starts_with(";;; intron default plugin: spinner-blips v2")
+                && text.contains("(spinner-color! \"#fab283\")")))
     {
         let _ = std::fs::write(&spinner, DEFAULT_SPINNER);
     }

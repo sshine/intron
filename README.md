@@ -16,10 +16,10 @@ dialect here is R6RS as implemented by scheme-rs.
 
 Thoughts and tool calls are grouped per prose phase: a tool loop that spans
 several model turns stays one `+ N commands, N thoughts` line until new prose
-arrives. Click it to expand the turn. Item kinds are colour-coded (commands
-orange, thoughts cyan, edits purple, reads blue), command durations sit beside
-the title, and an expanded item opens its reasoning or output in a rounded,
-kind-coloured box.
+arrives. Click it to expand the turn. Item kinds are colour-coded from four
+configurable base colours (commands orange, thoughts blue, edits purple, reads
+green, other tools blue), command durations sit beside the title, and an
+expanded item opens its reasoning or output in a rounded, kind-coloured box.
 
 ![turn activity](docs/screenshot-turn-activity.png)
 
@@ -127,9 +127,9 @@ colour). It supports bracketed paste and mouse-wheel scrolling over the
 transcript; hold Shift while dragging to select text in most terminals.
 `^U`/`^Y` use arboard plus an OSC 52 fallback.
 
-The composer's border says where the line will go: blue for `/` commands, cyan
-for `,` Scheme, purple for `!` shell, and the prompt colour otherwise. The three
-prefixes never reach the model.
+The composer's border says where the line will go: blue for `/` commands, a
+lighter blue for `,` Scheme, purple for `!` shell, and the prompt colour
+otherwise. The three prefixes never reach the model.
 
 `!command` runs in the session directory (or a focused project root) through the
 same `bash` tool the model uses, with the same timeout and output cap. Its
@@ -148,7 +148,9 @@ The second status row shows the running activity on the left. On the right it
 shows the session context, for example `123.4K (24%)` from the last assistant
 usage and the model's advertised context window, followed by plugin segments
 such as the turn timer (`⏱ 6m 55s`). Idle shows no "ready" label, no per-turn
-output-token count, and no app name.
+output-token count, and no app name. The activity colour follows the state:
+orange while the model is thinking, green when idle or done, purple while a `!`
+line runs, and blue while follow mode is paused.
 
 ## Scripting
 
@@ -185,8 +187,9 @@ harness is retired, so nothing tries to read the old dialect.
 A plugin is a Scheme file in `~/.config/intron/plugins`. It is loaded after
 `init.scm` and registers the same capabilities as the kernel plus events,
 screen regions, a spinner and composer edits. On first boot intron seeds
-[`spinner-blips.scm`](assets/plugins/spinner-blips.scm), the red Knight Rider
-spinner, and [`turn-timer.scm`](assets/plugins/turn-timer.scm), the live
+[`spinner-blips.scm`](assets/plugins/spinner-blips.scm), the orange firework
+spinner that reads its colour from the palette, and
+[`turn-timer.scm`](assets/plugins/turn-timer.scm), the live
 `⏱` segment in the second status row. A `.seeded` marker means a plugin you
 delete stays deleted.
 
@@ -286,6 +289,29 @@ table that is streaming and save it for the next run. The accepted keywords are
 is the default. A live change re-lays out the reply that is currently streaming;
 earlier replies keep the style they were drawn with. `,settings` and the worker
 `state_json` report the current value as `tableStyle`.
+
+The whole interface palette derives from four base colours. They are ordinary
+settings, so both forms work and both persist:
+
+```sh
+,set colorOrange "#ff8800"
+(host/set-setting! "colorOrange" "#ff8800")
+```
+
+| Setting | Default | Drives |
+|---|---|---|
+| `colorOrange` / `color-orange` | `#fab283` | composer, headings, running status, command activity, spinner |
+| `colorGreen` / `color-green` | `#7fd88f` | idle/done status, reads, inline code |
+| `colorBlue` / `color-blue` | `#5c9cf5` | secondary text, tables and code borders, tool activity, paused status |
+| `colorPurple` / `color-purple` | `#9d7cd8` | edits, shell status and the `!` composer, accents |
+
+Values are `#rrggbb` or `#rgb` and are validated on write. A live change rebuilds
+the theme: the composer, popups, status and the reply that is currently
+streaming update at once; earlier replies keep the colours they were drawn with,
+because their spans are already part of the transcript. Red stays the semantic
+error colour and deliberately does not follow a base colour. The seeded spinner
+reads `(host/palette)` when it loads, so a palette change applies to it after
+`,plugins-reload` or a restart.
 
 ## License
 

@@ -122,6 +122,23 @@ pub fn host_set_setting(name: Value, value: Value) -> Result<Value, Exception> {
     Ok(text(name))
 }
 
+/// The four base colours and the semantic colours derived from them.
+///
+/// Keys include `orange`, `green`, `blue`, `purple`, `primary`, `secondary`,
+/// `accent`, `success`, `info`, `warning`, `error`, the neutral surfaces and
+/// `orangeShades`/`orangeInactive` for the seeded spinner. Values are
+/// `#rrggbb` strings.
+#[bridge(name = "host/palette", lib = "(intron host)")]
+pub fn host_palette() -> Result<Value, Exception> {
+    let host = require_host()?;
+    let palette = host
+        .settings
+        .read()
+        .map_err(|_| Exception::error("settings poisoned"))?
+        .palette();
+    Ok(json_to_value(&palette.as_json()))
+}
+
 #[bridge(name = "host/read-file", lib = "(intron host)")]
 pub fn host_read_file(path: Value, offset: f64, limit: f64) -> Result<Value, Exception> {
     let host = require_host()?;

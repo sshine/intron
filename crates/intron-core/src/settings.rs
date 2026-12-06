@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::palette::{Palette, Rgb};
 use crate::table::TableBorderStyle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +27,31 @@ pub struct Settings {
     /// Border style for assistant-prose tables.
     #[serde(rename = "tableStyle", default)]
     pub table_style: TableBorderStyle,
+    /// The four base colours every UI accent is derived from.
+    #[serde(rename = "colorOrange", default = "default_orange")]
+    pub color_orange: Rgb,
+    #[serde(rename = "colorGreen", default = "default_green")]
+    pub color_green: Rgb,
+    #[serde(rename = "colorBlue", default = "default_blue")]
+    pub color_blue: Rgb,
+    #[serde(rename = "colorPurple", default = "default_purple")]
+    pub color_purple: Rgb,
+}
+
+fn default_orange() -> Rgb {
+    Palette::default().orange
+}
+
+fn default_green() -> Rgb {
+    Palette::default().green
+}
+
+fn default_blue() -> Rgb {
+    Palette::default().blue
+}
+
+fn default_purple() -> Rgb {
+    Palette::default().purple
 }
 
 impl Default for Settings {
@@ -41,6 +67,10 @@ impl Default for Settings {
             auto_persist: true,
             recap_after_run: true,
             table_style: TableBorderStyle::Rounded,
+            color_orange: default_orange(),
+            color_green: default_green(),
+            color_blue: default_blue(),
+            color_purple: default_purple(),
         }
     }
 }
@@ -85,6 +115,16 @@ impl Settings {
         Ok(())
     }
 
+    /// The four base colours as one value for the UI and Scheme host.
+    pub fn palette(&self) -> Palette {
+        Palette {
+            orange: self.color_orange,
+            green: self.color_green,
+            blue: self.color_blue,
+            purple: self.color_purple,
+        }
+    }
+
     /// Resolve and normalize the stored provider and model pair.
     pub fn selection(&self) -> Result<crate::selection::ModelSelection> {
         crate::selection::ModelSelection::from_current(&self.provider, &self.model)
@@ -112,6 +152,10 @@ impl Settings {
             "table-style" | "tableStyle" => {
                 Some(Value::String(self.table_style.as_str().to_string()))
             }
+            "color-orange" | "colorOrange" => Some(Value::String(self.color_orange.to_hex())),
+            "color-green" | "colorGreen" => Some(Value::String(self.color_green.to_hex())),
+            "color-blue" | "colorBlue" => Some(Value::String(self.color_blue.to_hex())),
+            "color-purple" | "colorPurple" => Some(Value::String(self.color_purple.to_hex())),
             _ => None,
         }
     }
@@ -151,6 +195,18 @@ impl Settings {
                 })?;
                 self.table_style = style.parse()?;
             }
+            "color-orange" | "colorOrange" => {
+                self.color_orange = color_setting(key, &value)?;
+            }
+            "color-green" | "colorGreen" => {
+                self.color_green = color_setting(key, &value)?;
+            }
+            "color-blue" | "colorBlue" => {
+                self.color_blue = color_setting(key, &value)?;
+            }
+            "color-purple" | "colorPurple" => {
+                self.color_purple = color_setting(key, &value)?;
+            }
             _ => return Err(Error::message(format!("unknown setting: {key}"))),
         }
         Ok(())
@@ -158,5 +214,104 @@ impl Settings {
 
     pub fn as_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+fn color_setting(key: &str, value: &Value) -> Result<Rgb> {
+    let text = value.as_str().ok_or_else(|| {
+        Error::message(format!(
+            "bad value for setting {key}: {value}; expected #rrggbb or #rgb"
+        ))
+    })?;
+    Rgb::parse(text)
+        .map_err(|error| Error::message(format!("bad value for setting {key}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_defaults_match_the_established_theme() {
+        let settings = Settings::default();
+        let palette = settings.palette();
+        assert_eq!(palette.orange.to_hex(), "#fab283");
+        assert_eq!(palette.green.to_hex(), "#7fd88f");
+        assert_eq!(palette.blue.to_hex(), "#5c9cf5");
+        assert_eq!(palette.purple.to_hex(), "#9d7cd8");
+        for key in ["colorOrange", "color-green", "colorBlue", "color-purple"] {
+            assert!(settings.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn palette_settings_round_trip_through_json_and_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings
+            .set("colorOrange", Value::String("#ff8800".to_string()))
+            .expect("orange");
+        settings
+            .set("colorGreen", Value::String("#0f8".to_string()))
+            .expect("green");
+        assert_eq!(
+            settings.get("colorOrange"),
+            Some(Value::String("#ff8800".to_string()))
+        );
+        assert_eq!(
+            settings.get("color-green"),
+            Some(Value::String("#00ff88".to_string()))
+        );
+        let json = settings.as_json();
+        assert_eq!(json["colorOrange"], "#ff8800");
+        assert_eq!(json["colorGreen"], "#00ff88");
+
+        settings.save_to(&path).expect("save");
+        let loaded = Settings::load_from(&path).expect("load");
+        assert_eq!(loaded.palette().orange.to_hex(), "#ff8800");
+        assert_eq!(loaded.palette().green.to_hex(), "#00ff88");
+        assert_eq!(loaded.palette().blue, Palette::default().blue);
+    }
+
+    #[test]
+    fn an_invalid_palette_colour_is_rejected() {
+        let mut settings = Settings::default();
+        for value in ["ff8800", "#ff88", "#gggggg", "#12345"] {
+            let error = settings
+                .set("colorOrange", Value::String(value.to_string()))
+                .expect_err(value);
+            assert!(error.to_string().contains("colorOrange"), "{error}");
+            assert_eq!(settings.palette(), Palette::default());
+        }
+        // A non-string is rejected too.
+        let error = settings
+            .set("colorBlue", Value::from(12))
+            .expect_err("number");
+        assert!(error.to_string().contains("colorBlue"), "{error}");
+    }
+
+    #[test]
+    fn old_settings_files_get_the_default_palette() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "model": "opencode-go/glm-5.3",
+                "provider": "opencode-go",
+                "maxTokens": 8192,
+                "maxTurns": 150,
+                "temperature": 1.0,
+                "toolTimeoutMs": 120000,
+                "evalTimeLimit": 10,
+                "autoPersist": true,
+                "recapAfterRun": true,
+                "tableStyle": "rounded"
+            }"#,
+        )
+        .expect("write");
+        let settings = Settings::load_from(&path).expect("load");
+        assert_eq!(settings.palette(), Palette::default());
     }
 }

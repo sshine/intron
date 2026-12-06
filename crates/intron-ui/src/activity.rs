@@ -162,7 +162,7 @@ fn render_summary(text: &str, rect: Rect, buf: &mut Buffer, theme: Theme) {
 
 fn item_line(item: &ActivityItem, width: u16, theme: Theme) -> Line<'static> {
     let (marker, marker_color) = match item.status {
-        ActivityStatus::Running => ("●", theme.warning),
+        ActivityStatus::Running => ("●", theme.primary),
         ActivityStatus::Error => ("✗", theme.error),
         ActivityStatus::Done => ("•", theme.text_muted),
     };
@@ -197,7 +197,8 @@ fn kind_color(kind: &ActivityKind, theme: Theme) -> Color {
         ActivityKind::Command => theme.primary,
         ActivityKind::Edit => theme.accent,
         ActivityKind::Thought => theme.info,
-        ActivityKind::Read | ActivityKind::Tool => theme.secondary,
+        ActivityKind::Read => theme.success,
+        ActivityKind::Tool => theme.secondary,
         ActivityKind::Instruction | ActivityKind::Other(_) => theme.text_muted,
     }
 }
