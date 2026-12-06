@@ -9,6 +9,7 @@ use intron_core::config;
 use intron_core::error::{Error, Result};
 use intron_core::message::{ContentBlock, Message, Role, StopReason, Usage};
 use intron_core::provider::{Provider, ProviderEvent, ProviderRequest};
+use intron_core::selection::ModelChoice;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -26,7 +27,14 @@ pub struct OpenCodeProvider {
     base_url: String,
     api_key: Option<String>,
     http_log: HttpErrorLog,
+    /// The last successful `/models` response, so listing models, reading
+    /// context windows and filling effort metadata share one request.
+    models_cache: tokio::sync::Mutex<Option<(Instant, Value)>>,
 }
+
+/// How long a `/models` response is reused. Model metadata changes rarely; a
+/// user can switch provider or restart to force a fresh response.
+const MODELS_TTL: Duration = Duration::from_secs(300);
 
 impl OpenCodeProvider {
     pub fn new(api_key: Option<String>) -> Self {
@@ -46,6 +54,7 @@ impl OpenCodeProvider {
             base_url: base_url.into(),
             api_key,
             http_log: HttpErrorLog::default(),
+            models_cache: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -111,6 +120,20 @@ impl OpenCodeProvider {
     }
 
     async fn models_value(&self) -> Result<Value> {
+        {
+            let cache = self.models_cache.lock().await;
+            if let Some((at, value)) = cache.as_ref()
+                && at.elapsed() < MODELS_TTL
+            {
+                return Ok(value.clone());
+            }
+        }
+        let value = self.fetch_models().await?;
+        *self.models_cache.lock().await = Some((Instant::now(), value.clone()));
+        Ok(value)
+    }
+
+    async fn fetch_models(&self) -> Result<Value> {
         let path = "/models";
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let mut request = self
@@ -159,15 +182,15 @@ impl Provider for OpenCodeProvider {
 
     async fn list_models(&self) -> Result<Vec<String>> {
         let value = self.models_value().await?;
-        let mut models = Vec::new();
-        if let Some(data) = value.get("data").and_then(|value| value.as_array()) {
-            for entry in data {
-                if let Some(id) = entry.get("id").and_then(|value| value.as_str()) {
-                    models.push(format!("{PROVIDER_ID}/{id}"));
-                }
-            }
-        }
-        Ok(models)
+        Ok(model_choices_from_value(&value)
+            .into_iter()
+            .map(|choice| choice.id)
+            .collect())
+    }
+
+    async fn model_choices(&self) -> Result<Vec<ModelChoice>> {
+        let value = self.models_value().await?;
+        Ok(model_choices_from_value(&value))
     }
 
     async fn context_window(&self, model: &str) -> Option<u64> {
@@ -185,24 +208,7 @@ impl Provider for OpenCodeProvider {
             .model
             .strip_prefix(&format!("{PROVIDER_ID}/"))
             .unwrap_or(&request.model);
-        let mut body = json!({
-            "model": model,
-            "stream": true,
-            "messages": openai_messages(&request.messages),
-            "parallel_tool_calls": true,
-        });
-        if !request.tools.is_empty() {
-            body["tools"] = Value::Array(request.tools.clone());
-        } else {
-            body.as_object_mut()
-                .map(|object| object.remove("parallel_tool_calls"));
-        }
-        if let Some(temperature) = request.temperature {
-            body["temperature"] = json!(temperature);
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_tokens"] = json!(max_tokens);
-        }
+        let body = chat_body(&request, model);
 
         let path = "/chat/completions";
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
@@ -267,6 +273,91 @@ impl Provider for OpenCodeProvider {
         }
         Ok(state.finish())
     }
+}
+
+/// The OpenAI-compatible chat body. Kept pure so a test can assert the wire
+/// fields without a server; `reasoning_effort` is present only when the caller
+/// resolved an advertised level for this model.
+pub fn chat_body(request: &ProviderRequest, model: &str) -> Value {
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "messages": openai_messages(&request.messages),
+        "parallel_tool_calls": true,
+    });
+    if !request.tools.is_empty() {
+        body["tools"] = Value::Array(request.tools.clone());
+    } else {
+        body.as_object_mut()
+            .map(|object| object.remove("parallel_tool_calls"));
+    }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(max_tokens) = request.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .filter(|effort| !effort.is_empty())
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
+    body
+}
+
+/// Parse the model list, including reasoning-effort metadata.
+///
+/// The provider advertises `capabilities.reasoning.effort` as an array of
+/// level names and sometimes `capabilities.reasoning.default` as
+/// `{"type": "effort", "value": "high"}`. A model with
+/// `reasoning.supported: false` or without an effort array offers no effort
+/// selection, so no level is ever sent for it.
+pub fn model_choices_from_value(value: &Value) -> Vec<ModelChoice> {
+    let Some(data) = value.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    data.iter()
+        .filter_map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str)?;
+            let reasoning = entry
+                .get("capabilities")
+                .and_then(|value| value.get("reasoning"));
+            let supported = reasoning
+                .and_then(|value| value.get("supported"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let efforts = if supported {
+                reasoning
+                    .and_then(|value| value.get("effort"))
+                    .and_then(Value::as_array)
+                    .map(|levels| {
+                        levels
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let default_effort = reasoning
+                .and_then(|value| value.get("default"))
+                .filter(|value| value.get("type").and_then(Value::as_str) == Some("effort"))
+                .and_then(|value| value.get("value"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(ModelChoice {
+                id: format!("{PROVIDER_ID}/{id}"),
+                current: false,
+                efforts,
+                default_effort,
+                effort: None,
+            })
+        })
+        .collect()
 }
 
 /// Read `limit.context` for a model from a `/models` response. The model may
@@ -806,6 +897,75 @@ mod tests {
         );
         assert_eq!(context_limit(&value, "missing"), None);
         assert_eq!(context_limit(&json!({"data": []}), "x"), None);
+    }
+
+    #[test]
+    fn model_choices_parse_effort_metadata() {
+        let value = json!({
+            "data": [
+                {
+                    "id": "claude-haiku-5-5",
+                    "capabilities": {
+                        "reasoning": {
+                            "supported": true,
+                            "effort": ["low", "high", "max"],
+                            "default": {"type": "effort", "value": "high"}
+                        }
+                    }
+                },
+                {
+                    "id": "glm-5.3",
+                    "capabilities": {"reasoning": {"supported": true, "effort": ["none", "high"]}}
+                },
+                {
+                    "id": "no-reasoning"
+                },
+                {
+                    "id": "not-supported",
+                    "capabilities": {
+                        "reasoning": {
+                            "supported": false,
+                            "effort": ["low", "high"],
+                            "default": {"type": "effort", "value": "high"}
+                        }
+                    }
+                }
+            ]
+        });
+        let choices = model_choices_from_value(&value);
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices[0].id, "opencode-go/claude-haiku-5-5");
+        assert_eq!(choices[0].efforts, vec!["low", "high", "max"]);
+        assert_eq!(choices[0].default_effort.as_deref(), Some("high"));
+        assert_eq!(choices[1].efforts, vec!["none", "high"]);
+        assert_eq!(choices[1].default_effort, None);
+        assert!(choices[2].efforts.is_empty());
+        assert!(choices[3].efforts.is_empty());
+        assert_eq!(choices[3].default_effort.as_deref(), Some("high"));
+        assert_eq!(
+            intron_core::selection::default_effort(
+                &choices[0].efforts,
+                choices[0].default_effort.as_deref()
+            )
+            .as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn chat_body_carries_reasoning_effort_only_when_set() {
+        let mut request =
+            ProviderRequest::new(format!("{PROVIDER_ID}/test-model"), "session-1", Vec::new());
+        let body = chat_body(&request, "test-model");
+        assert!(body.get("reasoning_effort").is_none());
+
+        request.effort = Some("high".to_string());
+        let body = chat_body(&request, "test-model");
+        assert_eq!(body["reasoning_effort"], "high");
+
+        request.effort = Some(String::new());
+        let body = chat_body(&request, "test-model");
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]
