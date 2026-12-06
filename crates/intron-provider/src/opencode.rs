@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -10,31 +12,88 @@ use intron_core::provider::{Provider, ProviderEvent, ProviderRequest};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::http_log::{self, HttpErrorLog, HttpErrorRecord, HttpRequestInfo};
+
 pub const DEFAULT_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 pub const PROVIDER_ID: &str = "opencode-go";
+
+/// Reserved for the retry loop. An HTTP failure is attempt 0 until retries
+/// exist.
+const HTTP_ATTEMPT: u32 = 0;
 
 pub struct OpenCodeProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: Option<String>,
+    http_log: HttpErrorLog,
 }
 
 impl OpenCodeProvider {
     pub fn new(api_key: Option<String>) -> Self {
         let base_url = std::env::var("INTRON_OPENCODE_BASE_URL")
             .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
+        Self::with_base_url(api_key, base_url)
+    }
+
+    /// Build against an explicit base URL. Tests use this instead of mutating
+    /// the process environment, which races with parallel tests.
+    pub fn with_base_url(api_key: Option<String>, base_url: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::builder()
                 .user_agent(config::user_agent())
                 .build()
                 .expect("reqwest client"),
-            base_url,
+            base_url: base_url.into(),
             api_key,
+            http_log: HttpErrorLog::default(),
         }
+    }
+
+    /// Replace the HTTP error log sink. Tests point it at a temporary path.
+    pub fn with_http_log(mut self, http_log: HttpErrorLog) -> Self {
+        self.http_log = http_log;
+        self
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn request_info(&self, path: &str, method: &str, model: Option<&str>) -> HttpRequestInfo {
+        HttpRequestInfo {
+            provider: PROVIDER_ID.to_string(),
+            base_url: self.base_url.trim_end_matches('/').to_string(),
+            path: path.to_string(),
+            method: method.to_string(),
+            model: model.map(str::to_string),
+            attempt: HTTP_ATTEMPT,
+        }
+    }
+
+    fn log_response(
+        &self,
+        info: &HttpRequestInfo,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: &str,
+        elapsed: Duration,
+    ) -> Option<PathBuf> {
+        let record = HttpErrorRecord::response(
+            info,
+            status,
+            headers,
+            body,
+            Some(elapsed),
+            self.api_key.as_deref(),
+        );
+        self.http_log.record(&record)
+    }
+
+    fn transport_error(&self, info: &HttpRequestInfo, error: &str, elapsed: Duration) -> Error {
+        let record =
+            HttpErrorRecord::transport(info, error, Some(elapsed), self.api_key.as_deref());
+        let logged = self.http_log.record(&record);
+        Error::message(format!("{error}{}", log_suffix(logged)))
     }
 
     /// Validate a key with an authenticated `GET /models`. A non-200 response
@@ -52,7 +111,8 @@ impl OpenCodeProvider {
     }
 
     async fn models_value(&self) -> Result<Value> {
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let path = "/models";
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let mut request = self
             .client
             .get(url)
@@ -61,16 +121,33 @@ impl OpenCodeProvider {
         if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
-        let response = request.send().await.map_err(http_error)?;
+        let info = self.request_info(path, "GET", None);
+        let started = Instant::now();
+        let response = request.send().await.map_err(|error| {
+            self.transport_error(
+                &info,
+                &format!("request failed: {error}"),
+                started.elapsed(),
+            )
+        })?;
         if !response.status().is_success() {
             let status = response.status();
+            let headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
+            let logged = self.log_response(&info, status, &headers, &body, started.elapsed());
             return Err(Error::message(format!(
-                "HTTP {status} from {} /models: {body}",
-                self.base_url.trim_end_matches('/')
+                "HTTP {status} from {} {path}: {body}{}",
+                self.base_url.trim_end_matches('/'),
+                log_suffix(logged)
             )));
         }
-        response.json().await.map_err(http_error)
+        response.json().await.map_err(|error| {
+            self.transport_error(
+                &info,
+                &format!("could not decode the response: {error}"),
+                started.elapsed(),
+            )
+        })
     }
 }
 
@@ -127,7 +204,10 @@ impl Provider for OpenCodeProvider {
             body["max_tokens"] = json!(max_tokens);
         }
 
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let path = "/chat/completions";
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let info = self.request_info(path, "POST", Some(model));
+        let started = Instant::now();
         let response = self
             .client
             .post(url)
@@ -137,12 +217,23 @@ impl Provider for OpenCodeProvider {
             .json(&body)
             .send()
             .await
-            .map_err(http_error)?;
+            .map_err(|error| {
+                self.transport_error(
+                    &info,
+                    &format!("request failed: {error}"),
+                    started.elapsed(),
+                )
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
+            let headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
-            let message = format!("HTTP {status} from the provider: {body}");
+            let logged = self.log_response(&info, status, &headers, &body, started.elapsed());
+            let message = format!(
+                "HTTP {status} from the provider: {body}{}",
+                log_suffix(logged)
+            );
             let _ = tx.send(ProviderEvent::Error {
                 message: message.clone(),
             });
@@ -161,7 +252,9 @@ impl Provider for OpenCodeProvider {
                 state.stop_reason = StopReason::Aborted;
                 break;
             }
-            let chunk = chunk.map_err(http_error)?;
+            let chunk = chunk.map_err(|error| {
+                self.transport_error(&info, &format!("stream failed: {error}"), started.elapsed())
+            })?;
             for frame in sse.push(&chunk) {
                 if frame == "[DONE]" {
                     continue;
@@ -192,8 +285,10 @@ fn context_limit(value: &Value, model: &str) -> Option<u64> {
         .as_u64()
 }
 
-fn http_error(error: reqwest::Error) -> Error {
-    Error::message(format!("request failed: {error}"))
+fn log_suffix(logged: Option<PathBuf>) -> String {
+    logged
+        .map(|path| format!(" (logged to {})", http_log::display_path(&path)))
+        .unwrap_or_default()
 }
 
 fn error_message(message: String, model: &str) -> Message {
@@ -535,22 +630,26 @@ mod tests {
 
     #[tokio::test]
     async fn validate_key_uses_an_authenticated_models_request() {
+        let dir = tempfile::tempdir().expect("temporary log directory");
+        let log_path = dir.path().join(http_log::FILE_NAME);
+
         let (base_url, server) = models_server(
             "200 OK",
             r#"{"data":[{"id":"glm-5.3"}]}"#,
             "Authorization: Bearer sk-good",
         )
         .await;
-        // This integration-style test is the only one that touches the base URL.
-        unsafe {
-            std::env::set_var("INTRON_OPENCODE_BASE_URL", &base_url);
-        }
-        let provider = OpenCodeProvider::new(Some("sk-good".to_string()));
+        let provider = OpenCodeProvider::with_base_url(Some("sk-good".to_string()), base_url)
+            .with_http_log(HttpErrorLog::new(&log_path));
         provider
             .validate_key()
             .await
             .expect("200 validates the key");
         server.await.expect("server finished");
+        assert!(
+            !log_path.exists(),
+            "a successful request must not create the error log"
+        );
 
         let (base_url, server) = models_server(
             "401 Unauthorized",
@@ -558,17 +657,127 @@ mod tests {
             "Authorization: Bearer sk-bad",
         )
         .await;
-        unsafe {
-            std::env::set_var("INTRON_OPENCODE_BASE_URL", &base_url);
-        }
-        let provider = OpenCodeProvider::new(Some("sk-bad".to_string()));
+        let provider = OpenCodeProvider::with_base_url(Some("sk-bad".to_string()), base_url)
+            .with_http_log(HttpErrorLog::new(&log_path));
         let error = provider
             .validate_key()
             .await
             .expect_err("401 rejects the key");
         assert!(error.to_string().contains("401"), "{error}");
         assert!(error.to_string().contains("bad key"), "{error}");
+        assert!(error.to_string().contains("logged to"), "{error}");
         server.await.expect("server finished");
+
+        let text = std::fs::read_to_string(&log_path).expect("the 401 is logged");
+        assert!(!text.contains("sk-bad"), "the API key leaked: {text}");
+        let line = text.lines().next().expect("one JSONL line");
+        let record: Value = serde_json::from_str(line).expect("valid JSONL");
+        assert_eq!(record["status"], 401);
+        assert_eq!(record["path"], "/models");
+        assert_eq!(record["method"], "GET");
+        assert!(
+            record["body_excerpt"]
+                .as_str()
+                .is_some_and(|body| body.contains("bad key"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_429_is_logged_with_rate_limit_headers_and_body() {
+        use std::io::{Read, Write};
+
+        const SECRET: &str = "sk-test-secret";
+        let dir = tempfile::tempdir().expect("temporary log directory");
+        let log_path = dir.path().join(http_log::FILE_NAME);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a 429 server");
+        let address = listener.local_addr().expect("server address");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept one request");
+            let mut buffer = [0u8; 8192];
+            let read = socket.read(&mut buffer).expect("read request");
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            assert!(
+                request.starts_with("POST /chat/completions "),
+                "unexpected request: {request}"
+            );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {SECRET}")),
+                "missing authorization: {request}"
+            );
+            let body = r#"{"error":"rate limited","retry_after":42}"#;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n\
+                 Content-Type: application/json\r\n\
+                 Retry-After: 42\r\n\
+                 x-ratelimit-remaining: 0\r\n\
+                 x-ratelimit-limit-requests: 100\r\n\
+                 x-request-id: req-abc123\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+
+        let provider =
+            OpenCodeProvider::with_base_url(Some(SECRET.to_string()), format!("http://{address}"))
+                .with_http_log(HttpErrorLog::new(&log_path));
+        let request =
+            ProviderRequest::new(format!("{PROVIDER_ID}/test-model"), "session-1", Vec::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let message = provider
+            .stream(request, tx)
+            .await
+            .expect("a 429 becomes a synthetic error message");
+        let event = rx.recv().await.expect("an error event");
+        assert!(
+            matches!(event, ProviderEvent::Error { .. }),
+            "unexpected event: {event:?}"
+        );
+        server.join().expect("server thread finished");
+
+        let text = message
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("the synthetic message has text");
+        assert!(text.contains("HTTP 429"), "{text}");
+        assert!(text.contains("logged to"), "{text}");
+        assert!(!text.contains(SECRET), "the API key leaked: {text}");
+
+        let log = std::fs::read_to_string(&log_path).expect("the 429 is logged");
+        assert!(!log.contains(SECRET), "the API key leaked: {log}");
+        let line = log.lines().next().expect("one JSONL line");
+        let record: Value = serde_json::from_str(line).expect("valid JSONL");
+        assert_eq!(record["status"], 429);
+        assert_eq!(record["reason"], "Too Many Requests");
+        assert_eq!(record["provider"], PROVIDER_ID);
+        assert_eq!(record["path"], "/chat/completions");
+        assert_eq!(record["method"], "POST");
+        assert_eq!(record["model"], "test-model");
+        assert_eq!(record["request_id"], "req-abc123");
+        assert_eq!(record["retry_after"], "42");
+        assert_eq!(record["headers"]["retry-after"], "42");
+        assert_eq!(record["headers"]["x-ratelimit-remaining"], "0");
+        assert_eq!(record["rate_limit_headers"]["x-ratelimit-remaining"], "0");
+        assert_eq!(
+            record["rate_limit_headers"]["x-ratelimit-limit-requests"],
+            "100"
+        );
+        assert!(
+            record["body_excerpt"]
+                .as_str()
+                .is_some_and(|body| body.contains("rate limited"))
+        );
+        assert_eq!(record["attempt"], 0);
+        assert!(record["elapsed_ms"].as_u64().is_some());
     }
 
     #[test]
