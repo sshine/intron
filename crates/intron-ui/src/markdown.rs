@@ -1128,6 +1128,20 @@ mod tests {
     }
 
     #[test]
+    fn a_short_table_shrinks_to_its_content_width() {
+        // The table must not stretch to the pane: an OpenCode-style empty gap
+        // between short columns is exactly what this pins against.
+        let lines = render(
+            "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            80,
+            TableBorderStyle::Light,
+        );
+        for line in &lines {
+            assert_eq!(line.width(), 9, "{lines:?}");
+        }
+    }
+
+    #[test]
     fn a_tall_cell_pads_the_short_cells_and_keeps_the_borders_aligned() {
         let text = "| A | B | C |\n| --- | --- | --- |\n| alpha beta gamma delta | x | y |";
         let lines = render(text, 26, TableBorderStyle::Light);
