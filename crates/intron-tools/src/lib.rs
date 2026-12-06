@@ -13,6 +13,10 @@ use intron_core::skill::SkillSet;
 use intron_core::tool::{ToolContext, ToolExecutor, ToolRegistry, ToolResult, ToolSpec};
 
 const MAX_BASH_BYTES: usize = 65_536;
+/// Per-stream capture ceiling. The pipes must be drained while the child runs;
+/// reading only after `wait` deadlocks a command that fills a pipe buffer.
+/// Capturing at most this much keeps a chatty command from eating all memory.
+const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
 
 pub struct ReadTool;
 pub struct WriteTool;
@@ -250,11 +254,19 @@ impl ToolExecutor for BashTool {
             Ok(child) => child,
             Err(error) => return ToolResult::error(format!("bash: {error}")),
         };
+        // Drain both pipes while the child runs. Waiting first would deadlock
+        // as soon as the command writes more than a pipe buffer: the child
+        // blocks writing, so it never exits, so `wait` never returns.
+        let stdout_task = tokio::spawn(read_capped(child.stdout.take()));
+        let stderr_task = tokio::spawn(read_capped(child.stderr.take()));
+
         let status = tokio::select! {
             status = child.wait() => status,
             _ = wait_for_abort(ctx) => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
                 return ToolResult::error("[aborted]");
             }
         };
@@ -262,15 +274,8 @@ impl ToolExecutor for BashTool {
             Ok(status) => status,
             Err(error) => return ToolResult::error(format!("bash: {error}")),
         };
-        let mut output = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            use tokio::io::AsyncReadExt;
-            let _ = stdout.read_to_end(&mut output).await;
-        }
-        if let Some(mut stderr) = child.stderr.take() {
-            use tokio::io::AsyncReadExt;
-            let _ = stderr.read_to_end(&mut output).await;
-        }
+        let mut output = stdout_task.await.unwrap_or_default();
+        output.extend(stderr_task.await.unwrap_or_default());
         let text = cap_output(&String::from_utf8_lossy(&output));
         let mut result = ToolResult::text(text);
         if !status.success() {
@@ -291,6 +296,21 @@ async fn wait_for_abort(ctx: &ToolContext) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+/// Read one child pipe to the capture ceiling. Both pipes are drained
+/// concurrently with `wait`, so the child never blocks on a full pipe buffer.
+async fn read_capped<R>(pipe: Option<R>) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let Some(pipe) = pipe else {
+        return Vec::new();
+    };
+    let mut buffer = Vec::new();
+    let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buffer).await;
+    buffer
 }
 
 fn cap_output(text: &str) -> String {
@@ -443,4 +463,37 @@ pub fn register_defaults(registry: &ToolRegistry, cwd: &Path) -> SkillTools {
 
 pub fn project_root_from(cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command whose output exceeds the OS pipe buffer must not deadlock.
+    /// Before the pipes were drained alongside `wait`, this hung until the
+    /// agent's tool timeout.
+    #[tokio::test]
+    async fn bash_drains_output_larger_than_a_pipe_buffer() {
+        let ctx = ToolContext::new(std::env::temp_dir(), "test");
+        let tool = BashTool;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tool.execute(
+                &ctx,
+                "call",
+                json!({"command": "head -c 262144 /dev/zero | tr '\\0' 'x'"}),
+            ),
+        )
+        .await
+        .expect("a large pipe must not deadlock the tool");
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.starts_with("xxxx"),
+            "missing captured output"
+        );
+        assert!(
+            result.content.contains("output truncated"),
+            "the capture should still be capped"
+        );
+    }
 }
