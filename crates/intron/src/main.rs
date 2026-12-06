@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use intron_core::agent::RunEndReason;
 use intron_core::auth::{AuthStore, mask_key};
 use intron_core::config;
 use intron_core::provider::Provider;
+use intron_core::secrets::{resolve_secret, set_secret};
 use intron_core::selection::{ModelSelection, canonical_provider};
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
@@ -121,6 +122,16 @@ enum AuthCommand {
         provider: String,
     },
     Import,
+    /// Store an API key in the system keyring through SecretSpec.
+    SetSecret {
+        /// Secret name, e.g. tavily or TAVILY_API_KEY.
+        name: String,
+    },
+    /// Check whether a secret resolves from the environment or the keyring.
+    SecretStatus {
+        /// Secret name, e.g. tavily or TAVILY_API_KEY.
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -396,6 +407,75 @@ async fn run_auth(command: AuthCommand, _cli: &Cli) -> intron_core::Result<()> {
             println!("imported {count} API key(s) from OpenCode");
             Ok(())
         }
+        AuthCommand::SetSecret { name } => {
+            let name = normalized_secret_name(&name)?;
+            eprint!("value for {name} (read from stdin): ");
+            let _ = std::io::stderr().flush();
+            let mut value = String::new();
+            std::io::stdin().read_to_string(&mut value)?;
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(intron_core::Error::message(format!(
+                    "empty value for {name}"
+                )));
+            }
+            set_secret(&name, value)?;
+            println!("stored {name} in the system keyring");
+            Ok(())
+        }
+        AuthCommand::SecretStatus { name } => {
+            let name = normalized_secret_name(&name)?;
+            match resolve_secret(&name)? {
+                Some(_) => println!("found {name}"),
+                None => {
+                    println!("missing {name}");
+                    println!("next: intron auth set-secret {}", secret_hint_name(&name));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Map a friendly name to the name SecretSpec declares.
+///
+/// `tavily` and `tavily-api-key` both mean `TAVILY_API_KEY`; anything else is
+/// uppercased with runs of punctuation collapsed to one underscore.
+fn normalized_secret_name(name: &str) -> intron_core::Result<String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    let key = match normalized.as_str() {
+        "tavily" | "tavily-api-key" => "TAVILY_API_KEY".to_string(),
+        _ => {
+            let mut key = String::new();
+            let mut underscore = false;
+            for character in normalized.chars() {
+                if character.is_ascii_alphanumeric() {
+                    key.push(character.to_ascii_uppercase());
+                    underscore = false;
+                } else if !underscore && !key.is_empty() {
+                    key.push('_');
+                    underscore = true;
+                }
+            }
+            while key.ends_with('_') {
+                key.pop();
+            }
+            key
+        }
+    };
+    if key.is_empty() {
+        return Err(intron_core::Error::message(
+            "empty secret name; try `tavily` or `TAVILY_API_KEY`",
+        ));
+    }
+    Ok(key)
+}
+
+/// A short name that `set-secret` maps back to the same declaration.
+fn secret_hint_name(key: &str) -> String {
+    match key {
+        "TAVILY_API_KEY" => "tavily".to_string(),
+        _ => key.to_ascii_lowercase(),
     }
 }
 
@@ -565,4 +645,36 @@ async fn run_supervise(session: Option<String>, cli: &Cli) -> intron_core::Resul
         options.base_args.push(script.display().to_string());
     }
     intron_supervisor::supervise(options).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_secret_names_map_to_the_manifest_declaration() {
+        for input in [
+            "tavily",
+            "Tavily",
+            "TAVILY",
+            "tavily-api-key",
+            "TAVILY_API_KEY",
+        ] {
+            assert_eq!(
+                normalized_secret_name(input).expect("name"),
+                "TAVILY_API_KEY",
+                "{input}"
+            );
+        }
+        assert_eq!(
+            normalized_secret_name("my custom key").expect("name"),
+            "MY_CUSTOM_KEY"
+        );
+        assert_eq!(
+            normalized_secret_name("--weird--name--").expect("name"),
+            "WEIRD_NAME"
+        );
+        assert!(normalized_secret_name("  ").is_err());
+        assert_eq!(secret_hint_name("TAVILY_API_KEY"), "tavily");
+    }
 }
