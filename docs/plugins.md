@@ -85,6 +85,10 @@ shows its output or reasoning. This is the same component the OpenCode plugins
 imitate by hand. Plugins observe the same `message-update`, `tool-start` and
 `tool-end` events that feed it.
 
+The activity spans every tool-only turn until new assistant prose arrives. That
+keeps a long tool loop as one summary instead of a stack of `+ 1 command`
+lines; new prose closes the phase and starts the next summary below it.
+
 ## Events
 
 The event names and payloads mirror OpenCode's session events where the

@@ -72,6 +72,10 @@ editing a dispatcher.
   `TurnActivity`, stored beside a placeholder block in the `MessageList`. Do
   not push a `ToolCall` block per tool; the placeholder keeps the activity in
   the transcript's order and the custom `Transcript` renderer draws it.
+- An activity spans every tool-only turn until new prose arrives. New prose
+  closes the phase and opens a fresh summary below it; do not reset the
+  activity on `TurnStart`, or a long tool loop becomes one `+ 1 command` block
+  per turn. Empty assistant blocks from tool-only turns are skipped.
 - Keyboard enhancement flags are required for Shift+Enter; bracketed paste is
   required for the paste branch to exist at all.
 - Only whole-buffer/line kills mirror to the OS clipboard. Word deletion must

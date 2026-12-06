@@ -69,10 +69,16 @@ pub struct App {
     activities: RefCell<HashMap<usize, TurnActivity>>,
     /// Where each activity was last drawn, for click handling.
     activity_areas: RefCell<HashMap<usize, Rect>>,
-    /// The activity block for the current assistant turn.
+    /// The activity block for the current phase (prose segment). It survives
+    /// tool-only turns so a long tool loop reads as one summary.
     current_activity: Option<usize>,
-    /// The thought item in the current turn, while reasoning streams.
-    thought_item: Option<(usize, usize)>,
+    /// The turn that created `current_activity`.
+    activity_turn: Option<u32>,
+    /// The turn currently being streamed.
+    current_turn: u32,
+    /// Whether the current turn has produced assistant prose. New prose closes
+    /// the previous phase's activity.
+    turn_prose: bool,
     thought_text: String,
     /// tool call id -> (activity block, item index).
     tool_items: HashMap<String, (usize, usize)>,
@@ -168,7 +174,9 @@ impl App {
             activities: RefCell::new(HashMap::new()),
             activity_areas: RefCell::new(HashMap::new()),
             current_activity: None,
-            thought_item: None,
+            activity_turn: None,
+            current_turn: 0,
+            turn_prose: false,
             thought_text: String::new(),
             tool_items: HashMap::new(),
             scheme_status: Vec::new(),
@@ -1196,7 +1204,9 @@ impl App {
                 self.activities.borrow_mut().clear();
                 self.activity_areas.borrow_mut().clear();
                 self.current_activity = None;
-                self.thought_item = None;
+                self.activity_turn = None;
+                self.current_turn = 0;
+                self.turn_prose = false;
                 self.thought_text.clear();
                 self.tool_items.clear();
                 self.assistant_index = None;
@@ -1316,13 +1326,17 @@ impl App {
                 self.spinner_started = std::time::Instant::now();
                 self.activity = "thinking".to_string();
             }
-            AgentEvent::TurnStart { .. } => {
+            AgentEvent::TurnStart { turn } => {
+                self.current_turn = turn;
+                self.turn_prose = false;
                 self.activity = "thinking".to_string();
                 self.assistant_index = None;
                 self.assistant_text.clear();
-                // A new assistant turn gets its own activity summary.
-                self.current_activity = None;
-                self.thought_item = None;
+                self.assistant_dirty = false;
+                // Reserve the prose block now, before any activity is pushed, so
+                // prose always renders above the summary of the phase. A
+                // tool-only turn leaves it empty, and the transcript skips it.
+                self.start_assistant();
                 self.thought_text.clear();
             }
             AgentEvent::MessageStart { .. } => {}
@@ -1342,7 +1356,7 @@ impl App {
                     // Providers usually stream reasoning deltas, but a
                     // message-end alone still carries the thinking. Do not lose
                     // it from the turn summary.
-                    if self.thought_item.is_none()
+                    if self.thought_text.trim().is_empty()
                         && let Some(thinking) = message.content.iter().find_map(|block| match block
                         {
                             intron_core::message::ContentBlock::Thinking { thinking } => {
@@ -1350,17 +1364,8 @@ impl App {
                             }
                             _ => None,
                         })
-                        && !thinking.trim().is_empty()
                     {
-                        let block = self.ensure_activity();
-                        let details = clip_details(&thinking);
-                        let title = thought_title(&thinking);
-                        self.push_activity_item(
-                            block,
-                            ActivityItem::new(ActivityKind::Thought, title)
-                                .with_details(details)
-                                .with_status(ActivityStatus::Done),
-                        );
+                        self.thought_text = thinking;
                     }
                     self.finish_thought();
                     if let Some(usage) = message.usage {
@@ -1439,6 +1444,7 @@ impl App {
                 };
                 self.finish_activity(status);
                 self.current_activity = None;
+                self.activity_turn = None;
                 self.activity = format!("{reason} after {turns} turn(s)");
                 if reason != "done" {
                     self.note(format!("run ended: {reason}"));
@@ -1453,17 +1459,20 @@ impl App {
                 self.busy = false;
                 self.finish_activity(ActivityStatus::Error);
                 self.current_activity = None;
+                self.activity_turn = None;
                 self.note(format!("{message} ({turns}/{max_turns}); {hint}"));
             }
             AgentEvent::AgentEnd => {
                 self.busy = false;
                 self.finish_activity(ActivityStatus::Done);
                 self.current_activity = None;
+                self.activity_turn = None;
             }
             AgentEvent::Error { message } => {
                 self.busy = false;
                 self.finish_activity(ActivityStatus::Error);
                 self.current_activity = None;
+                self.activity_turn = None;
                 self.note(format!("error: {message}"));
             }
         }
@@ -1472,6 +1481,17 @@ impl App {
     fn on_update(&mut self, update: MessageUpdate) {
         match update {
             MessageUpdate::Delta { text } => {
+                if !self.turn_prose {
+                    self.turn_prose = true;
+                    // New prose starts a new phase. Tool-only turns since the
+                    // last prose keep appending to the previous summary; once
+                    // prose arrives, the next thought or tool is a new block
+                    // below it. An activity created earlier in this same turn
+                    // stays, because the prose block is already above it.
+                    if self.activity_turn != Some(self.current_turn) {
+                        self.current_activity = None;
+                    }
+                }
                 if self.assistant_index.is_none() {
                     self.start_assistant();
                 }
@@ -1482,16 +1502,9 @@ impl App {
                 self.follow_if_following();
             }
             MessageUpdate::ThinkingDelta { text } => {
-                if self.thought_item.is_none() {
-                    let block = self.ensure_activity();
-                    let item = self.push_activity_item(
-                        block,
-                        ActivityItem::new(ActivityKind::Thought, "Thinking")
-                            .with_status(ActivityStatus::Running),
-                    );
-                    self.thought_item = Some((block, item));
-                    self.thought_text.clear();
-                }
+                // Defer the item until message end: then we know whether this
+                // turn introduced prose, and can attach the thought to the
+                // summary that follows that prose instead of the one before it.
                 if self.thought_text.len() < ACTIVITY_DETAILS_BYTES {
                     let room = ACTIVITY_DETAILS_BYTES.saturating_sub(self.thought_text.len());
                     self.thought_text.extend(text.chars().take(room));
@@ -1540,11 +1553,9 @@ impl App {
         if let Some(index) = self.current_activity {
             return index;
         }
-        if self.assistant_index.is_none() {
-            self.start_assistant();
-        }
         let index = self.push_activity();
         self.current_activity = Some(index);
+        self.activity_turn = Some(self.current_turn);
         index
     }
 
@@ -1588,22 +1599,31 @@ impl App {
                 activity.set_items(items);
             }
         }
-        self.thought_item = None;
         self.thought_text.clear();
     }
 
-    /// Fold the streamed reasoning into the thought item that represents it.
+    /// Attach this message's streamed reasoning to the right phase.
+    ///
+    /// A turn that introduced prose starts a new phase, so its thought belongs
+    /// to the summary below that prose. A tool-only turn keeps the previous
+    /// summary and adds its thought there.
     fn finish_thought(&mut self) {
-        let Some((block, item)) = self.thought_item.take() else {
-            return;
-        };
         let details = std::mem::take(&mut self.thought_text);
+        if details.trim().is_empty() {
+            return;
+        }
+        if self.turn_prose && self.activity_turn != Some(self.current_turn) {
+            self.current_activity = None;
+        }
+        let block = self.ensure_activity();
         let title = thought_title(&details);
-        self.update_activity_item(block, item, |item| {
-            item.title = title;
-            item.details = details;
-            item.status = ActivityStatus::Done;
-        });
+        let details = clip_details(&details);
+        self.push_activity_item(
+            block,
+            ActivityItem::new(ActivityKind::Thought, title)
+                .with_details(details)
+                .with_status(ActivityStatus::Done),
+        );
     }
 
     fn start_assistant(&mut self) {

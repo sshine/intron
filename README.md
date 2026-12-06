@@ -14,6 +14,12 @@ dialect here is R6RS as implemented by scheme-rs.
 
 ![tool call](docs/screenshot-tool-call.png)
 
+Thoughts and tool calls are grouped per prose phase: a tool loop that spans
+several model turns stays one `+ N commands, N thoughts` line until new prose
+arrives. Click it to expand the turn.
+
+![turn activity](docs/screenshot-turn-activity.png)
+
 ## Run it
 
 ```sh

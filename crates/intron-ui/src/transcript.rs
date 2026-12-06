@@ -69,6 +69,9 @@ impl<'a> Transcript<'a> {
         let text_width = width.max(1);
         match block {
             ContentBlock::Message { role, content } => {
+                if *role != Role::User && text_is_empty(content) {
+                    return 0;
+                }
                 let width = if *role == Role::User {
                     width.saturating_sub(PANEL_INSET)
                 } else {
@@ -95,6 +98,9 @@ impl<'a> Transcript<'a> {
         for (index, block) in self.messages.blocks().iter().enumerate() {
             let height = self.block_height(index, block, width);
             cache.insert((index, width), height);
+            if height == 0 {
+                continue;
+            }
             total = total.saturating_add(height);
             total = total.saturating_add(BLOCK_GAP);
         }
@@ -109,6 +115,13 @@ impl<'a> Transcript<'a> {
         self.cache.borrow_mut().insert((index, width), height);
         height
     }
+}
+
+fn text_is_empty(content: &Text) -> bool {
+    content
+        .lines
+        .iter()
+        .all(|line| line.spans.iter().all(|span| span.content.is_empty()))
 }
 
 fn text_height(content: &Text, width: u16) -> u16 {
@@ -144,6 +157,9 @@ impl Scrollable for Transcript<'_> {
         let mut y = 0u16;
         for (index, block) in self.messages.blocks().iter().enumerate() {
             let height = self.cached_height(index, block, area.width);
+            if height == 0 {
+                continue;
+            }
             let block_top = y;
             let block_bottom = y.saturating_add(height);
             y = block_bottom.saturating_add(BLOCK_GAP);
