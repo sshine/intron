@@ -351,6 +351,14 @@ impl HostState {
             .unwrap_or_default()
     }
 
+    /// Queue a note for the transcript. A dynamic boundary uses this when a
+    /// repair must be visible to the user, not only to the log.
+    pub fn push_note(&self, note: impl Into<String>) {
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.push(note.into());
+        }
+    }
+
     /// Scheme output is captured instead of written to stdout.
     /// `SchemeRuntime::eval_captured` brackets each REPL eval with
     /// `begin_output_capture` and `finish_output_capture` so the text lands in

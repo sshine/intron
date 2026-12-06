@@ -1680,8 +1680,12 @@ impl App {
                 self.activity = "aborting".to_string();
             }
             "tools" => {
-                let names = self.worker.tools().names().join(", ");
-                self.note(format!("tools: {names}"));
+                let tools = self.worker.tools();
+                let mut lines = vec![format!("tools: {}", tools.names().join(", "))];
+                for (name, problem) in tools.invalid_tools() {
+                    lines.push(format!("!! {name}: invalid schema at {problem}"));
+                }
+                self.note(lines.join("\n"));
             }
             "skills" => {
                 let skills = self.worker.skills();

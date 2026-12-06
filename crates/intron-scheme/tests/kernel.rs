@@ -66,7 +66,8 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     assert_eq!(result.content, "ok");
 
     // A Scheme empty list in `(properties)` becomes JSON null. ToolSpec must
-    // normalize it to `{}`, or strict providers reject the whole tool list.
+    // normalize it to `{}`, or strict providers reject the whole tool list. The
+    // repair is reported with the tool name and path, not hidden.
     kernel
         .eval(
             r#"(define-tool "git"
@@ -79,6 +80,31 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     let git = tools.get("git").expect("git tool");
     assert_eq!(git.spec().parameters["properties"], serde_json::json!({}));
     assert_eq!(git.spec().parameters["required"], serde_json::json!([]));
+    assert!(
+        kernel
+            .host
+            .take_notes()
+            .iter()
+            .any(|note| note.contains("git") && note.contains("properties")),
+        "the normalization must reach the user as a note naming the tool"
+    );
+
+    // An invalid schema after normalization must not register. The exception
+    // names the tool and the path so init.scm and plugin setup surface it.
+    let error = kernel
+        .eval(
+            r#"(define-tool "bad"
+                 (description "bad")
+                 (parameters '((type . "object") (properties) (required . ("missing"))))
+                 (execute (lambda (args id) "ok")))"#,
+        )
+        .await
+        .expect_err("invalid parameters must not register");
+    let message = format!("{error}");
+    assert!(message.contains("bad"), "{message}");
+    assert!(message.contains("required"), "{message}");
+    assert!(!tools.names().iter().any(|name| name == "bad"));
+
     let help = kernel.run_comma(",help").await;
     assert!(help.ok);
     assert!(help.repr.contains(",tools"));

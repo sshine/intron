@@ -654,6 +654,28 @@ impl Worker {
             "tableStyle": table_style.as_str(),
             "contextWindow": self.context_window(),
             "tools": self.inner.tools.names(),
+            "invalidTools": self
+                .inner
+                .tools
+                .invalid_tools()
+                .into_iter()
+                .map(|(name, problem)| json!({
+                    "name": name,
+                    "path": problem.path(),
+                    "reason": problem.reason,
+                }))
+                .collect::<Vec<_>>(),
+            "toolSchemaWarnings": self
+                .inner
+                .tools
+                .schema_warnings()
+                .into_iter()
+                .map(|(name, warning)| json!({
+                    "name": name,
+                    "path": warning.path(),
+                    "reason": warning.reason,
+                }))
+                .collect::<Vec<_>>(),
             "toolsGeneration": self.inner.tools.generation(),
             "schemeGeneration": self.inner.scheme.host.generation(),
             "providers": self.inner.provider_registry.names(),

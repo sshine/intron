@@ -14,7 +14,7 @@ use intron_core::message::{ContentBlock, Message, Role, StopReason};
 use intron_core::prompt::PromptSections;
 use intron_core::provider::{Provider, ProviderEvent, ProviderRequest};
 use intron_core::settings::Settings;
-use intron_core::tool::{ToolContext, ToolRegistry, ToolResult};
+use intron_core::tool::{ToolContext, ToolExecutor, ToolRegistry, ToolResult, validate_parameters};
 
 pub struct Agent {
     pub provider: Arc<dyn Provider>,
@@ -38,6 +38,43 @@ pub struct RunOutcome {
     pub turns: u32,
     pub message: String,
     pub final_message: Option<Message>,
+}
+
+/// Enabled tools whose schema passed validation. The system prompt and the
+/// wire request must agree, so an invalid tool is advertised nowhere.
+fn usable_tools(tools: &ToolRegistry) -> Vec<Arc<dyn ToolExecutor>> {
+    tools
+        .offered()
+        .into_iter()
+        .filter(|tool| validate_parameters(&tool.spec().parameters).is_ok())
+        .collect()
+}
+
+/// Build `request.tools`, omitting and naming any tool whose schema is invalid.
+///
+/// The registry records the same problem at registration time; this check is
+/// the last line before serialization and covers a tool registered before a
+/// boundary existed or mutated afterwards. Never send an invalid schema.
+fn request_tool_schemas(tools: &ToolRegistry) -> Vec<Value> {
+    tools
+        .offered()
+        .into_iter()
+        .filter_map(|tool| {
+            let spec = tool.spec();
+            match validate_parameters(&spec.parameters) {
+                Ok(()) => Some(spec.schema()),
+                Err(problem) => {
+                    tracing::error!(
+                        tool = %spec.name,
+                        path = %problem.path(),
+                        reason = %problem.reason,
+                        "omitting a tool with an invalid parameter schema"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 impl Agent {
@@ -182,12 +219,7 @@ impl Agent {
             self.session_id.clone(),
             self.context_messages(),
         );
-        request.tools = self
-            .tools
-            .offered()
-            .iter()
-            .map(|tool| tool.spec().schema())
-            .collect();
+        request.tools = request_tool_schemas(&self.tools);
         request.temperature = Some(self.settings.temperature);
         request.max_tokens = Some(self.settings.max_tokens);
         request.abort = Some(self.abort.clone());
@@ -259,9 +291,7 @@ impl Agent {
     fn context_messages(&self) -> Vec<Message> {
         let mut messages = Vec::new();
         let mut prompt = self.prompt.clone();
-        let tool_list = self
-            .tools
-            .offered()
+        let tool_list = usable_tools(&self.tools)
             .iter()
             .map(|tool| format!("- {}: {}", tool.spec().name, tool.spec().description))
             .collect::<Vec<_>>()
@@ -393,5 +423,64 @@ impl Agent {
             message,
             final_message,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use intron_core::tool::ToolSpec;
+    use serde_json::json;
+
+    struct Stub {
+        spec: ToolSpec,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolExecutor for Stub {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _call_id: &str, _args: Value) -> ToolResult {
+            ToolResult::text("stub")
+        }
+    }
+
+    #[test]
+    fn the_request_contains_only_valid_tools_and_the_invalid_one_is_reported() {
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(Stub {
+            spec: ToolSpec::new(
+                "ok",
+                "a valid tool",
+                json!({"type": "object", "properties": {}, "required": []}),
+            ),
+        }));
+        // `required` names a property that does not exist. Normalization keeps
+        // the array, so this remains invalid and must be filtered on the wire.
+        tools.register(Arc::new(Stub {
+            spec: ToolSpec::new(
+                "bad",
+                "an invalid tool",
+                json!({"type": "object", "properties": {}, "required": ["missing"]}),
+            ),
+        }));
+
+        let schemas = request_tool_schemas(&tools);
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0]["function"]["name"], json!("ok"));
+
+        let invalid = tools.invalid_tools();
+        assert_eq!(invalid.len(), 1);
+        assert_eq!(invalid[0].0, "bad");
+        assert_eq!(invalid[0].1.path(), "required");
+        assert!(invalid[0].1.reason.contains("missing"));
+
+        // The prompt list uses the same filter, so the model is not told about
+        // a tool it cannot call.
+        let usable = usable_tools(&tools);
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].spec().name, "ok");
     }
 }

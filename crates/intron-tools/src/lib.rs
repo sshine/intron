@@ -469,6 +469,23 @@ pub fn project_root_from(cwd: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_builtin_tool_has_a_valid_schema_without_repairs() {
+        let tools = ToolRegistry::new();
+        register_defaults(&tools, Path::new("/tmp"));
+        assert!(
+            tools.invalid_tools().is_empty(),
+            "{:?}",
+            tools.invalid_tools()
+        );
+        assert!(
+            tools.schema_warnings().is_empty(),
+            "{:?}",
+            tools.schema_warnings()
+        );
+        assert_eq!(tools.schemas().len(), tools.names().len());
+    }
+
     /// A command whose output exceeds the OS pipe buffer must not deadlock.
     /// Before the pipes were drained alongside `wait`, this hung until the
     /// agent's tool timeout.
