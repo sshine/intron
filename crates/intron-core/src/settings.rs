@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,10 @@ pub struct Settings {
     pub color_blue: Rgb,
     #[serde(rename = "colorPurple", default = "default_purple")]
     pub color_purple: Rgb,
+    /// Reasoning effort remembered per full `<provider>/<model>` id. A model
+    /// absent here starts at its advertised default.
+    #[serde(rename = "modelEffort", default)]
+    pub model_effort: BTreeMap<String, String>,
 }
 
 fn default_orange() -> Rgb {
@@ -71,6 +76,7 @@ impl Default for Settings {
             color_green: default_green(),
             color_blue: default_blue(),
             color_purple: default_purple(),
+            model_effort: BTreeMap::new(),
         }
     }
 }
@@ -130,6 +136,25 @@ impl Settings {
         crate::selection::ModelSelection::from_current(&self.provider, &self.model)
     }
 
+    /// The stored effort for a model. The full id is preferred; a bare id is
+    /// accepted so a hand-written settings file can use either spelling.
+    pub fn effort_for(&self, model: &str) -> Option<&str> {
+        let bare = model
+            .split_once('/')
+            .map(|(_, model)| model)
+            .unwrap_or(model);
+        self.model_effort
+            .get(model)
+            .or_else(|| self.model_effort.get(bare))
+            .map(String::as_str)
+    }
+
+    /// Remember an effort for the full model id.
+    pub fn set_effort(&mut self, model: &str, level: &str) {
+        self.model_effort
+            .insert(model.to_string(), level.to_string());
+    }
+
     /// Make `provider` a bare provider id and `model` a full provider/model id.
     pub fn normalize(&mut self) -> Result<()> {
         let selection = self.selection()?;
@@ -156,6 +181,10 @@ impl Settings {
             "color-green" | "colorGreen" => Some(Value::String(self.color_green.to_hex())),
             "color-blue" | "colorBlue" => Some(Value::String(self.color_blue.to_hex())),
             "color-purple" | "colorPurple" => Some(Value::String(self.color_purple.to_hex())),
+            "model-effort" | "modelEffort" => Some(
+                serde_json::to_value(&self.model_effort)
+                    .unwrap_or(Value::Object(Default::default())),
+            ),
             _ => None,
         }
     }
@@ -206,6 +235,23 @@ impl Settings {
             }
             "color-purple" | "colorPurple" => {
                 self.color_purple = color_setting(key, &value)?;
+            }
+            "model-effort" | "modelEffort" => {
+                let object = value.as_object().ok_or_else(|| {
+                    Error::message(format!(
+                        "bad value for setting {key}: {value}; expected an object of model ids to effort levels"
+                    ))
+                })?;
+                let mut efforts = BTreeMap::new();
+                for (model, level) in object {
+                    let level = level.as_str().ok_or_else(|| {
+                        Error::message(format!(
+                            "bad value for setting {key}: the level for {model} must be a string"
+                        ))
+                    })?;
+                    efforts.insert(model.clone(), level.to_string());
+                }
+                self.model_effort = efforts;
             }
             _ => return Err(Error::message(format!("unknown setting: {key}"))),
         }
@@ -313,5 +359,63 @@ mod tests {
         .expect("write");
         let settings = Settings::load_from(&path).expect("load");
         assert_eq!(settings.palette(), Palette::default());
+        assert!(settings.model_effort.is_empty());
+    }
+
+    #[test]
+    fn model_effort_round_trips_through_json_and_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.set_effort("opencode-go/claude-haiku-5-5", "high");
+        settings.set_effort("mock/scripted", "medium");
+
+        assert_eq!(
+            settings.effort_for("opencode-go/claude-haiku-5-5"),
+            Some("high")
+        );
+        // A hand-written bare key is found from a full id.
+        settings.set_effort("bare-model", "low");
+        assert_eq!(settings.effort_for("mock/bare-model"), Some("low"));
+        assert_eq!(settings.effort_for("scripted"), None);
+
+        let json = settings.as_json();
+        assert_eq!(json["modelEffort"]["opencode-go/claude-haiku-5-5"], "high");
+        assert_eq!(
+            settings.get("modelEffort").and_then(|value| {
+                value
+                    .get("mock/scripted")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
+            Some("medium".to_string())
+        );
+
+        settings.save_to(&path).expect("save");
+        let loaded = Settings::load_from(&path).expect("load");
+        assert_eq!(
+            loaded.effort_for("opencode-go/claude-haiku-5-5"),
+            Some("high")
+        );
+        assert_eq!(loaded.effort_for("mock/scripted"), Some("medium"));
+    }
+
+    #[test]
+    fn model_effort_accepts_an_object_and_rejects_other_values() {
+        let mut settings = Settings::default();
+        settings
+            .set(
+                "modelEffort",
+                serde_json::json!({"mock/a": "low", "mock/b": "high"}),
+            )
+            .expect("an object of strings");
+        assert_eq!(settings.effort_for("mock/a"), Some("low"));
+        assert_eq!(settings.model_effort.len(), 2);
+
+        let error = settings
+            .set("modelEffort", serde_json::json!({"mock/a": 3}))
+            .expect_err("a number is not a level");
+        assert!(error.to_string().contains("must be a string"), "{error}");
+        assert_eq!(settings.effort_for("mock/a"), Some("low"));
     }
 }

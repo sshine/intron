@@ -144,7 +144,11 @@ async fn dispatch(worker: &Worker, command: &Command, shutdown: &AtomicBool) -> 
             match worker.select_model(model) {
                 Ok(selection) => Response::ok(
                     command,
-                    json!({"model": selection.model, "provider": selection.provider}),
+                    json!({
+                        "model": selection.model,
+                        "provider": selection.provider,
+                        "effort": selection.effort,
+                    }),
                 ),
                 Err(error) => Response::error(command, error.to_string()),
             }

@@ -73,6 +73,27 @@ editing a dispatcher.
 - Live-check tokens stay outside the repository (`tavily.token` is ignored).
   Tests use a canned local server; they never call the real API or the keyring.
 
+## Models and reasoning effort
+
+- `ModelChoice` carries the provider's advertised `efforts`, its advertised
+  `default_effort`, the effective `effort`, and `current`. `OpenCodeProvider`
+  parses these from `capabilities.reasoning.effort` and
+  `capabilities.reasoning.default` in a cached `/models` response. A model with
+  `reasoning.supported: false` or no effort array offers no selection.
+- The effective level is the stored `modelEffort` entry when the model
+  advertises it, otherwise the advertised default, otherwise the middle
+  advertised level. A two-level list falls back to `high`; a model with no
+  levels has no effort. `/effort` validates against the advertised list (or the
+  `low`/`medium`/`high` fallback when metadata is unavailable).
+- `ProviderRequest.effort` is the only input to the wire field. The agent fills
+  it from the worker's resolved effort; `OpenCodeProvider::chat_body` adds
+  `reasoning_effort` only when it is `Some` and non-empty. Never send an effort
+  for a model with no advertised levels.
+- `/model <query>` uses the pure fuzzy matcher in `intron-core::selection`:
+  exact > prefix > substring > subsequence with a gap penalty, current provider
+  first, then score, then catalog order. The UI builds its popup from the cached
+  `ModelChoice` list; do not block a key on a fresh `/models` request.
+
 ## Plugin rules
 
 - A plugin is a `.scm` file in `~/.config/intron/plugins` (or a directory with

@@ -125,8 +125,9 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 | `!` | at an empty composer, enter shell mode; the `!` is not inserted |
 | `Backspace` at the start of a shell command | leave shell mode |
 | `Esc` | leave shell mode, or dismiss a popup or the quit confirmation |
-| `Tab` | complete the selected slash command |
-| `Up`/`Down` | history at the buffer edges, line motion inside a multi-line composer |
+| `Tab` | complete the selected slash command or model argument |
+| `Enter` | submit; on a slash completion, run the completed command |
+| `Up`/`Down` | history at the buffer edges, line motion inside a multi-line composer; navigate an open popup |
 | `PgUp`/`PgDn` | scroll the transcript; PgUp pauses follow, PgDn at the bottom resumes it |
 | mouse wheel | scroll the transcript; PgUp semantics, so scrolling up pauses follow |
 | click `+ …` | expand or collapse one turn's commands, thoughts and reads; click an item for its details |
@@ -173,10 +174,12 @@ an implicit scratchpad directory.
 The second status row shows the running activity on the left. On the right it
 shows the session context, for example `123.4K (24%)` from the last assistant
 usage and the model's advertised context window, followed by plugin segments
-such as the turn timer (`⏱ 6m 55s`). Idle shows no "ready" label, no per-turn
-output-token count, and no app name. The activity colour follows the state:
-orange while the model is thinking, green when idle or done, purple while a `!`
-line runs, and blue while follow mode is paused.
+such as the turn timer (`⏱ 6m 55s`). The first row's right side names the model
+and its reasoning effort, for example `opencode-go/claude-haiku-5-5 · high`.
+Idle shows no "ready" label, no per-turn output-token count, and no app name.
+The activity colour follows the state: orange while the model is thinking,
+green when idle or done, purple while a `!` line runs, and blue while follow
+mode is paused.
 
 ## Scripting
 
@@ -305,6 +308,16 @@ A failed run leaves the input usable and names the reason:
 
 ### Completion and model picker
 
+Type `/model haiku` and the composer ranks the provider's model ids in a fuzzy
+popup: exact, prefix and substring matches come before a subsequence, the
+current provider wins a tie, and catalog order breaks the rest. `Enter` applies
+the selected (or best) model immediately; `/model` with no argument and
+`Enter` opens the full picker. A trailing space after a model shows its
+advertised reasoning-effort levels, and `/model haiku high` sets both in one
+line. `/effort` with no argument opens the same list for the current model;
+`/effort high` sets it directly. The choice is remembered per model in
+`settings.json`, and a new model starts at its advertised default.
+
 ![slash command popup](docs/screenshot-popup.png)
 
 ![model picker](docs/screenshot-model-picker.png)
@@ -315,9 +328,10 @@ A failed run leaves the input usable and names the reason:
 
 ## Persisted settings
 
-`/model`, `/provider` and `/model NAME` write `~/.config/intron/settings.json`.
-A later run starts with that model and provider; command-line flags still
-override them for one run.
+`/model`, `/provider`, `/model NAME`, `/model NAME EFFORT` and `/effort LEVEL`
+write `~/.config/intron/settings.json`. A later run starts with that model,
+provider and per-model effort; command-line flags still override them for one
+run. The `modelEffort` map keys are full `<provider>/<model>` ids.
 
 `,` settings are persisted too. `,set tableStyle rounded` and
 `(host/set-setting! "tableStyle" 'rounded)` change the border style of the
@@ -341,6 +355,10 @@ settings, so both forms work and both persist:
 | `colorGreen` / `color-green` | `#7fd88f` | idle/done status, reads, inline code |
 | `colorBlue` / `color-blue` | `#5c9cf5` | secondary text, tables and code borders, tool activity, paused status |
 | `colorPurple` / `color-purple` | `#9d7cd8` | edits, shell status and the `!` composer, accents |
+
+`modelEffort` is a map from full model id to level, written by `/effort` and
+`/model NAME EFFORT`. It is readable as a setting too; the keyboard commands
+are the supported way to write it.
 
 Values are `#rrggbb` or `#rgb` and are validated on write. A live change rebuilds
 the theme: the composer, popups, status and the reply that is currently

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use intron_core::error::{Error, Result};
 use intron_core::message::{ContentBlock, Message, Role, StopReason, Usage};
 use intron_core::provider::{Provider, ProviderEvent, ProviderRequest};
+use intron_core::selection::ModelChoice;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -115,6 +116,18 @@ impl Provider for MockProvider {
 
     async fn list_models(&self) -> Result<Vec<String>> {
         Ok(vec![format!("{}/scripted", self.name)])
+    }
+
+    async fn model_choices(&self) -> Result<Vec<ModelChoice>> {
+        // A deterministic effort set keeps `/effort` and the model argument
+        // popup exerciseable offline.
+        Ok(vec![ModelChoice {
+            id: format!("{}/scripted", self.name),
+            current: false,
+            efforts: ["low", "medium", "high"].map(str::to_string).to_vec(),
+            default_effort: Some("medium".to_string()),
+            effort: None,
+        }])
     }
 
     async fn context_window(&self, _model: &str) -> Option<u64> {

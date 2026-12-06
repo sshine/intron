@@ -24,7 +24,9 @@ use intron_core::project::ProjectRegistry;
 use intron_core::prompt::PromptSections;
 use intron_core::provider::{Provider, ProviderRequest};
 use intron_core::recap::RecapFacts;
-use intron_core::selection::{ModelChoice, ModelSelection};
+use intron_core::selection::{
+    FALLBACK_EFFORTS, ModelChoice, ModelSelection, choice_effort, effort_is_advertised,
+};
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
@@ -92,6 +94,8 @@ struct Inner {
     reads: Arc<Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>>,
     /// The selected model's context window, when the provider advertises one.
     context_window: RwLock<Option<u64>>,
+    /// The provider's model metadata, including reasoning-effort levels.
+    model_metadata: RwLock<Vec<ModelChoice>>,
 }
 
 impl Worker {
@@ -229,6 +233,7 @@ impl Worker {
                 follow_up: Arc::new(Mutex::new(Vec::new())),
                 reads: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 context_window: RwLock::new(None),
+                model_metadata: RwLock::new(Vec::new()),
             }),
         };
         // Plugins observe the same event stream as the TUI, on a task of their
@@ -245,6 +250,7 @@ impl Worker {
             worker.inner.events.subscribe(),
         );
         worker.refresh_context_window(worker.model());
+        worker.refresh_model_metadata();
         Ok(worker)
     }
 
@@ -476,6 +482,7 @@ impl Worker {
             settings,
             session_id: self.session_id(),
             model: self.model(),
+            effort: self.effort(),
             messages,
             prompt: self.build_prompt(),
             tool_context,
@@ -532,8 +539,9 @@ impl Worker {
     /// switches the provider; a bare model keeps the current one.
     pub fn select_model(&self, value: &str) -> Result<ModelSelection> {
         let current = self.selection()?;
-        let selection =
+        let mut selection =
             ModelSelection::resolve(None, Some(value), &current.provider, &current.model)?;
+        selection.effort = self.resolve_effort(&selection.model);
         self.install_selection(&selection)?;
         Ok(selection)
     }
@@ -542,8 +550,9 @@ impl Worker {
     /// that provider's default model when no model is given.
     pub fn select_provider(&self, value: &str) -> Result<ModelSelection> {
         let current = self.selection()?;
-        let selection =
+        let mut selection =
             ModelSelection::resolve(Some(value), None, &current.provider, &current.model)?;
+        selection.effort = self.resolve_effort(&selection.model);
         self.install_selection(&selection)?;
         Ok(selection)
     }
@@ -567,7 +576,9 @@ impl Worker {
     }
 
     /// List the current provider's models and mark the selected one. The TUI
-    /// model picker will render this; it is not a transcript listing.
+    /// model picker will render this; it is not a transcript listing. Each
+    /// choice carries the provider's advertised effort levels and the
+    /// effective level for that model.
     pub async fn list_models(&self) -> Result<Vec<ModelChoice>> {
         let provider = self
             .inner
@@ -576,14 +587,180 @@ impl Worker {
             .map_err(|_| Error::message("provider poisoned"))?
             .clone();
         let current = self.model();
-        let models = provider.list_models().await?;
-        Ok(models
-            .into_iter()
-            .map(|id| ModelChoice {
-                current: id == current,
-                id,
+        let mut models = provider.model_choices().await?;
+        for model in &mut models {
+            model.current = model.id == current;
+            model.effort = choice_effort(self.stored_effort(&model.id).as_deref(), model);
+        }
+        if let Ok(mut slot) = self.inner.model_metadata.write() {
+            *slot = models.clone();
+        }
+        Ok(models)
+    }
+
+    /// Ask the provider for model metadata in the background so `/model`
+    /// argument completion and the status row have effort levels without
+    /// blocking boot.
+    fn refresh_model_metadata(&self) {
+        let worker = self.clone();
+        tokio::spawn(async move {
+            let provider = worker
+                .inner
+                .provider
+                .read()
+                .ok()
+                .map(|provider| provider.clone());
+            let Some(provider) = provider else {
+                return;
+            };
+            match provider.model_choices().await {
+                Ok(models) => {
+                    if let Ok(mut slot) = worker.inner.model_metadata.write() {
+                        *slot = models;
+                    }
+                    worker.adopt_advertised_effort();
+                }
+                Err(error) => tracing::debug!(%error, "could not fetch model effort metadata"),
+            }
+        });
+    }
+
+    /// A model that was selected before its metadata arrived starts at its
+    /// advertised default. Existing stored levels are left alone.
+    fn adopt_advertised_effort(&self) {
+        let model = self.model();
+        if self.stored_effort(&model).is_some() {
+            return;
+        }
+        if let Some(effort) = self.resolve_effort(&model) {
+            self.persist_effort(&model, &effort);
+        }
+    }
+
+    /// The stored level, preferring the Scheme host copy so a live `,set
+    /// modelEffort` is visible without a restart.
+    fn stored_effort(&self, model: &str) -> Option<String> {
+        self.inner
+            .scheme
+            .host
+            .settings
+            .read()
+            .ok()
+            .and_then(|settings| settings.effort_for(model).map(str::to_string))
+            .or_else(|| {
+                self.inner
+                    .settings
+                    .lock()
+                    .ok()
+                    .and_then(|settings| settings.effort_for(model).map(str::to_string))
             })
-            .collect())
+    }
+
+    /// The effective effort for a model: a stored level only when the model
+    /// advertises it, otherwise its advertised default or middle level. A
+    /// model that advertises no levels has no effort to send.
+    fn resolve_effort(&self, model: &str) -> Option<String> {
+        let stored = self.stored_effort(model);
+        let metadata = self.inner.model_metadata.read().ok()?;
+        match metadata.iter().find(|choice| choice.id == model) {
+            Some(choice) if choice.efforts.is_empty() => None,
+            Some(choice) => choice_effort(stored.as_deref(), choice),
+            None => stored,
+        }
+    }
+
+    /// The effort the status row and the next request should use.
+    pub fn effort(&self) -> Option<String> {
+        self.resolve_effort(&self.model())
+    }
+
+    fn persist_effort(&self, model: &str, effort: &str) {
+        if self.stored_effort(model).as_deref() == Some(effort) {
+            return;
+        }
+        match self.inner.settings.lock() {
+            Ok(mut settings) => {
+                settings.set_effort(model, effort);
+                if let Err(error) = settings.save() {
+                    tracing::warn!(%error, "could not persist the model effort");
+                }
+            }
+            Err(_) => return,
+        }
+        if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
+            settings.set_effort(model, effort);
+        }
+    }
+
+    /// Set the reasoning effort for the current model. The level must be in the
+    /// model's advertised list; when metadata is unavailable, the conservative
+    /// fallback list keeps a typo from being persisted.
+    pub fn select_effort(&self, level: &str) -> Result<ModelSelection> {
+        let level = level.trim();
+        if level.is_empty() {
+            return Err(Error::message("effort needs a level, e.g. /effort high"));
+        }
+        let mut selection = self.selection()?;
+        let advertised = self
+            .inner
+            .model_metadata
+            .read()
+            .map_err(|_| Error::message("model metadata poisoned"))?
+            .iter()
+            .find(|choice| choice.id == selection.model)
+            .cloned();
+        match advertised {
+            Some(choice) if choice.efforts.is_empty() => {
+                return Err(Error::message(format!(
+                    "model {} does not advertise reasoning effort",
+                    selection.model
+                )));
+            }
+            Some(choice) if !effort_is_advertised(level, &choice.efforts) => {
+                return Err(Error::message(format!(
+                    "`{level}` is not an advertised effort for {}; choose one of: {}",
+                    selection.model,
+                    choice.efforts.join(", ")
+                )));
+            }
+            None if !FALLBACK_EFFORTS.contains(&level) => {
+                return Err(Error::message(format!(
+                    "metadata for {} is unavailable; choose one of: {}",
+                    selection.model,
+                    FALLBACK_EFFORTS.join(", ")
+                )));
+            }
+            _ => {}
+        }
+        {
+            let mut settings = self
+                .inner
+                .settings
+                .lock()
+                .map_err(|_| Error::message("settings poisoned"))?;
+            settings.set_effort(&selection.model, level);
+            if let Err(error) = settings.save() {
+                tracing::warn!(%error, "could not persist the model effort");
+            }
+        }
+        if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
+            settings.set_effort(&selection.model, level);
+        }
+        selection.effort = Some(level.to_string());
+        Ok(selection)
+    }
+
+    /// Apply a model and, optionally, an effort in one user action.
+    pub fn select_model_with_effort(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<ModelSelection> {
+        let mut selection = self.select_model(model)?;
+        if let Some(effort) = effort.filter(|effort| !effort.trim().is_empty()) {
+            selection = self.select_effort(effort)?;
+        }
+        Ok(selection)
     }
 
     fn install_selection(&self, selection: &ModelSelection) -> Result<()> {
@@ -595,6 +772,7 @@ impl Worker {
                 .provider
                 .write()
                 .map_err(|_| Error::message("provider poisoned"))? = provider;
+            self.refresh_model_metadata();
         }
         {
             let mut settings = self
@@ -604,6 +782,9 @@ impl Worker {
                 .map_err(|_| Error::message("settings poisoned"))?;
             settings.provider = selection.provider.clone();
             settings.model = selection.model.clone();
+            if let Some(effort) = &selection.effort {
+                settings.set_effort(&selection.model, effort);
+            }
             if let Err(error) = settings.save() {
                 tracing::warn!(%error, "could not persist the model selection");
             }
@@ -614,6 +795,9 @@ impl Worker {
         if let Ok(mut settings) = self.inner.scheme.host.settings.write() {
             settings.provider = selection.provider.clone();
             settings.model = selection.model.clone();
+            if let Some(effort) = &selection.effort {
+                settings.set_effort(&selection.model, effort);
+            }
         }
         self.refresh_context_window(selection.model.clone());
         Ok(())
@@ -645,6 +829,7 @@ impl Worker {
         };
         json!({
             "model": self.model(),
+            "effort": self.effort(),
             "provider": self.provider_name(),
             "busy": self.is_busy(),
             "sessionId": self.session_id(),

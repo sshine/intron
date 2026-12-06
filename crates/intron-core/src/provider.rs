@@ -21,6 +21,11 @@ pub struct ProviderRequest {
     pub temperature: Option<f64>,
     #[serde(rename = "maxTokens", default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Reasoning effort for providers that advertise per-model levels. The
+    /// provider decides the wire field; a model with no advertised levels omits
+    /// this entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Not part of the wire request. The agent sets this so a provider can stop
     /// at a frame boundary and keep partial text.
     #[serde(skip)]
@@ -40,6 +45,7 @@ impl ProviderRequest {
             tools: Vec::new(),
             temperature: None,
             max_tokens: None,
+            effort: None,
             abort: None,
         }
     }
@@ -86,6 +92,17 @@ pub enum ProviderEvent {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     async fn list_models(&self) -> Result<Vec<String>>;
+    /// Every model choice for the TUI, including advertised reasoning-effort
+    /// levels and defaults. The default keeps simple providers working and is
+    /// also what the CLI's `list_models` path uses.
+    async fn model_choices(&self) -> Result<Vec<crate::selection::ModelChoice>> {
+        Ok(self
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|id| crate::selection::ModelChoice::new(id, false))
+            .collect())
+    }
     /// The model's context window in tokens, when the provider advertises it.
     /// Used only for the status row; `None` means show the token total alone.
     async fn context_window(&self, _model: &str) -> Option<u64> {
