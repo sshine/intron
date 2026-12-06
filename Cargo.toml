@@ -84,6 +84,9 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 
+# Secrets live in the system keyring, behind SecretSpec's project manifest.
+secretspec = { version = "0.21", default-features = false, features = ["keyring"] }
+
 # CLI, config and diagnostics
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
