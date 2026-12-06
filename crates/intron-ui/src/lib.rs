@@ -5,6 +5,7 @@ mod clipboard;
 mod code_panel;
 mod log;
 mod markdown;
+mod scroll;
 mod shell_block;
 mod syntax;
 mod theme;
@@ -24,7 +25,7 @@ use crossterm::event::{
     MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
@@ -55,6 +56,7 @@ use promptui_core::widgets::text_field::TextField;
 use promptui_core::widgets::turn_activity::{
     ActivityItem, ActivityKind, ActivityStatus, TurnActivity,
 };
+use scroll::{ScrollAccumulator, WheelDirection};
 use shell_block::ShellBlock;
 use transcript::{CellPos, Selection, SelectionState, Transcript, TranscriptSnapshot};
 
@@ -66,6 +68,9 @@ pub struct App {
     palette: Palette,
     messages: MessageList,
     scroll: ScrollBox,
+    /// Wheel notches gathered during one loop iteration. A burst is applied
+    /// once, not once per SGR event.
+    scroll_accumulator: ScrollAccumulator,
     input: TextField,
     spinner_spec: SpinnerSpec,
     spinner_started: std::time::Instant,
@@ -206,6 +211,7 @@ impl App {
             palette,
             messages,
             scroll: ScrollBox::new(),
+            scroll_accumulator: ScrollAccumulator::new(),
             input,
             spinner_spec: SpinnerSpec::default(),
             spinner_started: std::time::Instant::now(),
@@ -306,26 +312,62 @@ impl App {
                 // fall behind, but the composer never does.
                 biased;
                 terminal_event = events.next() => {
-                    force_draw = true;
-                    changed = true;
+                    let mut redraw_now = false;
+                    let mut wheel_pending = false;
                     match terminal_event {
-                        Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                            self.on_key(key);
-                        }
-                        Some(Ok(Event::Paste(text))) => {
-                            let _ = self
-                                .input_state
-                                .insert_str(&mut self.input, &text.replace('\r', "\n"));
-                            self.sync_command_popup();
-                            self.refresh_input_color();
-                            self.sync_composer_snapshot();
-                        }
-                        Some(Ok(Event::Mouse(mouse))) => {
-                            self.on_mouse(mouse);
-                        }
-                        Some(Ok(_)) => {}
+                        Some(Ok(event)) => match self.on_terminal_event(event) {
+                            TerminalEffect::Immediate => redraw_now = true,
+                            TerminalEffect::CoalescedScroll => wheel_pending = true,
+                        },
                         Some(Err(error)) => break Err(error),
                         None => break Ok(()),
+                    }
+                    // Drain already-queued input. A fast wheel reports many SGR
+                    // events in one read; folding the consecutive scrolls into
+                    // one signed delta keeps each one from costing a redraw.
+                    // The batch is capped so keys and agent events still get a
+                    // turn, and a non-scroll event commits the scroll first so
+                    // a click sees the viewport it actually pointed at.
+                    let mut terminal_error = None;
+                    let mut stream_closed = false;
+                    for _ in 1..MAX_TERMINAL_EVENTS_PER_FRAME {
+                        let queued = events.next().now_or_never();
+                        let event = match queued {
+                            None => break,
+                            Some(None) => {
+                                stream_closed = true;
+                                break;
+                            }
+                            Some(Some(Err(error))) => {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                            Some(Some(Ok(event))) => event,
+                        };
+                        match self.on_terminal_event(event) {
+                            TerminalEffect::Immediate => {
+                                self.apply_pending_scroll();
+                                wheel_pending = false;
+                                redraw_now = true;
+                            }
+                            TerminalEffect::CoalescedScroll => wheel_pending = true,
+                        }
+                    }
+                    if wheel_pending {
+                        self.apply_pending_scroll();
+                        changed = true;
+                    }
+                    if redraw_now {
+                        changed = true;
+                        // Keys, paste and selection care about latency; a wheel
+                        // burst is happy to wait for the next frame interval.
+                        force_draw = true;
+                    }
+                    if let Some(error) = terminal_error {
+                        break Err(error);
+                    }
+                    if stream_closed {
+                        break Ok(());
                     }
                 }
                 Some(snapshot) = scheme_rx.recv() => {
@@ -853,26 +895,80 @@ impl App {
             .render(row2, buf);
     }
 
+    /// Route one terminal event and report whether it needs a frame now or
+    /// merely contributed to the pending wheel scroll.
+    fn on_terminal_event(&mut self, event: Event) -> TerminalEffect {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.on_key(key);
+                TerminalEffect::Immediate
+            }
+            Event::Paste(text) => {
+                let _ = self
+                    .input_state
+                    .insert_str(&mut self.input, &text.replace('\r', "\n"));
+                self.sync_command_popup();
+                self.refresh_input_color();
+                self.sync_composer_snapshot();
+                TerminalEffect::Immediate
+            }
+            Event::Mouse(mouse) => self.on_mouse(mouse),
+            _ => TerminalEffect::Immediate,
+        }
+    }
+
+    /// Apply the wheel rows gathered during this loop iteration.
+    ///
+    /// The delta is clamped to two viewport heights so a burst of thousands of
+    /// notches cannot jump the transcript thousands of lines. `ScrollBox`
+    /// clamps again at the top and bottom.
+    fn apply_pending_scroll(&mut self) {
+        if self.scroll_accumulator.is_empty() {
+            return;
+        }
+        let max_rows = self.scroll.viewport_height().saturating_mul(2);
+        let rows = self.scroll_accumulator.take(max_rows);
+        if rows > 0 {
+            self.scroll.scroll_up(rows as u16);
+        } else if rows < 0 {
+            self.scroll.scroll_down(rows.unsigned_abs() as u16);
+        }
+    }
+
     /// The wheel scrolls the transcript. Mouse capture is on, so the terminal
     /// does not turn the wheel into Up/Down and into composer history.
     ///
     /// Scrolling cancels a selection. The highlight is painted in screen
     /// coordinates, so leaving it behind after the text moves would promise a
     /// copy of whatever happened to be under it afterwards.
-    fn on_mouse(&mut self, mouse: MouseEvent) {
+    ///
+    /// Wheel events are folded into the accumulator rather than applied here:
+    /// one notch still moves `MOUSE_SCROLL_LINES`, but a burst moves once.
+    fn on_mouse(&mut self, mouse: MouseEvent) -> TerminalEffect {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.selection.cancel();
-                self.scroll.scroll_up(MOUSE_SCROLL_LINES);
+                self.scroll_accumulator.wheel(WheelDirection::Up);
+                TerminalEffect::CoalescedScroll
             }
             MouseEventKind::ScrollDown => {
                 self.selection.cancel();
-                self.scroll.scroll_down(MOUSE_SCROLL_LINES);
+                self.scroll_accumulator.wheel(WheelDirection::Down);
+                TerminalEffect::CoalescedScroll
             }
-            MouseEventKind::Down(MouseButton::Left) => self.on_mouse_press(mouse),
-            MouseEventKind::Drag(MouseButton::Left) => self.on_mouse_drag(mouse),
-            MouseEventKind::Up(MouseButton::Left) => self.on_mouse_release(mouse),
-            _ => {}
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.on_mouse_press(mouse);
+                TerminalEffect::Immediate
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.on_mouse_drag(mouse);
+                TerminalEffect::Immediate
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.on_mouse_release(mouse);
+                TerminalEffect::Immediate
+            }
+            _ => TerminalEffect::Immediate,
         }
     }
 
@@ -2566,9 +2662,19 @@ struct PendingCopy(Arc<(Mutex<usize>, Condvar)>);
 /// reading the keyboard and ticking the spinner.
 const MAX_EVENTS_PER_FRAME: usize = 128;
 
-/// Rows per mouse-wheel notch. One notch usually reports one line; three keeps
-/// scrolling from feeling like a crawl.
-const MOUSE_SCROLL_LINES: u16 = 3;
+/// How many already-queued terminal events one loop iteration folds before it
+/// draws. A scroll flood must not starve keys, agent events or the ticker.
+const MAX_TERMINAL_EVENTS_PER_FRAME: usize = 128;
+
+/// Whether a terminal event wants a frame immediately or was folded into the
+/// pending wheel scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalEffect {
+    /// A key, paste, click, resize, or other event that should be visible now.
+    Immediate,
+    /// A wheel notch that joined the batch and will be applied once.
+    CoalescedScroll,
+}
 
 /// How long a second or third click still counts as multi-click.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
