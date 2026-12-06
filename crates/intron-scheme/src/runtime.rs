@@ -35,6 +35,24 @@ impl SchemeRuntime {
         env.eval(true, source).await.map_err(scheme_error)
     }
 
+    /// Evaluate with the host output buffer active. The capture starts after
+    /// the interpreter lock is held, so no other task's Scheme output can be
+    /// attributed to this eval, and the output is returned even when the eval
+    /// fails.
+    pub async fn eval_captured(&self, source: &str) -> (Result<Vec<Value>>, String) {
+        let env = self.env.lock().await;
+        let Some(host) = crate::host::host() else {
+            return (
+                env.eval(true, source).await.map_err(scheme_error),
+                String::new(),
+            );
+        };
+        host.begin_output_capture();
+        let result = env.eval(true, source).await.map_err(scheme_error);
+        let output = host.finish_output_capture();
+        (result, output)
+    }
+
     pub async fn import(&self, library: &str) -> Result<()> {
         let env = self.env.lock().await;
         let import_set = library

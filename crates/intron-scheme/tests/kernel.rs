@@ -97,4 +97,49 @@ async fn eval_and_register_a_tool_in_the_live_image() {
     let error = rejected.error.unwrap_or_default();
     assert!(error.contains("unknown table style"), "{error}");
     assert!(error.contains("rounded"), "{error}");
+
+    // Scheme output is captured into the eval result instead of reaching the
+    // process stdout, where it would corrupt the TUI frame.
+    let displayed = kernel.run_comma(",(display \"hello\")").await;
+    assert!(displayed.ok, "{displayed:?}");
+    assert_eq!(displayed.output, "hello");
+    assert_eq!(displayed.repr, "");
+
+    let concatenated = kernel
+        .run_comma(",(begin (display \"a\") (write \"b\") (newline))")
+        .await;
+    assert!(concatenated.ok, "{concatenated:?}");
+    assert_eq!(concatenated.output, "a\"b\"\n");
+
+    // Several top-level forms in one eval share the same capture buffer.
+    let forms = kernel
+        .run_comma(",(display \"a\") (display \"b\") (newline)")
+        .await;
+    assert!(forms.ok, "{forms:?}");
+    assert_eq!(forms.output, "ab\n");
+
+    let characters = kernel
+        .run_comma(",(begin (write-char #\\x) (write-char #\\y))")
+        .await;
+    assert!(characters.ok, "{characters:?}");
+    assert_eq!(characters.output, "xy");
+
+    let quiet = kernel.run_comma(",(+ 1 2)").await;
+    assert!(quiet.ok, "{quiet:?}");
+    assert_eq!(quiet.output, "");
+    assert_eq!(quiet.repr, "3.0");
+
+    // Output outside a comma eval has no result to attach to, so it becomes a
+    // note for the UI instead of a direct terminal write.
+    kernel
+        .eval("(display \"outside an eval\")")
+        .await
+        .expect("eval display");
+    assert!(
+        kernel
+            .host
+            .take_notes()
+            .iter()
+            .any(|note| note == "outside an eval")
+    );
 }

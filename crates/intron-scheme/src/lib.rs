@@ -4,6 +4,7 @@ pub mod bridges;
 pub mod hooks;
 pub mod host;
 pub mod kernel;
+pub mod output;
 pub mod plugin;
 pub mod registry;
 pub mod runtime;

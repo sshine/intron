@@ -13,6 +13,7 @@ use intron_core::provider::ProviderSpec;
 use intron_core::settings::Settings;
 use intron_core::tool::ToolRegistry;
 
+use crate::output::OutputCapture;
 use crate::registry::{CommandEntry, KeyEntry, PaneEntry, PromptEntry, StatusEntry};
 use crate::runtime::SchemeRuntime;
 
@@ -79,6 +80,11 @@ pub struct HostState {
     pub composer_actions: Mutex<Vec<ComposerAction>>,
     /// Notices a plugin wants in the transcript, drained by the UI.
     pub notes: Mutex<Vec<String>>,
+    /// Scheme `display`, `write` and `newline` write here instead of the
+    /// process stdout, which would corrupt the TUI frame. An active eval takes
+    /// the buffer as `ReplResult.output`; output outside an eval becomes a
+    /// note.
+    pub output: Mutex<OutputCapture>,
     /// A terminal title a plugin asked for, applied by the UI on the next frame.
     pub terminal_title: Mutex<Option<String>>,
     pub generator: RwLock<Option<Arc<dyn TextGenerator>>>,
@@ -132,6 +138,7 @@ impl HostState {
             composer: RwLock::new(ComposerSnapshot::default()),
             composer_actions: Mutex::new(Vec::new()),
             notes: Mutex::new(Vec::new()),
+            output: Mutex::new(OutputCapture::default()),
             terminal_title: Mutex::new(None),
             generator: RwLock::new(None),
             last_delta: AtomicU64::new(0),
@@ -160,6 +167,44 @@ impl HostState {
             .lock()
             .map(|mut notes| std::mem::take(&mut *notes))
             .unwrap_or_default()
+    }
+
+    /// Scheme output is captured instead of written to stdout.
+    /// `SchemeRuntime::eval_captured` brackets each REPL eval with
+    /// `begin_output_capture` and `finish_output_capture` so the text lands in
+    /// `ReplResult.output`.
+    pub fn begin_output_capture(&self) {
+        if let Ok(mut output) = self.output.lock() {
+            output.begin();
+        }
+    }
+
+    pub fn finish_output_capture(&self) -> String {
+        self.output
+            .lock()
+            .map(|mut output| output.finish())
+            .unwrap_or_default()
+    }
+
+    /// Append output produced by Scheme. Outside an eval there is no result to
+    /// attach it to, so it becomes a transcript note; it is never written to
+    /// the terminal, where it would leave ghost text across the ratatui frame.
+    pub fn append_output(&self, text: &str) {
+        let captured = self
+            .output
+            .lock()
+            .map(|mut output| output.push(text))
+            .unwrap_or(false);
+        if captured {
+            return;
+        }
+        let note = text.trim_end();
+        if note.is_empty() {
+            return;
+        }
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.push(note.to_string());
+        }
     }
 
     pub fn take_terminal_title(&self) -> Option<String> {
