@@ -19,6 +19,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
+use crate::transcript::SelectionMask;
+
 /// The details box is inset from the activity rows.
 const BOX_INDENT: u16 = 4;
 /// Leave a small gap before the scrollbar instead of touching it.
@@ -55,15 +57,19 @@ pub(crate) fn height(activity: &TurnActivity, width: u16) -> u16 {
 }
 
 /// Render the visible slice of an activity. `skip` is the number of rows
-/// scrolled off the top of the block.
+/// scrolled off the top of the block; `mask_row` is the index of `area.y` in
+/// the transcript's selection mask.
 pub(crate) fn render(
     activity: &TurnActivity,
     area: Rect,
     buf: &mut Buffer,
     skip: u16,
     theme: Theme,
+    mask: &mut SelectionMask,
+    mask_row: usize,
 ) -> ActivityArea {
     let rows = rows(activity, area.width);
+    let box_width = box_width(area.width);
     let mut hits = Vec::with_capacity(area.height as usize);
     for (offset, row) in rows
         .iter()
@@ -74,6 +80,7 @@ pub(crate) fn render(
         let y = area
             .y
             .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+        let row_index = mask_row.saturating_add(offset);
         let rect = Rect {
             y,
             height: 1,
@@ -96,12 +103,30 @@ pub(crate) fn render(
                     render_line(line, rect, buf, theme);
                 }
             }
-            Row::BoxTop(index) => render_box_top(*index, area.width, rect, buf, activity, theme),
+            Row::BoxTop(index) => {
+                if box_width.is_some() {
+                    mask.exclude_row(row_index);
+                }
+                render_box_top(*index, area.width, rect, buf, activity, theme);
+            }
             Row::BoxLine(index, text) => {
-                render_box_line(*index, text, area.width, rect, buf, activity, theme)
+                if let Some(box_width) = box_width {
+                    // The box is inset; `│ ` and ` │` are its border and one
+                    // cell of padding. The details between them stay selectable,
+                    // and the blank gutter before the box is chrome too.
+                    let left = BOX_INDENT;
+                    let right = BOX_INDENT.saturating_add(box_width);
+                    mask.exclude_range(row_index, 0, left);
+                    mask.exclude_range(row_index, left, left.saturating_add(2));
+                    mask.exclude_range(row_index, right.saturating_sub(2), right);
+                }
+                render_box_line(*index, text, area.width, rect, buf, activity, theme);
             }
             Row::BoxBottom(index) => {
-                render_box_bottom(*index, area.width, rect, buf, activity, theme)
+                if box_width.is_some() {
+                    mask.exclude_row(row_index);
+                }
+                render_box_bottom(*index, area.width, rect, buf, activity, theme);
             }
         }
         hits.push(hit);

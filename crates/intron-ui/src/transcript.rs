@@ -68,6 +68,87 @@ impl Selection {
     }
 }
 
+/// Which cells of a captured frame are selectable.
+///
+/// Rows and columns are relative to the owner: a snapshot's viewport for
+/// [`TranscriptSnapshot`], or the rendered line numbers for a Markdown block.
+/// A row with no recorded range is fully selectable; renderers add explicit
+/// exclusions for chrome (rails, box borders, table rules and separators).
+/// Ranges keep the mask compact: only chrome is stored, never one bool per
+/// display cell, so a long assistant reply does not allocate a grid.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SelectionMask {
+    excluded: Vec<Vec<std::ops::Range<u16>>>,
+}
+
+impl SelectionMask {
+    /// Append a selectable row and return its index. Markdown uses this while
+    /// building its output so line numbers and mask rows stay aligned.
+    pub fn push_row(&mut self) -> usize {
+        self.excluded.push(Vec::new());
+        self.excluded.len() - 1
+    }
+
+    /// Append another mask's rows at the end of this one.
+    pub fn append(&mut self, other: &Self) {
+        self.excluded.extend(other.excluded.iter().cloned());
+    }
+
+    /// Exclude a whole row, including every column a subsequent frame might
+    /// paint. Used for table rules, shell rules and activity box borders.
+    pub fn exclude_row(&mut self, row: usize) {
+        self.exclude_range(row, 0, u16::MAX);
+    }
+
+    /// Exclude `from..to` (display columns, `to` exclusive) on one row.
+    pub fn exclude_range(&mut self, row: usize, from: u16, to: u16) {
+        if from >= to {
+            return;
+        }
+        if self.excluded.len() <= row {
+            self.excluded.resize(row + 1, Vec::new());
+        }
+        let ranges = &mut self.excluded[row];
+        ranges.push(from..to);
+        ranges.sort_by_key(|range| range.start);
+        let mut merged: Vec<std::ops::Range<u16>> = Vec::with_capacity(ranges.len());
+        for range in ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        *ranges = merged;
+    }
+
+    /// Whether a display cell may take part in a selection.
+    pub fn is_selectable(&self, row: usize, col: u16) -> bool {
+        !self
+            .excluded
+            .get(row)
+            .is_some_and(|ranges| ranges.iter().any(|range| range.contains(&col)))
+    }
+
+    /// The excluded ranges on a row, for tests and for translating a Markdown
+    /// block into the transcript viewport.
+    pub fn exclusions(&self, row: usize) -> &[std::ops::Range<u16>] {
+        self.excluded.get(row).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// A row that is entirely chrome. Selection skips it when looking for the
+    /// first and last real line of a block.
+    fn row_is_excluded(&self, row: usize) -> bool {
+        self.excluded.get(row).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|range| range.start == 0 && range.end == u16::MAX)
+        })
+    }
+}
+
 /// The visible transcript, captured from the frame buffer during draw.
 ///
 /// A row is one entry per display cell. [`CellText::Continuation`] marks the
@@ -79,6 +160,10 @@ impl Selection {
 pub struct TranscriptSnapshot {
     area: Rect,
     rows: Vec<Vec<CellText>>,
+    /// Which cells are content and which are chrome. Rows default to fully
+    /// selectable; renderers exclude rails, borders, table rules, separators
+    /// and padding where they know the geometry.
+    mask: SelectionMask,
     /// Visible row ranges (relative, inclusive) of the blocks drawn last. A
     /// triple click uses this to select a whole wrapped message or activity.
     blocks: Vec<(usize, usize)>,
@@ -143,6 +228,7 @@ impl TranscriptSnapshot {
         Self {
             area,
             rows,
+            mask: SelectionMask::default(),
             blocks: Vec::new(),
             code_rows: HashMap::new(),
         }
@@ -179,8 +265,9 @@ impl TranscriptSnapshot {
 
     /// The plain text under a selection: partial first and last lines, full
     /// lines in between, joined with `\n`. Trailing spaces are dropped and the
-    /// leading indentation is kept. Code-panel chrome (the rail, the language
-    /// label and the panel padding) is never part of the result.
+    /// leading indentation is kept. Excluded chrome is skipped without
+    /// fragmenting the words around it: an excluded run inside a line becomes
+    /// one space, and a border-only line becomes an empty line.
     pub fn selection_text(&self, selection: Selection) -> String {
         let (start, end) = selection.normalized();
         let (Some(first), Some(last)) = (self.row_index(start.row), self.row_index(end.row)) else {
@@ -193,10 +280,24 @@ impl TranscriptSnapshot {
                 continue;
             };
             let mut text = String::new();
+            let mut gap = false;
             for (col, width, symbol) in char_spans(row) {
-                if col < to && col.saturating_add(width) > from {
-                    text.push_str(symbol);
+                if col >= to || col.saturating_add(width) <= from {
+                    continue;
                 }
+                if !self.mask.is_selectable(index, col as u16) {
+                    if !text.is_empty() {
+                        gap = true;
+                    }
+                    continue;
+                }
+                if gap {
+                    if !text.ends_with(char::is_whitespace) {
+                        text.push(' ');
+                    }
+                    gap = false;
+                }
+                text.push_str(symbol);
             }
             lines.push(text.trim_end().to_string());
         }
@@ -205,34 +306,31 @@ impl TranscriptSnapshot {
 
     /// The word under a double click. Runs of letters and digits (including
     /// `_`) are one word; whitespace and punctuation form their own runs. A
-    /// click on code chrome selects nothing.
+    /// click on chrome selects nothing because chrome is not selectable.
     pub fn word_selection(&self, pos: CellPos) -> Option<Selection> {
         let index = self.row_index(pos.row)?;
         let row = self.rows.get(index)?;
-        let code = self.code_rows.get(&index).copied();
-        if code.is_some_and(|code| code.label) {
-            return None;
-        }
         let col = self.column_offset(pos.col);
-        let min_col = if code.is_some() {
-            usize::from(TEXT_INSET)
-        } else {
-            0
-        };
-        if col < min_col {
+        if !self.mask.is_selectable(index, col as u16) {
             return None;
         }
         let spans = char_spans(row);
-        let index = spans.iter().position(|(start, width, _)| {
-            *start >= min_col && *start <= col && col < start + width
+        let position = spans.iter().position(|(start, width, _)| {
+            *start <= col && col < start + width && self.mask.is_selectable(index, *start as u16)
         })?;
-        let class = classify(spans[index].2);
-        let mut first = index;
-        while first > 0 && spans[first - 1].0 >= min_col && classify(spans[first - 1].2) == class {
+        let class = classify(spans[position].2);
+        let mut first = position;
+        while first > 0
+            && self.mask.is_selectable(index, spans[first - 1].0 as u16)
+            && classify(spans[first - 1].2) == class
+        {
             first -= 1;
         }
-        let mut last = index;
-        while last + 1 < spans.len() && classify(spans[last + 1].2) == class {
+        let mut last = position;
+        while last + 1 < spans.len()
+            && self.mask.is_selectable(index, spans[last + 1].0 as u16)
+            && classify(spans[last + 1].2) == class
+        {
             last += 1;
         }
         let start = spans[first].0;
@@ -244,10 +342,9 @@ impl TranscriptSnapshot {
     }
 
     /// The whole rendered block (a wrapped message or activity) under a triple
-    /// click, or the visible line when the block range is unknown. Panel
-    /// padding is blank and therefore excluded; the accent rail is chrome, not
-    /// text, so the selection starts at the prose. A code block selects only
-    /// its code rows: the rail, padding and language label stay out.
+    /// click, or the visible line when the block range is unknown. The first
+    /// and last rows with selectable content bound the selection; excluded
+    /// padding and borders never become the anchor or cursor.
     pub fn block_selection(&self, pos: CellPos) -> Option<Selection> {
         let index = self.row_index(pos.row)?;
         if let Some(code) = self.code_rows.get(&index).copied()
@@ -269,20 +366,11 @@ impl TranscriptSnapshot {
         let Some(last) = (first..=last).rev().find(|row| !self.row_is_blank(*row)) else {
             return self.line_selection(pos);
         };
-        let first_row = self.rows.get(first)?;
-        let last_row = self.rows.get(last)?;
-        let start = if first_row.first().and_then(CellText::symbol) == Some("┃") {
-            usize::from(PANEL_INSET)
-        } else {
-            0
-        };
-        let start = start.min(first_row.len().saturating_sub(1));
+        let start = self.first_selectable_col(first)?;
+        let end = self.last_selectable_col(last)?;
         Some(Selection::new(
             CellPos::new(self.area.y + first as u16, self.area.x + start as u16),
-            CellPos::new(
-                self.area.y + last as u16,
-                self.area.x + last_row.len().saturating_sub(1) as u16,
-            ),
+            CellPos::new(self.area.y + last as u16, self.area.x + end as u16),
         ))
     }
 
@@ -303,16 +391,11 @@ impl TranscriptSnapshot {
             .copied()
             .filter(|index| self.row_code_end(*index).is_some())
             .max()?;
-        let last_col = self.row_code_end(last)?;
-        let first_row = self.rows.get(first)?;
-        let start = first_row
-            .first()
-            .and_then(CellText::symbol)
-            .filter(|symbol| *symbol == code_panel::RAIL)
-            .map_or(0, |_| usize::from(TEXT_INSET));
+        let start = self.first_selectable_col(first)?;
+        let end = self.last_selectable_col(last)?;
         Some(Selection::new(
             CellPos::new(self.area.y + first as u16, self.area.x + start as u16),
-            CellPos::new(self.area.y + last as u16, self.area.x + last_col as u16),
+            CellPos::new(self.area.y + last as u16, self.area.x + end as u16),
         ))
     }
 
@@ -323,7 +406,8 @@ impl TranscriptSnapshot {
         char_spans(row)
             .into_iter()
             .filter(|(col, _, symbol)| {
-                *col >= usize::from(TEXT_INSET) && symbol.chars().any(|ch| !ch.is_whitespace())
+                self.mask.is_selectable(index, *col as u16)
+                    && symbol.chars().any(|ch| !ch.is_whitespace())
             })
             .map(|(col, width, _)| col + width - 1)
             .max()
@@ -332,41 +416,53 @@ impl TranscriptSnapshot {
     /// The whole visible line under a triple click, ignoring block ranges.
     pub fn line_selection(&self, pos: CellPos) -> Option<Selection> {
         let index = self.row_index(pos.row)?;
-        let row = self.rows.get(index)?;
-        let code = self.code_rows.get(&index).copied();
-        if code.is_some_and(|code| code.label) {
-            return None;
-        }
-        let start = if code.is_some() {
-            usize::from(TEXT_INSET)
-        } else if row.first().and_then(CellText::symbol) == Some("┃") {
-            usize::from(PANEL_INSET)
-        } else {
-            0
-        };
-        let start = start.min(row.len().saturating_sub(1));
+        let start = self.first_selectable_col(index)?;
+        let end = self.last_selectable_col(index)?;
         Some(Selection::new(
             CellPos::new(pos.row, self.area.x + start as u16),
-            CellPos::new(pos.row, self.area.x + row.len().saturating_sub(1) as u16),
+            CellPos::new(pos.row, self.area.x + end as u16),
         ))
+    }
+
+    /// The leftmost display column with a selectable cell, including a space
+    /// that is real content such as indentation.
+    fn first_selectable_col(&self, index: usize) -> Option<usize> {
+        let row = self.rows.get(index)?;
+        char_spans(row).into_iter().find_map(|(col, width, _)| {
+            (0..width)
+                .any(|offset| self.mask.is_selectable(index, (col + offset) as u16))
+                .then_some(col)
+        })
+    }
+
+    /// The rightmost display column with a selectable cell.
+    fn last_selectable_col(&self, index: usize) -> Option<usize> {
+        let row = self.rows.get(index)?;
+        char_spans(row)
+            .into_iter()
+            .rev()
+            .find_map(|(col, width, _)| {
+                (0..width)
+                    .any(|offset| self.mask.is_selectable(index, (col + offset) as u16))
+                    .then_some(col + width - 1)
+            })
     }
 
     fn row_is_blank(&self, index: usize) -> bool {
         let Some(row) = self.rows.get(index) else {
             return true;
         };
-        let chrome = if row.first().and_then(CellText::symbol) == Some("┃") {
-            usize::from(PANEL_INSET)
-        } else {
-            0
-        };
-        char_spans(row)
-            .iter()
-            .all(|(col, _, symbol)| *col < chrome || symbol.chars().all(char::is_whitespace))
+        if self.mask.row_is_excluded(index) {
+            return true;
+        }
+        char_spans(row).iter().all(|(col, _, symbol)| {
+            !self.mask.is_selectable(index, *col as u16) || symbol.chars().all(char::is_whitespace)
+        })
     }
 
-    /// Paint the selection background over the cells under `selection`. A wide
-    /// glyph is painted by its span, so both of its columns are highlighted.
+    /// Paint the selection background over the selectable cells under
+    /// `selection`. A wide glyph is painted by its span, so both of its columns
+    /// are highlighted, but chrome never receives the highlight.
     pub fn paint_selection(&self, selection: Selection, buf: &mut Buffer, style: Style) {
         let (start, end) = selection.normalized();
         let (Some(first), Some(last)) = (self.row_index(start.row), self.row_index(end.row)) else {
@@ -381,6 +477,9 @@ impl TranscriptSnapshot {
             for (col, width, _) in char_spans(row) {
                 if col < to && col.saturating_add(width) > from {
                     for offset in 0..width {
+                        if !self.mask.is_selectable(index, (col + offset) as u16) {
+                            continue;
+                        }
                         let x = self.area.x + (col + offset) as u16;
                         if x >= self.area.right() {
                             break;
@@ -412,10 +511,7 @@ impl TranscriptSnapshot {
         start: CellPos,
         end: CellPos,
     ) -> Option<(usize, usize)> {
-        if self.code_rows.get(&index).is_some_and(|code| code.label) {
-            return None;
-        }
-        let mut from = if index == first {
+        let from = if index == first {
             self.column_offset(start.col)
         } else {
             0
@@ -425,17 +521,6 @@ impl TranscriptSnapshot {
         } else {
             row.len()
         };
-        if self.code_rows.contains_key(&index) {
-            // A code row starts with a rail and one padding cell. Keep them out
-            // even when the selection begins at the panel edge or spans into
-            // the row from prose above.
-            from = from.max(usize::from(TEXT_INSET));
-        } else if from == 0 && row.first().and_then(CellText::symbol) == Some("┃") {
-            // A row drawn with the user-panel rail starts with chrome, not text.
-            // Skipping it on every row keeps a multi-row selection from copying
-            // a column of `┃` when the selection touches the panel edge.
-            from = usize::from(PANEL_INSET).min(to);
-        }
         Some((from, to.min(row.len())))
     }
 }
@@ -535,6 +620,9 @@ pub struct Transcript<'a> {
     activities: &'a RefCell<HashMap<usize, TurnActivity>>,
     /// Compact `!` output panels, keyed by their placeholder block.
     shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
+    /// Markdown chrome (table rules/separators, code rails and labels), keyed
+    /// by the assistant block it was laid out for.
+    markdown_masks: &'a RefCell<HashMap<usize, SelectionMask>>,
     /// Where each activity block was drawn last; the app uses it for clicks.
     activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
     /// The frame buffer is sampled here after painting, for mouse selection.
@@ -550,10 +638,12 @@ pub struct Transcript<'a> {
 }
 
 impl<'a> Transcript<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         messages: &'a MessageList,
         activities: &'a RefCell<HashMap<usize, TurnActivity>>,
         shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
+        markdown_masks: &'a RefCell<HashMap<usize, SelectionMask>>,
         activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
         snapshot: &'a RefCell<TranscriptSnapshot>,
         theme: Theme,
@@ -563,6 +653,7 @@ impl<'a> Transcript<'a> {
             messages,
             activities,
             shell_blocks,
+            markdown_masks,
             activity_areas,
             snapshot,
             theme,
@@ -670,6 +761,7 @@ impl Scrollable for Transcript<'_> {
         let mut y = 0u16;
         let mut blocks = Vec::new();
         let mut code_rows: HashMap<usize, CodeRow> = HashMap::new();
+        let mut mask = SelectionMask::default();
         let mut panel_seq = 0usize;
         for (index, block) in self.messages.blocks().iter().enumerate() {
             let height = self.cached_height(index, block, area.width);
@@ -702,16 +794,33 @@ impl Scrollable for Transcript<'_> {
                 height: screen_height,
             };
             if let Some(shell) = self.shell_blocks.borrow().get(&index) {
-                crate::shell_block::render(shell, rect, buf, skip, self.theme);
+                crate::shell_block::render(
+                    shell,
+                    rect,
+                    buf,
+                    skip,
+                    self.theme,
+                    &mut mask,
+                    screen_offset,
+                );
                 continue;
             }
             if let Some(activity) = self.activities.borrow().get(&index) {
-                let area = crate::activity::render(activity, rect, buf, skip, self.theme);
+                let area = crate::activity::render(
+                    activity,
+                    rect,
+                    buf,
+                    skip,
+                    self.theme,
+                    &mut mask,
+                    screen_offset,
+                );
                 self.activity_areas.borrow_mut().insert(index, area);
                 continue;
             }
             match block {
                 ContentBlock::Message { role, content } => {
+                    let markdown_masks = self.markdown_masks.borrow();
                     let rows = render_message(
                         buf,
                         rect,
@@ -722,6 +831,9 @@ impl Scrollable for Transcript<'_> {
                         self.user_rail,
                         area.width,
                         &mut panel_seq,
+                        &mut mask,
+                        screen_offset,
+                        markdown_masks.get(&index),
                     );
                     for (row, kind) in rows {
                         if row >= area.y && row < area.bottom() {
@@ -749,6 +861,7 @@ impl Scrollable for Transcript<'_> {
         // Snapshot what was actually painted, before the selection overlay is
         // applied. Copying then returns the visible text, wraps included.
         let mut snapshot = TranscriptSnapshot::capture(area, buf);
+        snapshot.mask = mask;
         snapshot.blocks = blocks;
         snapshot.code_rows = code_rows;
         *self.snapshot.borrow_mut() = snapshot;
@@ -766,6 +879,9 @@ fn render_message(
     user_rail: ratatui::style::Color,
     width: u16,
     panel_seq: &mut usize,
+    mask: &mut SelectionMask,
+    mask_row: usize,
+    markdown: Option<&SelectionMask>,
 ) -> Vec<(u16, CodeRow)> {
     let text_width = if role == Role::User {
         width.saturating_sub(PANEL_INSET)
@@ -785,8 +901,9 @@ fn render_message(
     let text_end = text_start.saturating_add(lines);
     let visible_start = skip.max(text_start);
     let visible_end = skip.saturating_add(rect.height).min(text_end);
-    let code_rows =
-        code_rows_for_message(content, role, text_width, rect, skip, text_start, panel_seq);
+    let code_rows = decorate_message_rows(
+        content, role, text_width, rect, skip, text_start, panel_seq, mask, mask_row, markdown,
+    );
     let text_x = if role == Role::User {
         rect.x.saturating_add(PANEL_INSET)
     } else {
@@ -795,8 +912,12 @@ fn render_message(
 
     if role == Role::User {
         // A panel only for the user's own message, like OpenCode. The accent
-        // rail sits on the panel edge, not on every block.
+        // rail sits on the panel edge, not on every block. The rail and the
+        // cell after it are chrome; the prose starts at `PANEL_INSET`.
         let style = Style::default().bg(theme.element_bg);
+        for offset in 0..rect.height {
+            mask.exclude_range(mask_row.saturating_add(usize::from(offset)), 0, PANEL_INSET);
+        }
         for y in rect.y..rect.y.saturating_add(rect.height) {
             for x in rect.x..rect.x.saturating_add(rect.width) {
                 if let Some(cell) = buf.cell_mut((x, y)) {
@@ -827,11 +948,13 @@ fn render_message(
     code_rows
 }
 
-/// Map the rendered code-panel lines of an assistant message onto screen rows,
-/// so the selection snapshot can tell code text from its chrome. Prose wraps,
-/// but a code line is clipped to one row; the cumulative wrapped height still
-/// gives the correct row for either.
-fn code_rows_for_message(
+/// Map the rendered lines of an assistant message onto the selection mask and
+/// onto code-panel metadata. Prose wraps, but a code line is clipped to one
+/// row; the cumulative wrapped height still gives the correct row for either.
+/// Markdown exclusions (tables and code panels) are written where the lines
+/// actually land, without re-parsing or re-rendering the Markdown.
+#[allow(clippy::too_many_arguments)]
+fn decorate_message_rows(
     content: &Text,
     role: Role,
     text_width: u16,
@@ -839,6 +962,9 @@ fn code_rows_for_message(
     skip: u16,
     text_start: u16,
     panel_seq: &mut usize,
+    mask: &mut SelectionMask,
+    mask_row: usize,
+    markdown: Option<&SelectionMask>,
 ) -> Vec<(u16, CodeRow)> {
     if role != Role::Assistant || rect.height == 0 {
         return Vec::new();
@@ -847,7 +973,7 @@ fn code_rows_for_message(
     let mut wrapped = text_start;
     let mut current_panel: Option<usize> = None;
     let mut rows = Vec::new();
-    for line in &content.lines {
+    for (line_index, line) in content.lines.iter().enumerate() {
         let text: String = line
             .spans
             .iter()
@@ -868,15 +994,25 @@ fn code_rows_for_message(
             }
             None => current_panel = None,
         }
-        if let Some(panel) = current_panel {
-            let label = matches!(kind, Some(code_panel::LineKind::Label));
-            for offset in 0..height {
-                let content_row = wrapped.saturating_add(offset);
-                if content_row >= skip && content_row < skip.saturating_add(rect.height) {
-                    rows.push((
-                        rect.y + content_row.saturating_sub(skip),
-                        CodeRow { panel, label },
-                    ));
+        let label = matches!(kind, Some(code_panel::LineKind::Label));
+        for offset in 0..height {
+            let content_row = wrapped.saturating_add(offset);
+            if content_row < skip || content_row >= skip.saturating_add(rect.height) {
+                continue;
+            }
+            let screen_row = rect.y + content_row.saturating_sub(skip);
+            let index = mask_row.saturating_add(usize::from(content_row.saturating_sub(skip)));
+            if let Some(code) = current_panel {
+                if label {
+                    mask.exclude_row(index);
+                } else {
+                    mask.exclude_range(index, 0, TEXT_INSET);
+                }
+                rows.push((screen_row, CodeRow { panel: code, label }));
+            }
+            if let Some(markdown) = markdown {
+                for range in markdown.exclusions(line_index) {
+                    mask.exclude_range(index, range.start, range.end);
                 }
             }
         }
@@ -946,6 +1082,8 @@ mod tests {
     use super::*;
     use intron_core::palette::Palette;
     use promptui_core::widgets::message_list::Message;
+    use promptui_core::widgets::turn_activity::{ActivityItem, ActivityKind};
+    use ratatui::style::Color;
 
     /// Build a snapshot the same way the draw path does: paint rows into a
     /// buffer and sample it. This exercises the wide-glyph continuation
@@ -971,15 +1109,46 @@ mod tests {
             crate::markdown::TableStyle::default(),
         );
         let mut messages = MessageList::new(theme);
-        messages.push(Message::styled(Role::Assistant, content));
+        messages.push(Message::styled(Role::Assistant, content.text));
         let activities = RefCell::new(HashMap::new());
         let shell_blocks = RefCell::new(HashMap::new());
+        let markdown_masks = RefCell::new(HashMap::from([(0, content.mask)]));
         let activity_areas = RefCell::new(HashMap::new());
         let snapshot = RefCell::new(TranscriptSnapshot::default());
         let transcript = Transcript::new(
             &messages,
             &activities,
             &shell_blocks,
+            &markdown_masks,
+            &activity_areas,
+            &snapshot,
+            theme,
+            theme.secondary,
+        );
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        transcript.render_scrolled(area, &mut buf, 0);
+        snapshot.into_inner()
+    }
+
+    /// Render an arbitrary set of blocks and their side tables through the
+    /// same path the app uses.
+    fn render_custom(
+        messages: &MessageList,
+        activities: &RefCell<HashMap<usize, TurnActivity>>,
+        shell_blocks: &RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
+        markdown_masks: &RefCell<HashMap<usize, SelectionMask>>,
+        width: u16,
+        height: u16,
+    ) -> TranscriptSnapshot {
+        let theme = crate::theme::theme_from_palette(Palette::default());
+        let activity_areas = RefCell::new(HashMap::new());
+        let snapshot = RefCell::new(TranscriptSnapshot::default());
+        let transcript = Transcript::new(
+            messages,
+            activities,
+            shell_blocks,
+            markdown_masks,
             &activity_areas,
             &snapshot,
             theme,
@@ -1005,6 +1174,14 @@ mod tests {
         (0..snapshot.rows.len())
             .find(|index| row_text(snapshot, *index).contains(needle))
             .unwrap_or_else(|| panic!("no row contains {needle:?}"))
+    }
+
+    /// A display column, not a byte offset: box-drawing glyphs are multi-byte.
+    fn column_of(text: &str, needle: &str) -> usize {
+        let byte = text
+            .find(needle)
+            .unwrap_or_else(|| panic!("no row contains {needle:?}"));
+        text[..byte].chars().count()
     }
 
     const CODE_MARKDOWN: &str = "Here is code:\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n";
@@ -1086,6 +1263,239 @@ mod tests {
         assert_eq!(snapshot.selection_text(selection), "");
     }
 
+    const TABLE_MARKDOWN: &str = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+
+    #[test]
+    fn a_table_selection_copies_cells_without_rules_or_separators() {
+        let snapshot = rendered(TABLE_MARKDOWN, 40, 10);
+        let header = find_row(&snapshot, " A ");
+        let body = find_row(&snapshot, " 1 ");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(header as u16, 0),
+            CellPos::new(body as u16, 20),
+        ));
+        assert_eq!(text, "A B\n\n1 2");
+        for forbidden in ["│", "─", "┌", "┬", "┐", "├", "┼", "┤", "└", "┴", "┘"]
+        {
+            assert!(!text.contains(forbidden), "{forbidden:?} leaked: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_from_prose_into_a_table_copies_prose_and_cells_only() {
+        let snapshot = rendered("intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n", 40, 12);
+        let prose = find_row(&snapshot, "intro");
+        let body = find_row(&snapshot, " 1 ");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(prose as u16, 0),
+            CellPos::new(body as u16, 20),
+        ));
+        assert!(text.starts_with("intro\n"), "{text:?}");
+        assert!(text.contains("A B"), "{text:?}");
+        assert!(text.contains("1 2"), "{text:?}");
+        for forbidden in ["│", "─", "┌", "┬", "┐", "├", "┼", "┤", "└", "┴", "┘"]
+        {
+            assert!(!text.contains(forbidden), "{forbidden:?} leaked: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_pipe_inside_a_table_cell_is_content_not_a_separator() {
+        let snapshot = rendered("| Key | Note |\n| --- | --- |\n| 1 | a \\| b |", 40, 10);
+        let row = find_row(&snapshot, "a | b");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(row as u16, 0),
+            CellPos::new(row as u16, 39),
+        ));
+        assert!(text.contains("a | b"), "the escaped pipe leaked: {text:?}");
+        assert!(!text.contains('│'), "a separator leaked: {text:?}");
+    }
+
+    #[test]
+    fn word_selection_works_in_a_table_cell_and_shell_output() {
+        let table = rendered(TABLE_MARKDOWN, 40, 10);
+        let header = find_row(&table, " A ");
+        let column = column_of(&row_text(&table, header), "A");
+        let selection = table
+            .word_selection(CellPos::new(header as u16, column as u16))
+            .expect("A is selectable");
+        assert_eq!(table.selection_text(selection), "A");
+
+        let theme = crate::theme::theme_from_palette(Palette::default());
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::plain(Role::System, String::new()));
+        let mut block = crate::shell_block::ShellBlock::new("echo");
+        block.finish("hello world", false);
+        let shell_blocks = RefCell::new(HashMap::from([(0, block)]));
+        let activities = RefCell::new(HashMap::new());
+        let markdown_masks = RefCell::new(HashMap::new());
+        let snapshot = render_custom(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &markdown_masks,
+            40,
+            10,
+        );
+        let output = find_row(&snapshot, "hello world");
+        let column = column_of(&row_text(&snapshot, output), "world");
+        let selection = snapshot
+            .word_selection(CellPos::new(output as u16, column as u16))
+            .expect("the shell output word is selectable");
+        assert_eq!(snapshot.selection_text(selection), "world");
+    }
+
+    #[test]
+    fn a_shell_panel_copies_only_its_output_body() {
+        let theme = crate::theme::theme_from_palette(Palette::default());
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::plain(Role::System, String::new()));
+        let mut block = crate::shell_block::ShellBlock::new("pwd");
+        block.finish("/tmp/project", false);
+        let shell_blocks = RefCell::new(HashMap::from([(0, block)]));
+        let activities = RefCell::new(HashMap::new());
+        let markdown_masks = RefCell::new(HashMap::new());
+        let snapshot = render_custom(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &markdown_masks,
+            40,
+            10,
+        );
+
+        let top = find_row(&snapshot, "$ pwd");
+        let bottom = find_row(&snapshot, "╰");
+        let output = find_row(&snapshot, "/tmp/project");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(top as u16, 0),
+            CellPos::new(bottom as u16, 39),
+        ));
+        assert_eq!(text.trim(), "/tmp/project");
+        for forbidden in ['$', '╭', '╮', '╰', '╯', '│', '─'] {
+            assert!(!text.contains(forbidden), "{forbidden:?} leaked: {text:?}");
+        }
+
+        let selection = snapshot
+            .block_selection(CellPos::new(output as u16, 5))
+            .expect("the output row is selectable");
+        assert_eq!(snapshot.selection_text(selection), "/tmp/project");
+    }
+
+    #[test]
+    fn an_expanded_activity_box_copies_details_without_its_border() {
+        let theme = crate::theme::theme_from_palette(Palette::default());
+        let mut activity = TurnActivity::new(theme);
+        activity.push(
+            ActivityItem::new(ActivityKind::Thought, "checking")
+                .with_details("first detail\nsecond detail"),
+        );
+        activity.toggle_summary();
+        activity.toggle_item(0);
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::plain(Role::System, String::new()));
+        let activities = RefCell::new(HashMap::from([(0, activity)]));
+        let shell_blocks = RefCell::new(HashMap::new());
+        let markdown_masks = RefCell::new(HashMap::new());
+        let snapshot = render_custom(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &markdown_masks,
+            60,
+            14,
+        );
+
+        let top = find_row(&snapshot, "╭");
+        let bottom = find_row(&snapshot, "╰");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(top as u16, 0),
+            CellPos::new(bottom as u16, 59),
+        ));
+        assert!(text.contains("first detail"), "{text:?}");
+        assert!(text.contains("second detail"), "{text:?}");
+        for forbidden in ['╭', '╮', '╰', '╯', '│', '─'] {
+            assert!(!text.contains(forbidden), "{forbidden:?} leaked: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_user_panel_selection_excludes_the_rail() {
+        let theme = crate::theme::theme_from_palette(Palette::default());
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::plain(Role::User, "hello there"));
+        let activities = RefCell::new(HashMap::new());
+        let shell_blocks = RefCell::new(HashMap::new());
+        let markdown_masks = RefCell::new(HashMap::new());
+        let snapshot = render_custom(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &markdown_masks,
+            40,
+            8,
+        );
+
+        let row = find_row(&snapshot, "hello there");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(0, 0),
+            CellPos::new(row as u16, 39),
+        ));
+        assert_eq!(text.trim(), "hello there");
+        assert!(!text.contains('┃'), "the rail leaked: {text:?}");
+
+        let selection = snapshot
+            .block_selection(CellPos::new(row as u16, 5))
+            .expect("the user text is selectable");
+        assert_eq!(snapshot.selection_text(selection), "hello there");
+    }
+
+    #[test]
+    fn paint_selection_never_highlights_table_chrome() {
+        let snapshot = rendered(TABLE_MARKDOWN, 40, 10);
+        let header = find_row(&snapshot, " A ");
+        let body = find_row(&snapshot, " 1 ");
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        let highlight = Style::default().fg(Color::Red);
+        snapshot.paint_selection(
+            Selection::new(
+                CellPos::new(header as u16, 0),
+                CellPos::new(body as u16, 20),
+            ),
+            &mut buf,
+            highlight,
+        );
+
+        let text = row_text(&snapshot, header);
+        let a = column_of(&text, "A") as u16;
+        let border = column_of(&text, "│") as u16;
+        assert_eq!(
+            buf.cell((a, header as u16)).map(|cell| cell.fg),
+            Some(Color::Red),
+            "cell text takes the highlight"
+        );
+        assert_ne!(
+            buf.cell((border, header as u16)).map(|cell| cell.fg),
+            Some(Color::Red),
+            "the separator must not be highlighted"
+        );
+        let rule = header.saturating_sub(1) as u16;
+        assert_ne!(
+            buf.cell((0, rule)).map(|cell| cell.fg),
+            Some(Color::Red),
+            "the rule row must not be highlighted"
+        );
+    }
+
+    #[test]
+    fn a_border_only_selection_line_copies_nothing() {
+        let snapshot = rendered(TABLE_MARKDOWN, 40, 10);
+        let top = find_row(&snapshot, "╭");
+        let selection = Selection::new(CellPos::new(top as u16, 0), CellPos::new(top as u16, 20));
+        assert_eq!(snapshot.selection_text(selection), "");
+    }
+
     #[test]
     fn selection_text_keeps_partial_first_and_last_lines() {
         let snapshot = snapshot(&["hello world", "second line", "third"], 20);
@@ -1144,7 +1554,8 @@ mod tests {
 
     #[test]
     fn a_triple_click_line_selection_skips_the_user_panel_rail() {
-        let snapshot = snapshot(&["┃ hello there"], 20);
+        let mut snapshot = snapshot(&["┃ hello there"], 20);
+        snapshot.mask.exclude_range(0, 0, PANEL_INSET);
         let selection = snapshot
             .line_selection(CellPos::new(0, 5))
             .expect("the row exists");
@@ -1164,8 +1575,12 @@ mod tests {
             ],
             20,
         );
-        // Two rendered blocks. The first includes the user panel's blank
-        // padding rows, which must not become empty lines in the copy.
+        // The user panel's rail and padding are chrome. Its blank padding rows
+        // must not become empty lines in the copy.
+        for row in 0..4 {
+            snapshot.mask.exclude_range(row, 0, PANEL_INSET);
+        }
+        // Two rendered blocks.
         snapshot.blocks = vec![(0, 3), (5, 5)];
         let selection = snapshot
             .block_selection(CellPos::new(1, 5))
