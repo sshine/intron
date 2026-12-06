@@ -37,6 +37,23 @@ pub fn color(rgb: Rgb) -> Color {
     Color::Rgb(rgb.r, rgb.g, rgb.b)
 }
 
+/// The two colours a fenced-code panel derives from the palette: its surface
+/// and its left rail. The code surface is a real panel, distinct from the
+/// transparent transcript and from the user prompt's `element_bg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeSurface {
+    pub bg: Color,
+    pub rail: Color,
+}
+
+pub fn code_surface(palette: Palette) -> CodeSurface {
+    let colors = palette.colors();
+    CodeSurface {
+        bg: color(colors.code_bg),
+        rail: color(colors.accent),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +89,14 @@ mod tests {
         assert_eq!(theme.info, Color::Rgb(108, 145, 255));
         // Red remains the semantic failure colour.
         assert_eq!(theme.error, Color::Rgb(0xe0, 0x6c, 0x75));
+    }
+
+    #[test]
+    fn the_code_surface_is_its_own_panel_with_a_palette_rail() {
+        let palette = Palette::default();
+        let surface = code_surface(palette);
+        assert_ne!(surface.bg, theme_from_palette(palette).element_bg);
+        assert_eq!(surface.bg, color(palette.colors().code_bg));
+        assert_eq!(surface.rail, color(palette.colors().accent));
     }
 }

@@ -34,6 +34,9 @@ const BG: Rgb = Rgb::new(0x0a, 0x0a, 0x0a);
 const PANEL_BG: Rgb = Rgb::new(0x14, 0x14, 0x14);
 const ELEMENT_BG: Rgb = Rgb::new(0x1e, 0x1e, 0x1e);
 const BORDER: Rgb = Rgb::new(0x30, 0x30, 0x30);
+/// The fenced-code surface. Slightly cooler and darker than the user prompt's
+/// `element_bg`, so a code block reads as its own panel without a border.
+const CODE_BG: Rgb = Rgb::new(0x13, 0x16, 0x1d);
 
 /// An opaque 24-bit colour, stored as bytes so no colour-parsing crate is
 /// needed in the contract hub.
@@ -167,6 +170,8 @@ pub struct ThemeColors {
     pub panel_bg: Rgb,
     pub element_bg: Rgb,
     pub border: Rgb,
+    /// The fenced-code panel surface.
+    pub code_bg: Rgb,
 }
 
 impl Palette {
@@ -194,6 +199,7 @@ impl Palette {
             panel_bg: PANEL_BG,
             element_bg: ELEMENT_BG,
             border: BORDER,
+            code_bg: CODE_BG,
         }
     }
 
@@ -231,6 +237,7 @@ impl Palette {
             "panelBg": colors.panel_bg.to_hex(),
             "elementBg": colors.element_bg.to_hex(),
             "border": colors.border.to_hex(),
+            "codeBg": colors.code_bg.to_hex(),
             "orangeShades": self
                 .orange_shades()
                 .iter()

@@ -2,9 +2,11 @@
 
 mod activity;
 mod clipboard;
+mod code_panel;
 mod log;
 mod markdown;
 mod shell_block;
+mod syntax;
 mod theme;
 mod transcript;
 
@@ -2022,7 +2024,7 @@ impl App {
         {
             *content = markdown_text(
                 &display_text(text),
-                self.theme,
+                self.palette,
                 self.assistant_width.max(1),
                 self.table_style,
             );
