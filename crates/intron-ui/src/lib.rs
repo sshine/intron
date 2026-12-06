@@ -39,7 +39,7 @@ use activity::ActivityHit;
 use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
-use intron_core::selection::ModelChoice;
+use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
@@ -59,6 +59,31 @@ use promptui_core::widgets::turn_activity::{
 use scroll::{ScrollAccumulator, WheelDirection};
 use shell_block::ShellBlock;
 use transcript::{CellPos, Selection, SelectionState, Transcript, TranscriptSnapshot};
+
+/// Why a model list was requested. The cache is warmed at boot; the full
+/// picker only opens when the user asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelRequest {
+    Cache,
+    Picker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgumentKind {
+    Models,
+    Efforts,
+}
+
+/// The `/model` argument completion. `key` identifies the parsed tokens so a
+/// sync with the same query keeps the highlighted row, while new input resets
+/// the selection to the best match.
+struct ArgumentCompletion {
+    popup: Popup<PopupEntry>,
+    kind: ArgumentKind,
+    key: String,
+    /// The resolved model in `Efforts` mode.
+    model: Option<String>,
+}
 
 pub struct App {
     worker: Worker,
@@ -85,6 +110,8 @@ pub struct App {
     should_quit: bool,
     activity: String,
     model: String,
+    /// The effective reasoning effort for `model`, when it advertises levels.
+    effort: Option<String>,
     session_id: String,
     cwd: String,
     context_tokens: u64,
@@ -139,6 +166,24 @@ pub struct App {
     model_picker: Option<Popup<PopupEntry>>,
     model_tx: mpsc::UnboundedSender<Result<Vec<ModelChoice>, String>>,
     model_rx: mpsc::UnboundedReceiver<Result<Vec<ModelChoice>, String>>,
+    /// The last fetched model choices, so `/model` argument completion renders
+    /// immediately after the first fetch and can resolve a fuzzy query.
+    model_choices: Vec<ModelChoice>,
+    models_loading: bool,
+    /// A fetch was started for `/model` with no arguments (the full picker),
+    /// not merely to warm the argument cache.
+    model_picker_pending: bool,
+    /// A model command that arrived before the model list did.
+    pending_model_apply: Option<(String, Option<String>)>,
+    /// `/model <query>` and `/model <model> <effort>` completion.
+    argument_completion: Option<ArgumentCompletion>,
+    /// The composer text that Esc dismissed, so a per-key sync does not reopen
+    /// the same completion until the text changes.
+    argument_dismissed: Option<String>,
+    /// `/effort` with no arguments lists the current model's levels.
+    effort_picker: Option<Popup<PopupEntry>>,
+    /// `/effort` asked for the picker before the model cache was ready.
+    effort_picker_pending: bool,
     input_state: TextInputState,
     input_area: Rect,
     quit_modal: bool,
@@ -183,6 +228,7 @@ impl App {
         input.set_max_height(8);
         let session_id = worker.session_id();
         let model = worker.model();
+        let effort = worker.effort();
         let state = worker.state_json();
         let cwd = state
             .get("cwd")
@@ -204,7 +250,7 @@ impl App {
             Role::System,
             "intron · type a prompt, /help for commands, ,expr for Scheme, ! at an empty composer for a shell command",
         ));
-        Self {
+        let mut app = Self {
             events: worker.subscribe(),
             worker,
             theme,
@@ -221,6 +267,7 @@ impl App {
             should_quit: false,
             activity: "ready".to_string(),
             model,
+            effort,
             session_id,
             cwd,
             context_tokens: 0,
@@ -255,6 +302,14 @@ impl App {
             model_picker: None,
             model_tx,
             model_rx,
+            model_choices: Vec::new(),
+            models_loading: false,
+            model_picker_pending: false,
+            pending_model_apply: None,
+            argument_completion: None,
+            argument_dismissed: None,
+            effort_picker: None,
+            effort_picker_pending: false,
             input_state: TextInputState::default(),
             input_area: Rect::default(),
             quit_modal: false,
@@ -267,7 +322,11 @@ impl App {
             selection: SelectionState::default(),
             last_click: None,
             flash: None,
-        }
+        };
+        // Warm the model cache so `/model hai` can rank as soon as the first
+        // key arrives. This never blocks the first frame.
+        app.request_models(ModelRequest::Cache);
+        app
     }
 
     pub async fn run(mut self, log: Arc<TuiLog>) -> io::Result<()> {
@@ -676,6 +735,14 @@ impl App {
                 };
                 if let Some(picker) = self.model_picker.as_mut() {
                     picker.render(anchor, area, frame.buffer_mut());
+                } else if let Some(picker) = self.effort_picker.as_mut() {
+                    picker.render(anchor, area, frame.buffer_mut());
+                } else if let Some(completion) = self
+                    .argument_completion
+                    .as_mut()
+                    .filter(|completion| completion.popup.is_open())
+                {
+                    completion.popup.render(anchor, area, frame.buffer_mut());
                 } else if self.command_popup.is_visible() {
                     self.command_popup.render(anchor, area, frame.buffer_mut());
                 }
@@ -757,7 +824,7 @@ impl App {
         let theme = self.theme;
         let path = shorten_home(&self.cwd);
         let scheme_right = self.status_right(1);
-        let right_text = status_right_text(&self.model, &scheme_right);
+        let right_text = status_right_text(&self.model, self.effort.as_deref(), &scheme_right);
         let right_width = display_width(&right_text);
         let scheme_left = self.status_left(1);
         let mut left_text = status_left_text(&path, &self.session_id, &scheme_left);
@@ -1393,8 +1460,32 @@ impl App {
         if self.model_picker.is_some() {
             return self.handle_model_picker_key(input);
         }
+        if self.effort_picker.is_some() {
+            return self.handle_effort_picker_key(input);
+        }
+        if self
+            .argument_completion
+            .as_ref()
+            .is_some_and(|completion| completion.popup.is_open())
+        {
+            return self.handle_argument_completion_key(input);
+        }
         if self.command_popup.is_visible() {
-            return handle_command_popup_input(&mut self.input, &mut self.command_popup, input);
+            return match handle_command_popup_input(&mut self.input, &mut self.command_popup, input)
+            {
+                CommandPopupResponse::Ignored => false,
+                CommandPopupResponse::Consumed => true,
+                CommandPopupResponse::Submit(text) => {
+                    // Enter ran the completed command, so the composer returns
+                    // to empty instead of leaving `/model ` in limbo.
+                    self.input.set_content("", Position::new(0, 0));
+                    self.sync_command_popup();
+                    self.refresh_input_color();
+                    self.sync_composer_snapshot();
+                    self.submit(text);
+                    true
+                }
+            };
         }
         false
     }
@@ -1434,13 +1525,63 @@ impl App {
         }
     }
 
+    fn handle_effort_picker_key(&mut self, input: Input) -> bool {
+        let Some(mut picker) = self.effort_picker.take() else {
+            return false;
+        };
+        match input {
+            Input::Up
+            | Input::Down
+            | Input::PageUp
+            | Input::PageDown
+            | Input::Home
+            | Input::End => {
+                picker.handle_input(input);
+                self.effort_picker = Some(picker);
+                true
+            }
+            Input::Enter | Input::Tab => {
+                let accepted = matches!(picker.handle_input(input), PopupAction::Accept(_));
+                if accepted && let Some(level) = model_selection_target(&picker) {
+                    self.accept_effort(level);
+                    return true;
+                }
+                self.effort_picker = Some(picker);
+                false
+            }
+            Input::Esc => {
+                picker.handle_input(input);
+                true
+            }
+            _ => {
+                self.effort_picker = Some(picker);
+                false
+            }
+        }
+    }
+
     fn accept_model(&mut self, id: String) {
         match self.worker.select_model(&id) {
             Ok(selection) => {
                 self.model = selection.model.clone();
+                self.effort = selection.effort.clone().or_else(|| self.worker.effort());
+                self.note(model_note(&selection));
+            }
+            Err(error) => self.note(format!("!! {error}")),
+        }
+        if !self.busy {
+            self.activity = "ready".to_string();
+        }
+    }
+
+    fn accept_effort(&mut self, level: String) {
+        match self.worker.select_effort(&level) {
+            Ok(selection) => {
+                self.effort = selection.effort.clone();
                 self.note(format!(
-                    "model = {} (provider {})",
-                    selection.model, selection.provider
+                    "effort = {} for {}",
+                    selection.effort.as_deref().unwrap_or_default(),
+                    selection.model
                 ));
             }
             Err(error) => self.note(format!("!! {error}")),
@@ -1450,8 +1591,61 @@ impl App {
         }
     }
 
-    fn open_model_picker(&mut self) {
-        self.command_popup.popup_mut().close();
+    /// Resolve a fuzzy query against the cached catalog, falling back to the
+    /// literal text so an exact id not in the cache still reaches the worker.
+    fn resolve_model_query(&self, query: &str) -> String {
+        if let Some(choice) = self.model_choices.iter().find(|choice| choice.id == query) {
+            return choice.id.clone();
+        }
+        best_model_match(&self.model_choices, query, &self.worker.provider_name())
+            .map(|choice| choice.id.clone())
+            .unwrap_or_else(|| query.to_string())
+    }
+
+    fn apply_model_query(&mut self, query: &str, effort: Option<String>) {
+        let model = self.resolve_model_query(query);
+        self.apply_model_and_effort(model, effort);
+    }
+
+    fn apply_model_and_effort(&mut self, model: String, effort: Option<String>) {
+        match self
+            .worker
+            .select_model_with_effort(&model, effort.as_deref())
+        {
+            Ok(selection) => {
+                self.model = selection.model.clone();
+                self.effort = selection.effort.clone().or_else(|| self.worker.effort());
+                self.note(model_note(&selection));
+            }
+            Err(error) => self.note(format!("!! {error}")),
+        }
+        if !self.busy {
+            self.activity = "ready".to_string();
+        }
+    }
+
+    /// Queue a model+effort command until the catalog is available. `/model
+    /// haiku` must still resolve to the best match when the cache is cold.
+    fn queue_model_apply(&mut self, query: String, effort: Option<String>) {
+        if self.model_choices.is_empty() {
+            self.pending_model_apply = Some((query, effort));
+            self.request_models(ModelRequest::Cache);
+            return;
+        }
+        self.apply_model_query(&query, effort);
+    }
+
+    fn request_models(&mut self, request: ModelRequest) {
+        if request == ModelRequest::Picker {
+            self.model_picker_pending = true;
+        }
+        if self.models_loading {
+            return;
+        }
+        self.models_loading = true;
+        if request == ModelRequest::Picker {
+            self.activity = "loading models".to_string();
+        }
         let worker = self.worker.clone();
         let tx = self.model_tx.clone();
         tokio::spawn(async move {
@@ -1461,32 +1655,359 @@ impl App {
                 .map_err(|error| error.to_string());
             let _ = tx.send(result);
         });
-        self.activity = "loading models".to_string();
+    }
+
+    fn open_model_picker(&mut self) {
+        self.command_popup.popup_mut().close();
+        self.argument_completion = None;
+        self.request_models(ModelRequest::Picker);
+    }
+
+    fn current_choice(&self) -> Option<ModelChoice> {
+        self.model_choices
+            .iter()
+            .find(|choice| choice.id == self.model)
+            .cloned()
+    }
+
+    fn open_effort_picker(&mut self) {
+        self.command_popup.popup_mut().close();
+        self.argument_completion = None;
+        let Some(choice) = self.current_choice() else {
+            self.effort_picker_pending = true;
+            self.request_models(ModelRequest::Cache);
+            return;
+        };
+        if choice.efforts.is_empty() {
+            self.note(format!(
+                "model {} does not advertise reasoning effort",
+                choice.id
+            ));
+            return;
+        }
+        let effective = choice
+            .effort
+            .clone()
+            .or_else(|| self.effort.clone())
+            .or_else(|| choice.default_effort.clone());
+        let current = choice
+            .efforts
+            .iter()
+            .position(|level| Some(level) == effective.as_ref());
+        let mut picker = Popup::new(
+            self.theme,
+            choice.efforts.into_iter().map(PopupEntry::new).collect(),
+        );
+        picker.set_placement(PopupPlacement::Above);
+        picker.set_max_rows(8);
+        picker.set_current(current);
+        if let Some(current) = current {
+            picker.set_selected(current);
+        }
+        picker.open();
+        self.effort_picker = Some(picker);
     }
 
     fn on_models_listed(&mut self, result: Result<Vec<ModelChoice>, String>) {
+        self.models_loading = false;
         if !self.busy {
             self.activity = "ready".to_string();
         }
         match result {
-            Ok(models) if models.is_empty() => self.note(format!(
-                "no models for provider {}",
-                self.worker.provider_name()
-            )),
-            Ok(models) => {
-                self.model_picker = Some(model_picker(self.theme, models));
+            Ok(models) if models.is_empty() => {
+                if self.model_picker_pending {
+                    self.note(format!(
+                        "no models for provider {}",
+                        self.worker.provider_name()
+                    ));
+                }
+                self.model_picker_pending = false;
+                self.pending_model_apply = None;
+                self.effort_picker_pending = false;
             }
-            Err(error) => self.note(format!("could not list models: {error}")),
+            Ok(models) => {
+                if let Some(current) = models.iter().find(|choice| choice.current) {
+                    self.model = current.id.clone();
+                    self.effort = current.effort.clone();
+                }
+                self.model_choices = models.clone();
+                if self.model_picker_pending {
+                    self.model_picker = Some(model_picker(self.theme, models));
+                    self.model_picker_pending = false;
+                }
+                if self.effort_picker_pending {
+                    self.effort_picker_pending = false;
+                    self.open_effort_picker();
+                }
+                if let Some((query, effort)) = self.pending_model_apply.take() {
+                    self.apply_model_query(&query, effort);
+                }
+                self.sync_argument_completion();
+            }
+            Err(error) => {
+                let wanted = self.model_picker_pending
+                    || self.pending_model_apply.is_some()
+                    || self.effort_picker_pending;
+                if wanted {
+                    self.note(format!("could not list models: {error}"));
+                }
+                self.model_picker_pending = false;
+                self.pending_model_apply = None;
+                self.effort_picker_pending = false;
+            }
         }
     }
 
     fn sync_command_popup(&mut self) {
-        if self.shell_mode || self.model_picker.is_some() {
+        if self.shell_mode || self.model_picker.is_some() || self.effort_picker.is_some() {
             self.command_popup.popup_mut().close();
+            self.argument_completion = None;
             return;
         }
         let content = self.input.content();
         self.command_popup.sync_from_input(&content);
+        if self.command_popup.is_visible() {
+            self.argument_completion = None;
+        } else {
+            self.sync_argument_completion();
+        }
+    }
+
+    /// Keep the `/model <query>` argument popup in step with the composer. It
+    /// is deliberately inert unless the input is exactly a `/model` argument,
+    /// so it can never steal keys from a prompt.
+    fn sync_argument_completion(&mut self) {
+        if self.shell_mode || self.model_picker.is_some() || self.effort_picker.is_some() {
+            self.argument_completion = None;
+            return;
+        }
+        let content = self.input.content();
+        let Some(argument) = parse_model_argument(&content) else {
+            self.argument_completion = None;
+            self.argument_dismissed = None;
+            return;
+        };
+        if self.argument_dismissed.as_deref() == Some(content.as_str()) {
+            self.argument_completion = None;
+            return;
+        }
+        if self.argument_dismissed.is_some() {
+            self.argument_dismissed = None;
+        }
+        if self.model_choices.is_empty() {
+            self.argument_completion = None;
+            self.request_models(ModelRequest::Cache);
+            return;
+        }
+        let provider = self.worker.provider_name();
+        match argument {
+            ModelArgument::Model { query } => {
+                let key = format!("models:{query}");
+                let same = self.argument_completion.as_ref().is_some_and(|completion| {
+                    completion.kind == ArgumentKind::Models && completion.key == key
+                });
+                if !same {
+                    let entries = self
+                        .model_choices
+                        .iter()
+                        .map(|choice| {
+                            let summary = choice
+                                .effort
+                                .as_ref()
+                                .map(|effort| format!("effort: {effort}"))
+                                .unwrap_or_default();
+                            PopupEntry::new(choice.id.clone()).with_summary(summary)
+                        })
+                        .collect();
+                    let mut popup = Popup::new(self.theme, entries);
+                    popup.set_placement(PopupPlacement::Above);
+                    popup.set_max_rows(8);
+                    popup.set_ranked_filter(move |entry, query| {
+                        model_match_score(query, &entry.label, &provider)
+                    });
+                    self.argument_completion = Some(ArgumentCompletion {
+                        popup,
+                        kind: ArgumentKind::Models,
+                        key,
+                        model: None,
+                    });
+                }
+                let current_model = self.model.clone();
+                if let Some(completion) = self.argument_completion.as_mut() {
+                    completion.popup.set_query(query.clone());
+                    if !same {
+                        if query.is_empty() {
+                            let index = completion
+                                .popup
+                                .visible_items()
+                                .position(|entry| entry.label == current_model);
+                            match index {
+                                Some(index) => completion.popup.set_selected(index),
+                                None => completion.popup.select_first(),
+                            }
+                        } else {
+                            completion.popup.select_first();
+                        }
+                    }
+                    completion.popup.open();
+                }
+            }
+            ModelArgument::Effort { query, effort } => {
+                let Some(choice) =
+                    best_model_match(&self.model_choices, &query, &provider).cloned()
+                else {
+                    self.argument_completion = None;
+                    return;
+                };
+                if choice.efforts.is_empty() {
+                    self.argument_completion = None;
+                    return;
+                }
+                let key = format!("efforts:{}:{effort}", choice.id);
+                let same = self.argument_completion.as_ref().is_some_and(|completion| {
+                    completion.kind == ArgumentKind::Efforts && completion.key == key
+                });
+                if !same {
+                    let current = choice.effort.clone();
+                    let default = choice.default_effort.clone();
+                    let entries = choice
+                        .efforts
+                        .iter()
+                        .map(|level| {
+                            let summary = if Some(level) == current.as_ref() {
+                                "current".to_string()
+                            } else if Some(level.as_str()) == default.as_deref() {
+                                "default".to_string()
+                            } else {
+                                String::new()
+                            };
+                            PopupEntry::new(level.clone()).with_summary(summary)
+                        })
+                        .collect();
+                    let mut popup = Popup::new(self.theme, entries);
+                    popup.set_placement(PopupPlacement::Above);
+                    popup.set_max_rows(8);
+                    let current = choice
+                        .efforts
+                        .iter()
+                        .position(|level| Some(level) == current.as_ref());
+                    popup.set_current(current);
+                    self.argument_completion = Some(ArgumentCompletion {
+                        popup,
+                        kind: ArgumentKind::Efforts,
+                        key,
+                        model: Some(choice.id.clone()),
+                    });
+                }
+                let effective = choice
+                    .effort
+                    .clone()
+                    .or_else(|| choice.default_effort.clone());
+                if let Some(completion) = self.argument_completion.as_mut() {
+                    completion.popup.set_query(effort.clone());
+                    if !same {
+                        let index = effective.and_then(|level| {
+                            completion
+                                .popup
+                                .visible_items()
+                                .position(|entry| entry.label == level)
+                        });
+                        match index {
+                            Some(index) => completion.popup.set_selected(index),
+                            None => completion.popup.select_first(),
+                        }
+                    }
+                    completion.popup.open();
+                }
+            }
+        }
+    }
+
+    fn handle_argument_completion_key(&mut self, input: Input) -> bool {
+        let Some(mut completion) = self.argument_completion.take() else {
+            return false;
+        };
+        if !completion.popup.is_open() {
+            self.argument_completion = Some(completion);
+            return false;
+        }
+        match input {
+            Input::Up
+            | Input::Down
+            | Input::PageUp
+            | Input::PageDown
+            | Input::Home
+            | Input::End => {
+                completion.popup.handle_input(input);
+                self.argument_completion = Some(completion);
+                true
+            }
+            Input::Tab => {
+                let Some(label) = completion
+                    .popup
+                    .selected_item()
+                    .map(|entry| entry.label.clone())
+                else {
+                    self.argument_completion = Some(completion);
+                    return false;
+                };
+                let text = match completion.kind {
+                    ArgumentKind::Models => format!("/model {label} "),
+                    ArgumentKind::Efforts => {
+                        let model = parse_model_argument(&self.input.content())
+                            .and_then(|argument| match argument {
+                                ModelArgument::Effort { query, .. } => Some(query),
+                                ModelArgument::Model { .. } => None,
+                            })
+                            .unwrap_or_default();
+                        format!("/model {model} {label}")
+                    }
+                };
+                let cursor = Position::new(0, text.chars().count());
+                self.input.set_content(&text, cursor);
+                self.argument_completion = None;
+                self.sync_command_popup();
+                self.refresh_input_color();
+                self.sync_composer_snapshot();
+                true
+            }
+            Input::Enter => {
+                let accepted =
+                    matches!(completion.popup.handle_input(input), PopupAction::Accept(_));
+                if accepted
+                    && let Some(label) = completion
+                        .popup
+                        .selected_item()
+                        .map(|entry| entry.label.clone())
+                {
+                    match completion.kind {
+                        ArgumentKind::Models => self.apply_model_query(&label, None),
+                        ArgumentKind::Efforts => {
+                            let model = completion.model.clone().unwrap_or_default();
+                            self.apply_model_and_effort(model, Some(label));
+                        }
+                    }
+                    self.argument_completion = None;
+                    self.input.set_content("", Position::new(0, 0));
+                    self.sync_command_popup();
+                    self.refresh_input_color();
+                    self.sync_composer_snapshot();
+                    return true;
+                }
+                self.argument_completion = Some(completion);
+                false
+            }
+            Input::Esc => {
+                completion.popup.handle_input(input);
+                self.argument_dismissed = Some(self.input.content());
+                self.argument_completion = None;
+                true
+            }
+            _ => {
+                self.argument_completion = Some(completion);
+                false
+            }
+        }
     }
 
     fn submit(&mut self, text: String) {
@@ -1633,7 +2154,8 @@ impl App {
         match name {
             "quit" | "q" => self.should_quit = true,
             "help" => self.note(
-                "/help /quit /clear /model [NAME] /provider NAME /abort /tools /skills /session /recap\n\
+                "/help /quit /clear /model [QUERY] [EFFORT] /effort [LEVEL] /provider NAME /abort /tools /skills /session /recap\n\
+                 /model with no query opens the picker; /model haiku applies the best match; /model haiku high sets both\n\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
                  ! at an empty composer enters shell mode; Enter runs the command in the focused project root",
             ),
@@ -1653,19 +2175,30 @@ impl App {
                 self.assistant_dirty = false;
             }
             "model" if rest.is_empty() => self.open_model_picker(),
-            "model" => match self.worker.select_model(rest) {
-                Ok(selection) => {
-                    self.model = selection.model.clone();
-                    self.note(format!(
-                        "model = {} (provider {})",
-                        selection.model, selection.provider
-                    ));
-                }
-                Err(error) => self.note(format!("!! {error}")),
-            },
+            "model" => {
+                let (query, effort) = match rest.split_once(char::is_whitespace) {
+                    Some((model, effort)) => {
+                        let effort = effort.trim();
+                        (
+                            model.trim().to_string(),
+                            (!effort.is_empty()).then(|| effort.to_string()),
+                        )
+                    }
+                    None => (rest.to_string(), None),
+                };
+                self.queue_model_apply(query, effort);
+            }
+            "effort" if rest.is_empty() => self.open_effort_picker(),
+            "effort" => self.accept_effort(rest.to_string()),
             "provider" if !rest.is_empty() => match self.worker.select_provider(rest) {
                 Ok(selection) => {
                     self.model = selection.model.clone();
+                    self.effort = selection
+                        .effort
+                        .clone()
+                        .or_else(|| self.worker.effort());
+                    self.model_choices.clear();
+                    self.request_models(ModelRequest::Cache);
                     self.note(format!(
                         "provider = {}; model = {}",
                         selection.provider, selection.model
@@ -2155,7 +2688,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("help", "Show commands and key help"),
         CommandSpec::new("quit", "Exit intron").with_alias("q"),
         CommandSpec::new("clear", "Clear the transcript"),
-        CommandSpec::new("model", "Choose a model, or /model NAME"),
+        CommandSpec::new("model", "Choose a model, or /model QUERY [EFFORT]"),
+        CommandSpec::new("effort", "Set reasoning effort: /effort LEVEL"),
         CommandSpec::new("provider", "Switch provider: /provider NAME"),
         CommandSpec::new("abort", "Abort the running turn"),
         CommandSpec::new("tools", "List registered tools"),
@@ -2196,36 +2730,57 @@ fn merge_commands(mut builtins: Vec<CommandSpec>, scheme: Vec<CommandSpec>) -> V
     builtins
 }
 
+/// What the command palette did with a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandPopupResponse {
+    Ignored,
+    Consumed,
+    /// The completion was inserted and Enter should run it immediately.
+    Submit(String),
+}
+
 /// Handle a key while the command palette is visible.
 ///
-/// Navigation keys are consumed by the popup. Tab and Enter accept the
-/// selected command into `input` without submitting it, and Esc dismisses the
-/// palette while keeping the input. Everything else returns `false` so typing
-/// and editing still reach the text field.
-fn handle_command_popup_input(input: &mut TextField, popup: &mut CommandPopup, key: Input) -> bool {
+/// Navigation keys are consumed by the popup. Tab accepts the selected command
+/// into `input` without submitting it; Enter accepts it and asks the app to run
+/// it. Esc dismisses the palette while keeping the input. Everything else
+/// returns [`CommandPopupResponse::Ignored`] so typing and editing still reach
+/// the text field.
+fn handle_command_popup_input(
+    input: &mut TextField,
+    popup: &mut CommandPopup,
+    key: Input,
+) -> CommandPopupResponse {
     if !popup.is_visible() {
-        return false;
+        return CommandPopupResponse::Ignored;
     }
     match key {
         Input::Up | Input::Down | Input::PageUp | Input::PageDown | Input::Home | Input::End => {
             popup.handle_input(key);
-            true
+            CommandPopupResponse::Consumed
         }
         Input::Tab | Input::Enter => {
-            if matches!(popup.handle_input(key), PopupAction::Accept(_)) {
-                if let Some(completion) = popup.completion() {
-                    apply_command_completion(input, popup, completion);
-                }
-                true
+            if !matches!(popup.handle_input(key), PopupAction::Accept(_)) {
+                return CommandPopupResponse::Ignored;
+            }
+            let Some(completion) = popup.completion() else {
+                return CommandPopupResponse::Ignored;
+            };
+            let text = match &completion {
+                CommandCompletion::Insert(text) => text.clone(),
+            };
+            apply_command_completion(input, popup, completion);
+            if key == Input::Enter {
+                CommandPopupResponse::Submit(text)
             } else {
-                false
+                CommandPopupResponse::Consumed
             }
         }
         Input::Esc => {
             popup.handle_input(key);
-            true
+            CommandPopupResponse::Consumed
         }
-        _ => false,
+        _ => CommandPopupResponse::Ignored,
     }
 }
 
@@ -2249,14 +2804,67 @@ fn model_picker(theme: Theme, models: Vec<ModelChoice>) -> Popup<PopupEntry> {
     let current = models.iter().position(|model| model.current);
     let entries = models
         .into_iter()
-        .map(|model| PopupEntry::new(model.id))
+        .map(|model| {
+            let summary = model
+                .effort
+                .map(|effort| format!("effort: {effort}"))
+                .unwrap_or_default();
+            PopupEntry::new(model.id).with_summary(summary)
+        })
         .collect();
     let mut picker = Popup::new(theme, entries);
     picker.set_placement(PopupPlacement::Above);
     picker.set_max_rows(8);
     picker.set_current(current);
+    if let Some(current) = current {
+        picker.set_selected(current);
+    }
     picker.open();
     picker
+}
+
+/// A `/model` argument: either a model query, or a resolved model query plus
+/// the effort slot after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelArgument {
+    Model { query: String },
+    Effort { query: String, effort: String },
+}
+
+/// Parse `/model ...` argument text. A bare `/model` is a command trigger and
+/// returns `None`; `/model ` (with the space) is an empty model query. The
+/// effort slot exists as soon as whitespace follows the model token, so
+/// `/model haiku ` lists levels and `/model haiku high` prefilters them.
+fn parse_model_argument(input: &str) -> Option<ModelArgument> {
+    let rest = input.strip_prefix("/model")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    match rest.split_once(char::is_whitespace) {
+        Some((model, effort)) => Some(ModelArgument::Effort {
+            query: model.to_string(),
+            effort: effort.trim_start().to_string(),
+        }),
+        None => Some(ModelArgument::Model {
+            query: rest.to_string(),
+        }),
+    }
+}
+
+/// The transcript note for a model application, naming the effort when the
+/// model advertises one.
+fn model_note(selection: &intron_core::selection::ModelSelection) -> String {
+    match selection.effort.as_deref() {
+        Some(effort) => format!(
+            "model = {} (provider {}, effort {})",
+            selection.model, selection.provider, effort
+        ),
+        None => format!(
+            "model = {} (provider {})",
+            selection.model, selection.provider
+        ),
+    }
 }
 
 /// The model id the picker would hand to `Worker::select_model`.
@@ -2403,12 +3011,15 @@ fn status_left_text(path: &str, session_id: &str, scheme_left: &str) -> String {
 }
 
 /// The model segment of the first status row, with its optional plugin part.
-fn status_right_text(model: &str, scheme_right: &str) -> String {
-    if scheme_right.is_empty() {
-        format!("{model} ")
-    } else {
-        format!("{model}{STATUS_SEPARATOR}{scheme_right} ")
+fn status_right_text(model: &str, effort: Option<&str>, scheme_right: &str) -> String {
+    let mut parts = vec![model.to_string()];
+    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+        parts.push(effort.to_string());
     }
+    if !scheme_right.is_empty() {
+        parts.push(scheme_right.to_string());
+    }
+    format!("{} ", parts.join(STATUS_SEPARATOR))
 }
 
 /// Join the second row's right-hand parts (context, then plugin segments).
@@ -2791,7 +3402,6 @@ fn mirrors_clipboard(input: Input) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use promptui_core::widgets::text_field::TextFieldAction;
 
     fn typed_input(text: &str) -> TextField {
         let mut input = TextField::new(Theme::default());
@@ -2819,8 +3429,8 @@ mod tests {
         );
         let names: Vec<&str> = merged.iter().map(|command| command.name.as_str()).collect();
         for expected in [
-            "help", "quit", "clear", "model", "provider", "abort", "tools", "skills", "session",
-            "recap", "deploy",
+            "help", "quit", "clear", "model", "effort", "provider", "abort", "tools", "skills",
+            "session", "recap", "deploy",
         ] {
             assert!(
                 names.contains(&expected),
@@ -2849,34 +3459,27 @@ mod tests {
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
 
-        assert!(handle_command_popup_input(
-            &mut input,
-            &mut popup,
-            Input::Tab
-        ));
+        assert_eq!(
+            handle_command_popup_input(&mut input, &mut popup, Input::Tab),
+            CommandPopupResponse::Consumed
+        );
         assert_eq!(input.content(), "/model ");
         assert_eq!(input.content().matches('/').count(), 1);
         assert!(!popup.is_visible());
     }
 
     #[test]
-    fn enter_acceptance_does_not_submit_and_the_next_enter_does() {
+    fn enter_acceptance_completes_and_submits_the_command() {
         let mut input = typed_input("/mo");
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
 
-        assert!(handle_command_popup_input(
-            &mut input,
-            &mut popup,
-            Input::Enter
-        ));
+        assert_eq!(
+            handle_command_popup_input(&mut input, &mut popup, Input::Enter),
+            CommandPopupResponse::Submit("/model ".to_string())
+        );
         assert_eq!(input.content(), "/model ");
         assert!(!popup.is_visible());
-
-        assert_eq!(
-            input.input(Input::Enter),
-            TextFieldAction::Submit("/model ".to_string())
-        );
     }
 
     #[test]
@@ -2886,19 +3489,17 @@ mod tests {
         assert!(popup.sync_from_input(&input.content()));
         let before = popup.popup().selected_index();
 
-        assert!(handle_command_popup_input(
-            &mut input,
-            &mut popup,
-            Input::Down
-        ));
+        assert_eq!(
+            handle_command_popup_input(&mut input, &mut popup, Input::Down),
+            CommandPopupResponse::Consumed
+        );
         assert_ne!(popup.popup().selected_index(), before);
         assert_eq!(input.content(), "/");
 
-        assert!(handle_command_popup_input(
-            &mut input,
-            &mut popup,
-            Input::Esc
-        ));
+        assert_eq!(
+            handle_command_popup_input(&mut input, &mut popup, Input::Esc),
+            CommandPopupResponse::Consumed
+        );
         assert!(!popup.is_visible());
         assert_eq!(input.content(), "/");
     }
@@ -2909,14 +3510,17 @@ mod tests {
             ModelChoice {
                 id: "mock/alpha".to_string(),
                 current: true,
+                ..ModelChoice::default()
             },
             ModelChoice {
                 id: "mock/beta".to_string(),
                 current: false,
+                ..ModelChoice::default()
             },
             ModelChoice {
                 id: "mock/gamma".to_string(),
                 current: false,
+                ..ModelChoice::default()
             },
         ];
         let mut picker = model_picker(Theme::default(), models);
@@ -2936,6 +3540,38 @@ mod tests {
         assert_eq!(
             model_selection_target(&picker),
             Some("mock/beta".to_string())
+        );
+    }
+
+    #[test]
+    fn model_arguments_split_query_and_effort() {
+        assert_eq!(parse_model_argument("/model"), None);
+        assert_eq!(parse_model_argument("/modelx hai"), None);
+        assert_eq!(
+            parse_model_argument("/model "),
+            Some(ModelArgument::Model {
+                query: String::new()
+            })
+        );
+        assert_eq!(
+            parse_model_argument("/model hai"),
+            Some(ModelArgument::Model {
+                query: "hai".to_string()
+            })
+        );
+        assert_eq!(
+            parse_model_argument("/model haiku "),
+            Some(ModelArgument::Effort {
+                query: "haiku".to_string(),
+                effort: String::new()
+            })
+        );
+        assert_eq!(
+            parse_model_argument("/model haiku high"),
+            Some(ModelArgument::Effort {
+                query: "haiku".to_string(),
+                effort: "high".to_string()
+            })
         );
     }
 
@@ -3289,8 +3925,16 @@ mod tests {
             " ~/p · ses_1",
             "no plugin segment leaves no dangling separator"
         );
-        let right = status_right_text("mock/scripted", "turn 3");
-        assert_eq!(right, "mock/scripted · turn 3 ");
+        let right = status_right_text("mock/scripted", Some("high"), "turn 3");
+        assert_eq!(right, "mock/scripted · high · turn 3 ");
+        assert_eq!(
+            status_right_text("mock/scripted", None, "turn 3"),
+            "mock/scripted · turn 3 "
+        );
+        assert_eq!(
+            status_right_text("mock/scripted", Some("medium"), ""),
+            "mock/scripted · medium "
+        );
         let parts = status_parts_text(&["1.2K (24%)".to_string(), "0:03".to_string()]);
         assert_eq!(parts, "1.2K (24%) · 0:03 ");
         assert_eq!(status_parts_text(&[]), "");
@@ -3302,6 +3946,9 @@ mod tests {
         }
     }
 
+    /// Tests that boot a worker touch the process-wide Scheme host and XDG
+    /// environment variables. There is intentionally one such test in this
+    /// binary; a second `Worker::new` would fail because the host is global.
     fn isolate_xdg(root: &std::path::Path) {
         for (name, dir) in [
             ("XDG_CONFIG_HOME", "config"),
@@ -3311,8 +3958,6 @@ mod tests {
         ] {
             let path = root.join(dir);
             std::fs::create_dir_all(&path).expect("xdg dir");
-            // This is the only UI test that boots a worker, and it owns the
-            // process environment for its duration.
             unsafe {
                 std::env::set_var(name, path);
             }
@@ -3329,6 +3974,139 @@ mod tests {
         })
         .await
         .expect("mock worker")
+    }
+
+    fn choice_with_efforts(
+        id: &str,
+        current: bool,
+        efforts: &[&str],
+        default_effort: Option<&str>,
+    ) -> ModelChoice {
+        ModelChoice {
+            id: id.to_string(),
+            current,
+            efforts: efforts.iter().map(|level| level.to_string()).collect(),
+            default_effort: default_effort.map(str::to_string),
+            effort: default_effort.map(str::to_string),
+        }
+    }
+
+    async fn model_argument_scenarios(worker: Worker) {
+        let mut app = App::new(worker);
+        let haiku = "mock/claude-haiku-5-5";
+        app.on_models_listed(Ok(vec![
+            choice_with_efforts(haiku, false, &["low", "medium", "high"], Some("high")),
+            choice_with_efforts(
+                "mock/claude-haiku-4-5",
+                false,
+                &["low", "medium", "high"],
+                Some("high"),
+            ),
+            choice_with_efforts(
+                "mock/scripted",
+                true,
+                &["low", "medium", "high"],
+                Some("medium"),
+            ),
+        ]));
+
+        // The argument popup is inert when the composer is not a /model
+        // argument; Enter must fall through to normal submission.
+        assert!(app.argument_completion.is_none());
+        app.input.set_content("hello", Position::new(0, 5));
+        app.sync_command_popup();
+        assert!(app.argument_completion.is_none());
+        assert!(!app.handle_argument_completion_key(Input::Enter));
+
+        app.input
+            .set_content("/model hai", Position::new(0, "/model hai".chars().count()));
+        app.sync_command_popup();
+        {
+            let completion = app
+                .argument_completion
+                .as_ref()
+                .expect("/model hai opens the argument popup");
+            assert_eq!(completion.kind, ArgumentKind::Models);
+            let labels: Vec<&str> = completion
+                .popup
+                .visible_items()
+                .map(|entry| entry.label.as_str())
+                .collect();
+            assert_eq!(labels.first().copied(), Some(haiku));
+            assert_eq!(
+                completion
+                    .popup
+                    .selected_item()
+                    .map(|entry| entry.label.as_str()),
+                Some(haiku)
+            );
+        }
+        assert_eq!(app.resolve_model_query("hai"), haiku);
+        assert!(app.handle_argument_completion_key(Input::Enter));
+        assert_eq!(app.model, haiku, "the best fuzzy match is applied");
+        assert_eq!(app.input.content(), "");
+        assert!(app.argument_completion.is_none());
+
+        // A trailing space offers the model's advertised levels; the default
+        // is preselected so Enter without navigation picks it.
+        app.input.set_content(
+            "/model haiku ",
+            Position::new(0, "/model haiku ".chars().count()),
+        );
+        app.sync_command_popup();
+        {
+            let completion = app
+                .argument_completion
+                .as_ref()
+                .expect("/model haiku space opens the effort popup");
+            assert_eq!(completion.kind, ArgumentKind::Efforts);
+            assert_eq!(completion.model.as_deref(), Some(haiku));
+            let labels: Vec<&str> = completion
+                .popup
+                .visible_items()
+                .map(|entry| entry.label.as_str())
+                .collect();
+            assert_eq!(labels, ["low", "medium", "high"]);
+            assert_eq!(
+                completion
+                    .popup
+                    .selected_item()
+                    .map(|entry| entry.label.as_str()),
+                Some("high")
+            );
+        }
+        assert!(app.handle_argument_completion_key(Input::Enter));
+        assert_eq!(app.effort.as_deref(), Some("high"));
+        assert_eq!(app.model, haiku);
+
+        // `/model haiku low` sets both directly.
+        app.input.set_content(
+            "/model haiku low",
+            Position::new(0, "/model haiku low".chars().count()),
+        );
+        app.sync_command_popup();
+        assert!(app.handle_argument_completion_key(Input::Enter));
+        assert_eq!(app.effort.as_deref(), Some("low"));
+
+        // Esc dismisses and keeps the typed text; the same text must not
+        // reopen the popup until it changes.
+        app.input
+            .set_content("/model hai", Position::new(0, "/model hai".chars().count()));
+        app.sync_command_popup();
+        assert!(app.argument_completion.is_some());
+        assert!(app.handle_argument_completion_key(Input::Esc));
+        assert!(app.argument_completion.is_none());
+        app.sync_command_popup();
+        assert!(
+            app.argument_completion.is_none(),
+            "Esc stays dismissed until the text changes"
+        );
+        app.input.set_content(
+            "/model hai5",
+            Position::new(0, "/model hai5".chars().count()),
+        );
+        app.sync_command_popup();
+        assert!(app.argument_completion.is_some());
     }
 
     /// Blocks in transcript order, with activity placeholders named by what
@@ -3358,7 +4136,7 @@ mod tests {
     /// A thought becomes visible when reasoning starts, so it must land above
     /// the answer block rather than trailing below it.
     #[tokio::test]
-    async fn transcript_orders_thoughts_and_prose_by_phase() {
+    async fn worker_backed_transcript_and_model_argument_scenarios() {
         let directory = tempfile::tempdir().expect("tempdir");
         isolate_xdg(directory.path());
         // The Scheme host is process-wide, so all three scenarios share one
@@ -3446,5 +4224,9 @@ mod tests {
         });
 
         assert_eq!(block_kinds(&app), ["system", "assistant", "activity"]);
+
+        // The model argument popup shares the same worker: its scheme host is
+        // process-wide, and a second worker in this test binary would fail.
+        model_argument_scenarios(worker).await;
     }
 }
