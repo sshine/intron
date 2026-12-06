@@ -41,10 +41,15 @@ nix run .
   `session_*`; read-before-write; focused-project paths without chdir.
 - JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
   and `recap` entries; attach, serve and restart supervision.
-- promptui TUI: transcript, user/assistant/tool blocks, streaming text, status
-  rows, multi-line input, spinner, `/` commands, `,` Scheme and `!` shell.
+- promptui TUI with an OpenCode-style transparent layout: airy margins, a panel
+  only for the user message and the composer, streaming text, status rows,
+  multi-line input, mouse-wheel scrolling, and per-turn `+ 12 commands, 8 thoughts, 4 reads` activity summaries that expand on click. `/` commands,
+  `,` Scheme and `!` shell.
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
   panes, prompt sections and a persisted `init.scm`.
+- Scheme plugins with events, footer/composer slots, composer edits, a custom
+  spinner, model calls, terminal titles and persisted per-plugin state;
+  ports of the agency OpenCode plugins live in `examples/plugins`.
 - Mock provider for offline tests and screenshots.
 
 ## Layout
@@ -85,7 +90,9 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 | `Shift+Enter`, `Alt+Enter` | newline |
 | `Tab` | complete the selected slash command |
 | `Up`/`Down` | history at the buffer edges, line motion inside a multi-line composer |
-| `PgUp`/`PgDn` | scroll the transcript without breaking follow mode |
+| `PgUp`/`PgDn` | scroll the transcript; PgUp pauses follow, PgDn at the bottom resumes it |
+| mouse wheel | scroll the transcript; PgUp semantics, so scrolling up pauses follow |
+| click `+ …` | expand or collapse one turn's commands, thoughts and reads; click an item for its details |
 | `^U` | kill the buffer to the kill ring and system clipboard |
 | `^Y` | yank from the system clipboard, falling back to the ring |
 | `^K` | kill to end |
@@ -98,7 +105,8 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 
 The composer matches irciii spacing and darkens its border only while a sent
 history entry is shown (the unsent composer draft keeps the normal primary
-colour). It supports bracketed paste and mouse-free terminal selection.
+colour). It supports bracketed paste and mouse-wheel scrolling over the
+transcript; hold Shift while dragging to select text in most terminals.
 `^U`/`^Y` use arboard plus an OSC 52 fallback.
 
 The composer's border says where the line will go: blue for `/` commands, cyan

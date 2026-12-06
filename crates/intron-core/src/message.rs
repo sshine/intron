@@ -192,6 +192,26 @@ impl Message {
         out
     }
 
+    /// The prose the user reads: text blocks only. Reasoning is excluded even
+    /// though [`Message::text`] includes it for recaps and diagnostics.
+    pub fn answer_text(&self) -> String {
+        let mut out = String::new();
+        for block in &self.content {
+            match block {
+                ContentBlock::Text { text } => out.push_str(text),
+                ContentBlock::ToolResult { content, .. } => {
+                    for block in content {
+                        if let Some(text) = block.text_content() {
+                            out.push_str(text);
+                        }
+                    }
+                }
+                ContentBlock::Thinking { .. } | ContentBlock::ToolCall { .. } => {}
+            }
+        }
+        out
+    }
+
     pub fn tool_calls(&self) -> Vec<&ContentBlock> {
         self.content
             .iter()

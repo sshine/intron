@@ -68,6 +68,10 @@ editing a dispatcher.
 - The composer's history, draft stack and kill ring live in promptui's
   `TextInputState`; the app owns only the clipboard sink. ^Y inserts at the
   cursor and prefers the system clipboard; ^U always mirrors to it.
+- Each assistant turn's thoughts and tool calls are one promptui
+  `TurnActivity`, stored beside a placeholder block in the `MessageList`. Do
+  not push a `ToolCall` block per tool; the placeholder keeps the activity in
+  the transcript's order and the custom `Transcript` renderer draws it.
 - Keyboard enhancement flags are required for Shift+Enter; bracketed paste is
   required for the paste branch to exist at all.
 - Only whole-buffer/line kills mirror to the OS clipboard. Word deletion must

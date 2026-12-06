@@ -276,7 +276,7 @@ async fn run_print_text(worker: Worker, prompt: String) -> intron_core::Result<S
             return Err(error);
         }
         if let Some(message) = &outcome.final_message {
-            return Ok(message.text());
+            return Ok(message.answer_text());
         }
         if !outcome.message.is_empty() {
             return Ok(outcome.message.clone());
@@ -287,7 +287,7 @@ async fn run_print_text(worker: Worker, prompt: String) -> intron_core::Result<S
         .iter()
         .rev()
         .find(|message| message.role == intron_core::message::Role::Assistant)
-        .map(|message| message.text())
+        .map(|message| message.answer_text())
         .unwrap_or_default())
 }
 
@@ -576,7 +576,7 @@ async fn run_serve(session: Option<String>, cli: &Cli) -> intron_core::Result<()
 }
 
 async fn run_supervise(session: Option<String>, cli: &Cli) -> intron_core::Result<()> {
-    let session = session.unwrap_or_else(intron_core::util::new_id);
+    let session = session.unwrap_or_else(intron_core::util::new_session_id);
     let binary = std::env::current_exe()?;
     let mut options = intron_supervisor::SuperviseOptions::new(binary, session);
     if let Some(provider) = &cli.provider {

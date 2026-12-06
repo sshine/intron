@@ -1,32 +1,35 @@
 //! The promptui terminal interface.
 
 mod clipboard;
+mod transcript;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use futures::StreamExt;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::interval;
+use tokio::time::{MissedTickBehavior, interval};
 
 use intron_core::event::{AgentEvent, MessageUpdate};
+use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::ModelChoice;
 use intron_core::tool::ToolResult;
 use intron_server::Worker;
-use promptui_core::input::Input;
+use promptui_core::input::{Input, MouseEvent as UiMouseEvent};
 use promptui_core::selection::Position;
 use promptui_core::text_input::{ClipboardSink, InputOutcome, TextInputState};
 use promptui_core::theme::Theme;
@@ -34,9 +37,11 @@ use promptui_core::widgets::command_popup::{CommandCompletion, CommandPopup, Com
 use promptui_core::widgets::message_list::{ContentBlock, Message as UiMessage, MessageList, Role};
 use promptui_core::widgets::popup::{Popup, PopupAction, PopupEntry, PopupPlacement};
 use promptui_core::widgets::scroll_box::ScrollBox;
-use promptui_core::widgets::spinner::{Spinner, SpinnerStyle};
 use promptui_core::widgets::text_field::TextField;
-use promptui_core::widgets::truncated_block::TruncatedBlock;
+use promptui_core::widgets::turn_activity::{
+    ActivityAction, ActivityItem, ActivityKind, ActivityStatus, TurnActivity,
+};
+use transcript::Transcript;
 
 pub struct App {
     worker: Worker,
@@ -44,7 +49,8 @@ pub struct App {
     messages: MessageList,
     scroll: ScrollBox,
     input: TextField,
-    spinner: Spinner,
+    spinner_spec: SpinnerSpec,
+    spinner_started: std::time::Instant,
     events: broadcast::Receiver<AgentEvent>,
     busy: bool,
     /// A `!` line is running through the bash tool. Kept apart from `busy` so
@@ -58,13 +64,31 @@ pub struct App {
     usage: u64,
     assistant_index: Option<usize>,
     assistant_text: String,
-    tool_indices: HashMap<String, usize>,
-    tool_args: HashMap<String, String>,
+    /// A `TurnActivity` stored beside a placeholder block in the message list.
+    /// The placeholder keeps activity and prose in one ordered sequence.
+    activities: RefCell<HashMap<usize, TurnActivity>>,
+    /// Where each activity was last drawn, for click handling.
+    activity_areas: RefCell<HashMap<usize, Rect>>,
+    /// The activity block for the current assistant turn.
+    current_activity: Option<usize>,
+    /// The thought item in the current turn, while reasoning streams.
+    thought_item: Option<(usize, usize)>,
+    thought_text: String,
+    /// tool call id -> (activity block, item index).
+    tool_items: HashMap<String, (usize, usize)>,
     scheme_status: Vec<(u8, String, String)>,
     scheme_panes: Vec<(String, Vec<String>)>,
-    last_refresh: std::time::Instant,
+    footer_lines: Vec<String>,
+    composer_lines: Vec<String>,
+    pending_title: Option<String>,
+    /// Assistant prose accumulated from stream deltas. Rebuilding the rendered
+    /// `Text` on every token makes a long reply quadratic, so the block is only
+    /// rebuilt once per drawn frame.
+    assistant_dirty: bool,
     repl_tx: mpsc::UnboundedSender<String>,
     repl_rx: mpsc::UnboundedReceiver<String>,
+    scheme_done_tx: mpsc::UnboundedSender<()>,
+    scheme_done_rx: mpsc::UnboundedReceiver<()>,
     shell_tx: mpsc::UnboundedSender<ShellOutcome>,
     shell_rx: mpsc::UnboundedReceiver<ShellOutcome>,
     command_popup: CommandPopup,
@@ -86,7 +110,13 @@ pub struct App {
 
 impl App {
     pub fn new(worker: Worker) -> Self {
-        let theme = Theme::default();
+        // The terminal background shows through everything except the surfaces
+        // that should read as a panel. This is the OpenCode look.
+        let theme = Theme {
+            bg: Color::Reset,
+            panel_bg: Color::Reset,
+            ..Theme::default()
+        };
         let mut input = TextField::new(theme);
         // Match irciii: one cell of padding around the content and a composer
         // that starts at two content rows (4 outer rows with the padding).
@@ -102,6 +132,7 @@ impl App {
             .unwrap_or_default()
             .to_string();
         let (repl_tx, repl_rx) = mpsc::unbounded_channel();
+        let (scheme_done_tx, scheme_done_rx) = mpsc::unbounded_channel();
         let (shell_tx, shell_rx) = mpsc::unbounded_channel();
         let (model_tx, model_rx) = mpsc::unbounded_channel();
         let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
@@ -122,7 +153,8 @@ impl App {
             messages,
             scroll: ScrollBox::new(),
             input,
-            spinner: Spinner::new(SpinnerStyle::BREATHING_DOT),
+            spinner_spec: SpinnerSpec::default(),
+            spinner_started: std::time::Instant::now(),
             busy: false,
             shell_running: false,
             should_quit: false,
@@ -133,13 +165,22 @@ impl App {
             usage: 0,
             assistant_index: None,
             assistant_text: String::new(),
-            tool_indices: HashMap::new(),
-            tool_args: HashMap::new(),
+            activities: RefCell::new(HashMap::new()),
+            activity_areas: RefCell::new(HashMap::new()),
+            current_activity: None,
+            thought_item: None,
+            thought_text: String::new(),
+            tool_items: HashMap::new(),
             scheme_status: Vec::new(),
             scheme_panes: Vec::new(),
-            last_refresh: std::time::Instant::now(),
+            footer_lines: Vec::new(),
+            composer_lines: Vec::new(),
+            pending_title: None,
+            assistant_dirty: false,
             repl_tx,
             repl_rx,
+            scheme_done_tx,
+            scheme_done_rx,
             shell_tx,
             shell_rx,
             command_popup,
@@ -165,26 +206,40 @@ impl App {
             // Multi-line paste arrives as one Event::Paste, so a newline in
             // the payload does not submit the composer.
             EnableBracketedPaste,
+            // The wheel scrolls the transcript. Terminals otherwise translate it
+            // into arrow keys, which the composer reads as input history.
+            EnableMouseCapture,
             // Distinguish Shift+Enter and Alt+Enter from plain Enter, and Esc
             // from an escape sequence. Popped again on exit.
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
+        self.sync_composer_snapshot();
         let mut events = crossterm::event::EventStream::new();
         let mut ticker = interval(Duration::from_millis(66));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Status segments and panes are Scheme procedures. Calling them from
+        // the draw loop would let an extension's slow procedure (or a busy
+        // interpreter) stop the UI from reading the keyboard. Sample them on a
+        // task of their own and apply the latest snapshot between frames.
+        let mut scheme_rx = self.spawn_scheme_sampler();
+        // Rendering is the expensive part of a token flood. Draw at most one
+        // frame per interval, except immediately after a key so typing is
+        // never queued behind a backlog of transcript work.
+        let mut last_draw = std::time::Instant::now();
+        let mut force_draw = true;
+        let mut dirty = true;
         let result = loop {
-            if self.clear_screen {
-                terminal.clear()?;
-                self.clear_screen = false;
-            }
-            if self.last_refresh.elapsed() > Duration::from_millis(400) {
-                self.refresh_scheme().await;
-                self.last_refresh = std::time::Instant::now();
-            }
-            if let Err(error) = self.draw(&mut terminal) {
-                break Err(error);
-            }
+            // Whether this iteration has anything new to show. The spinner
+            // only animates while a turn is running, so an idle session does
+            // not re-render a long transcript fifteen times a second.
+            let mut changed = false;
             tokio::select! {
+                // Input wins over a flood of agent events: the transcript may
+                // fall behind, but the composer never does.
+                biased;
                 terminal_event = events.next() => {
+                    force_draw = true;
+                    changed = true;
                     match terminal_event {
                         Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                             self.on_key(key);
@@ -195,35 +250,94 @@ impl App {
                                 .insert_str(&mut self.input, &text.replace('\r', "\n"));
                             self.sync_command_popup();
                             self.refresh_input_color();
+                            self.sync_composer_snapshot();
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            self.on_mouse(mouse);
                         }
                         Some(Ok(_)) => {}
                         Some(Err(error)) => break Err(error),
                         None => break Ok(()),
                     }
                 }
-                event = self.events.recv() => {
-                    if let Ok(event) = event {
-                        self.on_agent_event(event);
+                Some(snapshot) = scheme_rx.recv() => {
+                    if self.apply_scheme_snapshot(snapshot) {
+                        changed = true;
                     }
                 }
                 Some(note) = self.repl_rx.recv() => {
                     self.note(note);
+                    changed = true;
                 }
                 Some(outcome) = self.shell_rx.recv() => {
                     self.on_shell_done(outcome);
+                    changed = true;
                 }
                 Some(result) = self.model_rx.recv() => {
                     self.on_models_listed(result);
+                    changed = true;
                 }
                 Some(pasted) = self.clipboard_rx.recv() => {
                     self.apply_yank(pasted);
+                    changed = true;
                 }
-                _ = ticker.tick() => {
-                    self.spinner.tick();
-                    if self.busy {
-                        self.activity = format!("{} thinking", self.spinner.frame());
+                Some(()) = self.scheme_done_rx.recv() => {
+                    // A Scheme key handler may have queued composer edits. Apply
+                    // them through the same controller a physical key uses.
+                    if self.apply_composer_actions() {
+                        changed = true;
                     }
                 }
+                _ = ticker.tick() => {
+                    // The spinner frame is derived from its start time, so a
+                    // tick only asks for a redraw while a turn is running.
+                    if self.busy {
+                        changed = true;
+                    }
+                }
+                event = self.events.recv() => {
+                    changed = true;
+                    if let Ok(event) = event {
+                        self.on_agent_event(event);
+                    }
+                    // Drain a bounded batch. A token flood must not make the
+                    // loop await one event per frame, but it also must not
+                    // starve the keyboard or the spinner tick.
+                    for _ in 0..MAX_EVENTS_PER_FRAME {
+                        match self.events.try_recv() {
+                            Ok(event) => self.on_agent_event(event),
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            // An event handler may also queue edits; drain them on every
+            // wake so a plugin can change the composer without a key press.
+            if self.apply_composer_actions() {
+                changed = true;
+            }
+            if self.clear_screen {
+                if let Err(error) = terminal.clear() {
+                    break Err(error);
+                }
+                self.clear_screen = false;
+                force_draw = true;
+                dirty = true;
+            }
+            if changed {
+                dirty = true;
+            }
+            if dirty && (force_draw || last_draw.elapsed() >= FRAME_INTERVAL) {
+                if self.assistant_dirty {
+                    self.flush_assistant_stream();
+                }
+                if let Err(error) = self.draw(&mut terminal) {
+                    break Err(error);
+                }
+                last_draw = std::time::Instant::now();
+                force_draw = false;
+                dirty = false;
             }
             if self.should_quit {
                 break Ok(());
@@ -232,57 +346,194 @@ impl App {
         let _ = execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,
-            DisableBracketedPaste
+            DisableBracketedPaste,
+            DisableMouseCapture
         );
         ratatui::restore();
         result
     }
 
+    /// A task that samples the Scheme status row and panes on a timer. The UI
+    /// only consumes snapshots; an extension that blocks in Scheme cannot
+    /// block the keyboard.
+    fn spawn_scheme_sampler(&self) -> mpsc::UnboundedReceiver<SchemeSnapshot> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let kernel = self.worker.scheme();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_millis(400));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let footer = kernel.slot_lines("footer").await;
+                let composer = kernel.slot_lines("composer").await;
+                let snapshot = SchemeSnapshot {
+                    status: kernel.status_segments().await,
+                    panes: kernel.pane_lines().await,
+                    footer: footer.into_iter().flat_map(|(_, lines)| lines).collect(),
+                    composer: composer.into_iter().flat_map(|(_, lines)| lines).collect(),
+                    generation: kernel.host.generation(),
+                    spinner: kernel
+                        .host
+                        .spinner
+                        .read()
+                        .map(|spinner| spinner.clone())
+                        .unwrap_or_default(),
+                    notes: kernel.host.take_notes(),
+                    title: kernel.host.take_terminal_title(),
+                };
+                if tx.send(snapshot).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    fn apply_scheme_snapshot(&mut self, snapshot: SchemeSnapshot) -> bool {
+        // The sampler runs on a timer, so an unchanged snapshot must not keep
+        // redrawing a long transcript while the session is idle.
+        let mut changed = false;
+        if self.scheme_status != snapshot.status {
+            self.scheme_status = snapshot.status;
+            changed = true;
+        }
+        if self.scheme_panes != snapshot.panes {
+            self.scheme_panes = snapshot.panes;
+            changed = true;
+        }
+        if self.footer_lines != snapshot.footer {
+            self.footer_lines = snapshot.footer;
+            changed = true;
+        }
+        if self.composer_lines != snapshot.composer {
+            self.composer_lines = snapshot.composer;
+            changed = true;
+        }
+        if self.spinner_spec != snapshot.spinner {
+            self.spinner_spec = snapshot.spinner;
+            changed = true;
+        }
+        for note in snapshot.notes {
+            self.note(note);
+            changed = true;
+        }
+        if let Some(title) = snapshot.title {
+            self.pending_title = Some(title);
+            changed = true;
+        }
+        if snapshot.generation != self.scheme_generation {
+            self.scheme_generation = snapshot.generation;
+            let commands = merge_commands(builtin_commands(), scheme_commands(&self.worker));
+            self.command_popup.set_commands(commands);
+            self.sync_command_popup();
+            changed = true;
+        }
+        changed
+    }
+
     fn draw(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         terminal.draw(|frame| {
-            let area = frame.area();
+            let screen_area = frame.area();
+            // OpenCode's airy edge: a few columns of terminal background on
+            // either side of every surface, narrowed on small terminals.
+            let margin = if screen_area.width >= 100 { 3 } else { 1 };
+            let area = screen_area.inner(Margin {
+                vertical: 0,
+                horizontal: margin,
+            });
             let input_height = self.input.required_height(area.width);
             let pane_height = self.pane_height();
+            let footer_height = self.slot_height(&self.footer_lines);
+            let composer_height = self.slot_height(&self.composer_lines);
             let chunks = Layout::vertical([
                 Constraint::Min(3),
                 Constraint::Length(pane_height),
+                Constraint::Length(footer_height),
                 Constraint::Length(2),
+                Constraint::Length(composer_height),
                 Constraint::Length(input_height),
             ])
             .split(area);
-            self.input_area = chunks[3];
+            let status_area = chunks[3];
+            let input_area = chunks[5];
+            self.input_area = input_area;
 
-            frame.render_widget(
-                ratatui::widgets::Block::default().style(Style::default().bg(self.theme.bg)),
-                area,
+            if self.theme.bg != Color::Reset {
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(Style::default().bg(self.theme.bg)),
+                    screen_area,
+                );
+            }
+            let transcript_theme = Theme {
+                secondary: self.theme.border,
+                ..self.theme
+            };
+            let transcript = Transcript::new(
+                &self.messages,
+                &self.activities,
+                &self.activity_areas,
+                transcript_theme,
+                self.theme.secondary,
             );
             self.scroll
-                .render(chunks[0], frame.buffer_mut(), &self.messages);
+                .render(chunks[0], frame.buffer_mut(), &transcript);
             if pane_height > 0 {
                 self.render_panes(chunks[1], frame.buffer_mut());
             }
-            self.render_status(chunks[2], frame.buffer_mut());
-            (&self.input).render(chunks[3], frame.buffer_mut());
+            if footer_height > 0 {
+                self.render_slot_lines(chunks[2], frame.buffer_mut(), &self.footer_lines);
+            }
+            self.render_status(status_area, frame.buffer_mut());
+            if composer_height > 0 {
+                self.render_slot_lines(chunks[4], frame.buffer_mut(), &self.composer_lines);
+            }
+            (&self.input).render(input_area, frame.buffer_mut());
             if self.quit_modal {
-                self.render_quit_modal(area, frame.buffer_mut());
+                self.render_quit_modal(screen_area, frame.buffer_mut());
             } else {
                 // The overlay sits above the status and input rows, so neither
                 // is ever covered by the palette or the model picker.
                 let anchor = Rect {
-                    y: chunks[2].y,
-                    ..chunks[3]
+                    y: status_area.y,
+                    ..input_area
                 };
                 if let Some(picker) = self.model_picker.as_mut() {
                     picker.render(anchor, area, frame.buffer_mut());
                 } else if self.command_popup.is_visible() {
                     self.command_popup.render(anchor, area, frame.buffer_mut());
                 }
-                if let Some(position) = self.input.cursor_position(chunks[3]) {
+                if let Some(position) = self.input.cursor_position(input_area) {
                     frame.set_cursor_position(position);
                 }
             }
         })?;
+        if let Some(title) = self.pending_title.take() {
+            let _ = execute!(io::stdout(), crossterm::terminal::SetTitle(title));
+        }
         Ok(())
+    }
+
+    /// Plugin slot lines are a small footer, capped so a chatty extension
+    /// cannot squeeze the transcript away.
+    fn slot_height(&self, lines: &[String]) -> u16 {
+        lines.len().min(6) as u16
+    }
+
+    fn render_slot_lines(&self, area: Rect, buf: &mut Buffer, lines: &[String]) {
+        let style = Style::default().fg(self.theme.text_muted).bg(self.theme.bg);
+        for (offset, line) in lines.iter().take(area.height as usize).enumerate() {
+            let row = Rect {
+                y: area.y + offset as u16,
+                height: 1,
+                ..area
+            };
+            Paragraph::new(Line::from(Span::styled(
+                truncate_width(&format!(" {line}"), area.width as usize),
+                style,
+            )))
+            .style(Style::default().bg(self.theme.bg))
+            .render(row, buf);
+        }
     }
 
     /// A centered confirmation over a dimmed screen. The modal owns the
@@ -366,11 +617,6 @@ impl App {
             .style(Style::default().bg(theme.bg))
             .render(row1, buf);
 
-        let activity = if self.busy {
-            format!("{} {}", self.spinner.frame(), self.activity)
-        } else {
-            self.activity.clone()
-        };
         let scheme_right2 = self.status_right(2);
         let right2_text = if scheme_right2.is_empty() {
             "intron ".to_string()
@@ -379,21 +625,50 @@ impl App {
         };
         let right2_width = display_width(&right2_text);
         let scheme_left2 = self.status_left(2);
-        let mut left2_text = if scheme_left2.is_empty() {
-            format!(" {activity}  ·  {} tokens", self.usage)
+        // Scrolling up pauses follow mode. Say so, or new output silently
+        // accumulates below a viewport that looks frozen.
+        let following = self.scroll.is_following();
+        let prefix = if scheme_left2.is_empty() {
+            " ".to_string()
         } else {
-            format!(" {scheme_left2}  ·  {activity}  ·  {} tokens", self.usage)
+            format!(" {scheme_left2}  ·  ")
         };
+        let suffix = if following {
+            format!("  ·  {} tokens", self.usage)
+        } else {
+            format!("  ·  {} tokens  ·  PgDn to follow", self.usage)
+        };
+        let base = if self.busy || self.shell_running || !following {
+            theme.warning
+        } else {
+            theme.success
+        };
+        let spinner_color = self
+            .spinner_spec
+            .color
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(theme.warning);
         let max_left2 = (area.width as usize).saturating_sub(right2_width + 1);
-        left2_text = truncate_width(&left2_text, max_left2);
-        let left2 = Line::from(Span::styled(
-            left2_text,
-            Style::default().fg(if self.busy || self.shell_running {
-                theme.warning
+        let mut remaining = max_left2;
+        let mut spans = Vec::new();
+        push_status_span(&mut spans, &prefix, base, &mut remaining);
+        if self.busy {
+            let elapsed = self.spinner_started.elapsed();
+            let frame = self.spinner_spec.frame_at(elapsed);
+            if let Some(colors) = self.spinner_spec.frame_colors_at(elapsed) {
+                for (cell, color) in frame.chars().zip(colors.iter()) {
+                    let color = parse_hex_color(color).unwrap_or(spinner_color);
+                    push_status_span(&mut spans, &cell.to_string(), color, &mut remaining);
+                }
             } else {
-                theme.success
-            }),
-        ));
+                push_status_span(&mut spans, frame, spinner_color, &mut remaining);
+            }
+            push_status_span(&mut spans, " ", base, &mut remaining);
+        }
+        push_status_span(&mut spans, &self.activity, base, &mut remaining);
+        push_status_span(&mut spans, &suffix, base, &mut remaining);
+        let left2 = Line::from(spans);
         let right2 = Line::from(Span::styled(
             right2_text,
             Style::default().fg(theme.text_muted),
@@ -412,6 +687,36 @@ impl App {
             .render(row2, buf);
     }
 
+    /// The wheel scrolls the transcript. Mouse capture is on, so the terminal
+    /// does not turn the wheel into Up/Down and into composer history.
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll.scroll_up(MOUSE_SCROLL_LINES),
+            MouseEventKind::ScrollDown => self.scroll.scroll_down(MOUSE_SCROLL_LINES),
+            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                // A click toggles a turn summary or an activity item. The areas
+                // come from the last draw, so they match what is on screen.
+                let event = UiMouseEvent::new(mouse.column, mouse.row);
+                let areas: Vec<(usize, Rect)> = self
+                    .activity_areas
+                    .borrow()
+                    .iter()
+                    .map(|(index, rect)| (*index, *rect))
+                    .collect();
+                for (index, rect) in areas {
+                    let mut activities = self.activities.borrow_mut();
+                    let Some(activity) = activities.get_mut(&index) else {
+                        continue;
+                    };
+                    if activity.handle_mouse(event, rect) != ActivityAction::None {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn on_key(&mut self, key: KeyEvent) {
         // The quit confirmation owns the keyboard: ^C confirms, anything else
         // dismisses and is consumed without reaching the composer.
@@ -427,6 +732,7 @@ impl App {
         // Scheme bindings, history or cursor movement can see them.
         if self.handle_overlay_key(key) {
             self.refresh_input_color();
+            self.sync_composer_snapshot();
             return;
         }
         if let Some(name) = key_name(key) {
@@ -438,11 +744,17 @@ impl App {
                 .map(|keys| keys.iter().any(|entry| entry.key == name))
                 .unwrap_or(false);
             if bound {
+                // A Scheme key can edit the composer through the action queue.
+                // The snapshot is current, and the done signal tells the UI to
+                // drain the actions the handler enqueued.
+                self.sync_composer_snapshot();
                 let tx = self.repl_tx.clone();
+                let done = self.scheme_done_tx.clone();
                 tokio::spawn(async move {
                     if let Some(Ok(text)) = scheme.run_key(&name).await {
                         let _ = tx.send(text);
                     }
+                    let _ = done.send(());
                 });
                 return;
             }
@@ -516,6 +828,60 @@ impl App {
             }
             InputOutcome::Ignored => {}
         }
+        self.sync_composer_snapshot();
+    }
+
+    /// Publish the composer to the Scheme side before a plugin reads it.
+    fn sync_composer_snapshot(&self) {
+        let cursor = self.input.cursor();
+        let snapshot = ComposerSnapshot {
+            text: self.input.content(),
+            cursor_row: u16::try_from(cursor.row).unwrap_or(u16::MAX),
+            cursor_col: u16::try_from(cursor.col).unwrap_or(u16::MAX),
+            selection: self.input.selected_text(),
+        };
+        self.worker.scheme().host.set_composer(snapshot);
+    }
+
+    /// Apply edits a Scheme key handler queued, through the same controller
+    /// path a physical key uses so history, the kill ring and clipboard agree.
+    fn apply_composer_actions(&mut self) -> bool {
+        let actions = self.worker.scheme().host.take_composer_actions();
+        if actions.is_empty() {
+            return false;
+        }
+        for action in actions {
+            match action {
+                ComposerAction::Insert(text) => {
+                    let _ = self.input_state.insert_str(&mut self.input, &text);
+                }
+                ComposerAction::SetText(text) => {
+                    let cursor = Position::new(0, text.chars().count());
+                    self.input.set_content(&text, cursor);
+                }
+                ComposerAction::KillToLineStart => {
+                    self.apply_composer_input(Input::KillToLineStart)
+                }
+                ComposerAction::KillToLineEnd => self.apply_composer_input(Input::KillToLineEnd),
+                ComposerAction::Yank => self.request_paste(),
+                ComposerAction::Clear => self.apply_composer_input(Input::ClearAll),
+            }
+        }
+        self.sync_command_popup();
+        self.refresh_input_color();
+        self.sync_composer_snapshot();
+        true
+    }
+
+    fn apply_composer_input(&mut self, input: Input) {
+        let sink = mirrors_clipboard(input).then(|| self.kill_sink());
+        let sink = sink.as_ref().map(|sink| sink as &dyn ClipboardSink);
+        let _ = self.input_state.handle_with_clipboard(
+            &mut self.input,
+            input,
+            self.input_area.width,
+            sink,
+        );
     }
 
     /// The controller's clipboard sink: mirror each kill to the OS clipboard
@@ -556,6 +922,7 @@ impl App {
         let _ = self.input_state.insert_str(&mut self.input, &text);
         self.sync_command_popup();
         self.refresh_input_color();
+        self.sync_composer_snapshot();
     }
 
     fn refresh_input_color(&mut self) {
@@ -677,17 +1044,6 @@ impl App {
         self.command_popup.sync_from_input(&content);
     }
 
-    fn sync_command_catalog(&mut self) {
-        let generation = self.worker.scheme().host.generation();
-        if generation == self.scheme_generation {
-            return;
-        }
-        self.scheme_generation = generation;
-        let commands = merge_commands(builtin_commands(), scheme_commands(&self.worker));
-        self.command_popup.set_commands(commands);
-        self.sync_command_popup();
-    }
-
     fn submit(&mut self, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -723,6 +1079,7 @@ impl App {
             .push(UiMessage::plain(Role::User, text.clone()));
         self.scroll.scroll_to_bottom();
         self.busy = true;
+        self.spinner_started = std::time::Instant::now();
         self.activity = "thinking".to_string();
         let worker = self.worker.clone();
         tokio::spawn(async move {
@@ -756,13 +1113,12 @@ impl App {
             self.note("! needs a command");
             return;
         }
-        let block =
-            TruncatedBlock::new(self.theme, Text::from(format!("bash {command}"))).max_lines(6);
-        self.messages.push_block(ContentBlock::ToolCall {
-            name: "bash".to_string(),
-            content: block,
-        });
-        let index = self.messages.len().saturating_sub(1);
+        let block = self.push_activity();
+        let item = self.push_activity_item(
+            block,
+            ActivityItem::new(ActivityKind::Command, format!("!{command}"))
+                .with_status(ActivityStatus::Running),
+        );
         self.follow_if_following();
         self.shell_running = true;
         self.activity = format!("running !{command}");
@@ -772,7 +1128,8 @@ impl App {
             let started = std::time::Instant::now();
             let result = worker.run_shell(&command).await;
             let _ = tx.send(ShellOutcome {
-                index,
+                block,
+                item,
                 result,
                 duration_ms: started.elapsed().as_millis() as u64,
             });
@@ -780,13 +1137,18 @@ impl App {
     }
 
     fn on_shell_done(&mut self, outcome: ShellOutcome) {
-        let text = tool_text("bash", &outcome.result, outcome.duration_ms);
-        if let Some(ContentBlock::ToolCall { content, .. }) = self.messages.block_mut(outcome.index)
-        {
-            content.set_content(Text::from(text));
+        let status = if outcome.result.is_error {
+            ActivityStatus::Error
         } else {
-            self.note(text);
-        }
+            ActivityStatus::Done
+        };
+        let details = tool_details(&outcome.result);
+        let duration = Duration::from_millis(outcome.duration_ms);
+        self.update_activity_item(outcome.block, outcome.item, |item| {
+            item.details = details;
+            item.duration = Some(duration);
+            item.status = status;
+        });
         self.shell_running = false;
         if !self.busy {
             self.activity = "ready".to_string();
@@ -831,7 +1193,15 @@ impl App {
             ),
             "clear" => {
                 self.messages = MessageList::new(self.theme);
+                self.activities.borrow_mut().clear();
+                self.activity_areas.borrow_mut().clear();
+                self.current_activity = None;
+                self.thought_item = None;
+                self.thought_text.clear();
+                self.tool_items.clear();
                 self.assistant_index = None;
+                self.assistant_text.clear();
+                self.assistant_dirty = false;
             }
             "model" if rest.is_empty() => self.open_model_picker(),
             "model" => match self.worker.select_model(rest) {
@@ -943,21 +1313,56 @@ impl App {
         match event {
             AgentEvent::AgentStart { .. } => {
                 self.busy = true;
+                self.spinner_started = std::time::Instant::now();
                 self.activity = "thinking".to_string();
             }
             AgentEvent::TurnStart { .. } => {
                 self.activity = "thinking".to_string();
                 self.assistant_index = None;
                 self.assistant_text.clear();
+                // A new assistant turn gets its own activity summary.
+                self.current_activity = None;
+                self.thought_item = None;
+                self.thought_text.clear();
             }
             AgentEvent::MessageStart { .. } => {}
             AgentEvent::MessageUpdate { update, .. } => self.on_update(update),
             AgentEvent::MessageEnd { message } => {
                 if message.role == intron_core::message::Role::Assistant {
-                    let text = message.text();
+                    // Only prose belongs in the transcript. Reasoning is an
+                    // activity item, collapsed into the turn summary.
+                    let text = message.answer_text();
                     if !text.is_empty() {
-                        self.set_assistant_text(&text);
+                        self.assistant_text = text;
                     }
+                    self.assistant_dirty = false;
+                    if !self.assistant_text.is_empty() {
+                        self.set_assistant_text_from_current();
+                    }
+                    // Providers usually stream reasoning deltas, but a
+                    // message-end alone still carries the thinking. Do not lose
+                    // it from the turn summary.
+                    if self.thought_item.is_none()
+                        && let Some(thinking) = message.content.iter().find_map(|block| match block
+                        {
+                            intron_core::message::ContentBlock::Thinking { thinking } => {
+                                Some(thinking.clone())
+                            }
+                            _ => None,
+                        })
+                        && !thinking.trim().is_empty()
+                    {
+                        let block = self.ensure_activity();
+                        let details = clip_details(&thinking);
+                        let title = thought_title(&thinking);
+                        self.push_activity_item(
+                            block,
+                            ActivityItem::new(ActivityKind::Thought, title)
+                                .with_details(details)
+                                .with_status(ActivityStatus::Done),
+                        );
+                    }
+                    self.finish_thought();
                     if let Some(usage) = message.usage {
                         self.usage = usage.output;
                     }
@@ -969,24 +1374,26 @@ impl App {
                 name,
                 arguments,
             } => {
-                let text = format!("{name} {}", compact_json(&arguments));
-                if let Some(index) = self.tool_indices.get(&tool_call_id).copied() {
-                    if let Some(ContentBlock::ToolCall { content, .. }) =
-                        self.messages.block_mut(index)
-                    {
-                        content.set_content(Text::from(text.clone()));
-                    }
+                let kind = activity_kind(&name);
+                let title = activity_title(&name, &arguments);
+                let (block, item) = if let Some(pair) = self.tool_items.get(&tool_call_id).copied()
+                {
+                    pair
                 } else {
-                    let block =
-                        TruncatedBlock::new(self.theme, Text::from(text.clone())).max_lines(6);
-                    self.messages.push_block(ContentBlock::ToolCall {
-                        name: name.clone(),
-                        content: block,
-                    });
-                    let index = self.messages.len().saturating_sub(1);
-                    self.tool_indices.insert(tool_call_id.clone(), index);
-                }
-                self.tool_args.insert(tool_call_id, text);
+                    let block = self.ensure_activity();
+                    let item = self.push_activity_item(
+                        block,
+                        ActivityItem::new(kind.clone(), title.clone())
+                            .with_status(ActivityStatus::Running),
+                    );
+                    self.tool_items.insert(tool_call_id.clone(), (block, item));
+                    (block, item)
+                };
+                self.update_activity_item(block, item, |item| {
+                    item.kind = kind;
+                    item.title = title;
+                    item.status = ActivityStatus::Running;
+                });
                 self.activity = format!("running {name}");
                 self.follow_if_following();
             }
@@ -996,21 +1403,42 @@ impl App {
                 result,
                 duration_ms,
             } => {
-                let index = self.tool_indices.remove(&tool_call_id);
-                let text = tool_text(&name, &result, duration_ms);
-                if let Some(index) = index
-                    && let Some(ContentBlock::ToolCall { content, .. }) =
-                        self.messages.block_mut(index)
-                {
-                    content.set_content(Text::from(text));
+                let (block, item) = if let Some(pair) = self.tool_items.remove(&tool_call_id) {
+                    pair
                 } else {
-                    self.note(text);
-                }
+                    let block = self.ensure_activity();
+                    let item = self.push_activity_item(
+                        block,
+                        ActivityItem::new(activity_kind(&name), name.clone()),
+                    );
+                    (block, item)
+                };
+                let status = if result.is_error {
+                    ActivityStatus::Error
+                } else {
+                    ActivityStatus::Done
+                };
+                let details = tool_details(&result);
+                let duration = Duration::from_millis(duration_ms);
+                self.update_activity_item(block, item, |item| {
+                    item.details = details;
+                    item.duration = Some(duration);
+                    item.status = status;
+                });
                 self.follow_if_following();
             }
-            AgentEvent::TurnEnd { .. } => {}
+            AgentEvent::TurnEnd { .. } => {
+                self.finish_activity(ActivityStatus::Done);
+            }
             AgentEvent::RunEnd { reason, turns, .. } => {
                 self.busy = false;
+                let status = if reason == "done" || reason == "aborted" {
+                    ActivityStatus::Done
+                } else {
+                    ActivityStatus::Error
+                };
+                self.finish_activity(status);
+                self.current_activity = None;
                 self.activity = format!("{reason} after {turns} turn(s)");
                 if reason != "done" {
                     self.note(format!("run ended: {reason}"));
@@ -1023,13 +1451,19 @@ impl App {
                 hint,
             } => {
                 self.busy = false;
+                self.finish_activity(ActivityStatus::Error);
+                self.current_activity = None;
                 self.note(format!("{message} ({turns}/{max_turns}); {hint}"));
             }
             AgentEvent::AgentEnd => {
                 self.busy = false;
+                self.finish_activity(ActivityStatus::Done);
+                self.current_activity = None;
             }
             AgentEvent::Error { message } => {
                 self.busy = false;
+                self.finish_activity(ActivityStatus::Error);
+                self.current_activity = None;
                 self.note(format!("error: {message}"));
             }
         }
@@ -1042,45 +1476,134 @@ impl App {
                     self.start_assistant();
                 }
                 self.assistant_text.push_str(&text);
-                let snapshot = self.assistant_text.clone();
-                self.set_assistant_text(&snapshot);
+                // Re-parsing the whole reply per token is quadratic. Let the
+                // event loop rebuild it once, after the batch, before drawing.
+                self.assistant_dirty = true;
                 self.follow_if_following();
             }
-            MessageUpdate::ThinkingDelta { .. } => {}
+            MessageUpdate::ThinkingDelta { text } => {
+                if self.thought_item.is_none() {
+                    let block = self.ensure_activity();
+                    let item = self.push_activity_item(
+                        block,
+                        ActivityItem::new(ActivityKind::Thought, "Thinking")
+                            .with_status(ActivityStatus::Running),
+                    );
+                    self.thought_item = Some((block, item));
+                    self.thought_text.clear();
+                }
+                if self.thought_text.len() < ACTIVITY_DETAILS_BYTES {
+                    let room = ACTIVITY_DETAILS_BYTES.saturating_sub(self.thought_text.len());
+                    self.thought_text.extend(text.chars().take(room));
+                }
+                self.activity = "thinking".to_string();
+            }
             MessageUpdate::ToolCallStart { id, name } => {
-                if !self.tool_indices.contains_key(&id) {
-                    let block =
-                        TruncatedBlock::new(self.theme, Text::from(name.clone())).max_lines(6);
-                    self.messages.push_block(ContentBlock::ToolCall {
-                        name: name.clone(),
-                        content: block,
-                    });
-                    let index = self.messages.len().saturating_sub(1);
-                    self.tool_indices.insert(id.clone(), index);
-                    self.tool_args.insert(id, String::new());
+                if !self.tool_items.contains_key(&id) {
+                    let block = self.ensure_activity();
+                    let item = self.push_activity_item(
+                        block,
+                        ActivityItem::new(activity_kind(&name), name.clone())
+                            .with_status(ActivityStatus::Running),
+                    );
+                    self.tool_items.insert(id, (block, item));
                 }
                 self.activity = format!("calling {name}");
             }
-            MessageUpdate::ToolCallDelta { id, chunk, .. } => {
-                self.tool_args
-                    .entry(id.clone())
-                    .or_default()
-                    .push_str(&chunk);
-                if let Some(index) = self.tool_indices.get(&id).copied()
-                    && let Some(ContentBlock::ToolCall { content, .. }) =
-                        self.messages.block_mut(index)
-                {
-                    content.set_content(Text::from(
-                        self.tool_args.get(&id).cloned().unwrap_or_default(),
-                    ));
-                }
-            }
+            MessageUpdate::ToolCallDelta { .. } => {}
             MessageUpdate::ToolCallEnd { .. } => {}
             MessageUpdate::Usage { usage } => {
                 self.usage = usage.output;
             }
             MessageUpdate::StopReason { .. } | MessageUpdate::Unknown { .. } => {}
         }
+    }
+
+    /// Push an activity placeholder into the block order and create its widget.
+    ///
+    /// The transcript renders the placeholder index as the `TurnActivity`, so
+    /// prose, activity and the next prose stay in one scrollable sequence.
+    fn push_activity(&mut self) -> usize {
+        self.messages
+            .push(UiMessage::plain(Role::System, String::new()));
+        let index = self.messages.len().saturating_sub(1);
+        self.activities
+            .borrow_mut()
+            .insert(index, TurnActivity::new(self.theme));
+        index
+    }
+
+    /// The activity for the current assistant turn, created on its first
+    /// thought or tool call. Ensures an assistant block exists first, so prose
+    /// always renders above the summary that follows it.
+    fn ensure_activity(&mut self) -> usize {
+        if let Some(index) = self.current_activity {
+            return index;
+        }
+        if self.assistant_index.is_none() {
+            self.start_assistant();
+        }
+        let index = self.push_activity();
+        self.current_activity = Some(index);
+        index
+    }
+
+    fn push_activity_item(&mut self, block: usize, item: ActivityItem) -> usize {
+        let mut activities = self.activities.borrow_mut();
+        let Some(activity) = activities.get_mut(&block) else {
+            return 0;
+        };
+        activity.push(item);
+        activity.items().len().saturating_sub(1)
+    }
+
+    fn update_activity_item(
+        &mut self,
+        block: usize,
+        item: usize,
+        update: impl FnOnce(&mut ActivityItem),
+    ) {
+        let mut activities = self.activities.borrow_mut();
+        let Some(activity) = activities.get_mut(&block) else {
+            return;
+        };
+        let mut items = activity.items().to_vec();
+        if let Some(target) = items.get_mut(item) {
+            update(target);
+            activity.set_items(items);
+        }
+    }
+
+    /// Mark whatever is still running in the current turn as finished.
+    fn finish_activity(&mut self, status: ActivityStatus) {
+        if let Some(block) = self.current_activity {
+            let mut activities = self.activities.borrow_mut();
+            if let Some(activity) = activities.get_mut(&block) {
+                let mut items = activity.items().to_vec();
+                for item in &mut items {
+                    if item.status == ActivityStatus::Running {
+                        item.status = status;
+                    }
+                }
+                activity.set_items(items);
+            }
+        }
+        self.thought_item = None;
+        self.thought_text.clear();
+    }
+
+    /// Fold the streamed reasoning into the thought item that represents it.
+    fn finish_thought(&mut self) {
+        let Some((block, item)) = self.thought_item.take() else {
+            return;
+        };
+        let details = std::mem::take(&mut self.thought_text);
+        let title = thought_title(&details);
+        self.update_activity_item(block, item, |item| {
+            item.title = title;
+            item.details = details;
+            item.status = ActivityStatus::Done;
+        });
     }
 
     fn start_assistant(&mut self) {
@@ -1093,6 +1616,23 @@ impl App {
         self.assistant_index = Some(self.messages.len().saturating_sub(1));
     }
 
+    /// Rebuild the streaming assistant block once, after a batch of deltas.
+    fn flush_assistant_stream(&mut self) {
+        if !self.assistant_dirty {
+            return;
+        }
+        self.assistant_dirty = false;
+        self.set_assistant_text_from_current();
+    }
+
+    fn set_assistant_text_from_current(&mut self) {
+        // Move the buffer out to avoid cloning a potentially long reply while
+        // the message block is borrowed mutably.
+        let text = std::mem::take(&mut self.assistant_text);
+        self.set_assistant_text(&text);
+        self.assistant_text = text;
+    }
+
     fn set_assistant_text(&mut self, text: &str) {
         if self.assistant_index.is_none() {
             self.start_assistant();
@@ -1100,7 +1640,7 @@ impl App {
         if let Some(index) = self.assistant_index
             && let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index)
         {
-            *content = markdown_text(text, self.theme);
+            *content = markdown_text(&display_text(text), self.theme);
         }
     }
 }
@@ -1223,13 +1763,98 @@ fn model_selection_target(picker: &Popup<PopupEntry>) -> Option<String> {
     picker.selected_item().map(|entry| entry.label.clone())
 }
 
-fn tool_text(name: &str, result: &ToolResult, duration_ms: u64) -> String {
-    let status = if result.is_error { "failed" } else { "done" };
-    let mut text = format!("{name} · {status} · {duration_ms} ms\n{}", result.content);
-    if let Some(details) = &result.details {
-        text.push_str(&format!("\n{}", compact_json(details)));
+/// The most details one expanded activity item carries. The collapsed summary
+/// only needs a title; expansion is for the output the user asked to inspect.
+const ACTIVITY_DETAILS_BYTES: usize = 16 * 1024;
+/// The most lines of details one expanded activity item carries.
+const ACTIVITY_DETAIL_LINES: usize = 80;
+
+fn activity_kind(name: &str) -> ActivityKind {
+    match name {
+        "bash" | "shell" => ActivityKind::Command,
+        "edit" | "write" | "apply_patch" => ActivityKind::Edit,
+        "read" | "grep" | "glob" | "list" | "ls" => ActivityKind::Read,
+        _ => ActivityKind::Tool,
     }
-    text
+}
+
+fn activity_title(name: &str, arguments: &serde_json::Value) -> String {
+    let key = match name {
+        "bash" | "shell" => "command",
+        "read" | "edit" | "write" => "path",
+        _ => "",
+    };
+    let value = arguments
+        .get(key)
+        .and_then(|value| value.as_str())
+        .unwrap_or(name);
+    let line = value.lines().next().unwrap_or(value);
+    truncate_width(line.trim(), 80)
+}
+
+fn clip_details(text: &str) -> String {
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for line in text.lines() {
+        if shown >= ACTIVITY_DETAIL_LINES || out.len() >= ACTIVITY_DETAILS_BYTES {
+            break;
+        }
+        let clipped: String = line.chars().take(2000).collect();
+        if clipped.chars().count() < line.chars().count() {
+            out.push_str(&clipped);
+            out.push('…');
+        } else {
+            out.push_str(&clipped);
+        }
+        out.push('\n');
+        shown += 1;
+    }
+    let total = text.lines().count();
+    if total > shown {
+        out.push_str(&format!("▸ {} more line(s)", total - shown));
+    } else if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn tool_details(result: &ToolResult) -> String {
+    let mut text = result.content.clone();
+    if let Some(details) = &result.details {
+        text.push('\n');
+        text.push_str(&compact_json(details));
+    }
+    clip_details(&text)
+}
+
+fn thought_title(text: &str) -> String {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| truncate_width(line.trim(), 80))
+        .unwrap_or_else(|| "Thought".to_string())
+}
+
+/// The most assistant prose the transcript renders. Layout is recomputed from
+/// the stored text on every frame; a model that emits one enormous line (a
+/// minified JSON blob, a base64 payload) would otherwise make each frame take
+/// seconds. The session file still holds the full message.
+const MAX_MESSAGE_CHARS: usize = 16 * 1024;
+
+fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = text.chars();
+    let mut clipped = String::with_capacity(MAX_MESSAGE_CHARS);
+    for _ in 0..MAX_MESSAGE_CHARS {
+        match chars.next() {
+            Some(ch) => clipped.push(ch),
+            // The whole message fits; borrow it instead of copying.
+            None => return std::borrow::Cow::Borrowed(text),
+        }
+    }
+    if chars.next().is_none() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    clipped.push_str("\n… truncated for display (the session file has the full text)");
+    std::borrow::Cow::Owned(clipped)
 }
 
 fn compact_json(value: &serde_json::Value) -> String {
@@ -1262,6 +1887,41 @@ fn display_width(text: &str) -> usize {
     text.width()
 }
 
+/// Append a status span, truncating it to the remaining cells.
+fn push_status_span(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    color: Color,
+    remaining: &mut usize,
+) {
+    if *remaining == 0 {
+        return;
+    }
+    let text = truncate_width(text, *remaining);
+    *remaining = remaining.saturating_sub(display_width(&text));
+    spans.push(Span::styled(text, Style::default().fg(color)));
+}
+
+/// `#rrggbb` or `#rgb` to a ratatui colour.
+fn parse_hex_color(text: &str) -> Option<Color> {
+    let hex = text.strip_prefix('#')?;
+    let expand = |value: &str| u8::from_str_radix(value, 16).ok();
+    match hex.len() {
+        6 => Some(Color::Rgb(
+            expand(&hex[0..2])?,
+            expand(&hex[2..4])?,
+            expand(&hex[4..6])?,
+        )),
+        3 => {
+            let r = expand(&hex[0..1])?;
+            let g = expand(&hex[1..2])?;
+            let b = expand(&hex[2..3])?;
+            Some(Color::Rgb(r * 17, g * 17, b * 17))
+        }
+        _ => None,
+    }
+}
+
 fn truncate_width(text: &str, max: usize) -> String {
     if display_width(text) <= max {
         return text.to_string();
@@ -1284,13 +1944,6 @@ fn truncate_width(text: &str, max: usize) -> String {
 }
 
 impl App {
-    async fn refresh_scheme(&mut self) {
-        let scheme = self.worker.scheme();
-        self.scheme_status = scheme.status_segments().await;
-        self.scheme_panes = scheme.pane_lines().await;
-        self.sync_command_catalog();
-    }
-
     fn pane_height(&self) -> u16 {
         let lines: usize = self
             .scheme_panes
@@ -1417,9 +2070,35 @@ fn composer_color(theme: Theme, content: &str, sent_history: bool) -> Color {
 /// so a following ^Y cannot wait forever.
 struct PendingCopy(Arc<(Mutex<usize>, Condvar)>);
 
+/// How many agent events one loop iteration consumes before it returns to
+/// reading the keyboard and ticking the spinner.
+const MAX_EVENTS_PER_FRAME: usize = 128;
+
+/// Rows per mouse-wheel notch. One notch usually reports one line; three keeps
+/// scrolling from feeling like a crawl.
+const MOUSE_SCROLL_LINES: u16 = 3;
+
+/// Minimum gap between transcript renders while events are arriving. Input and
+/// explicit redraws bypass it; the spinner still moves at its own tick rate.
+const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+
+/// What the background Scheme sampler observed for one frame: the status-row
+/// segments, the pane lines and the registry generation they came from.
+struct SchemeSnapshot {
+    status: Vec<(u8, String, String)>,
+    panes: Vec<(String, Vec<String>)>,
+    footer: Vec<String>,
+    composer: Vec<String>,
+    generation: u64,
+    spinner: SpinnerSpec,
+    notes: Vec<String>,
+    title: Option<String>,
+}
+
 /// A finished `!` line, addressed back to the transcript block it created.
 struct ShellOutcome {
-    index: usize,
+    block: usize,
+    item: usize,
     result: ToolResult,
     duration_ms: u64,
 }
@@ -1901,5 +2580,53 @@ mod tests {
         // A bare `!` is a shell line that will complain about the command.
         assert_eq!(composer_color(theme, "!", false), theme.accent);
         assert_eq!(composer_color(theme, " ≠ ", false), theme.primary);
+    }
+
+    #[test]
+    fn activity_details_keep_a_bounded_expansion() {
+        let body: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let details = clip_details(&body);
+        assert!(details.contains("line 79"), "{details}");
+        assert!(!details.contains("line 80\n"), "{details}");
+        assert!(details.contains("920 more line(s)"), "{details}");
+    }
+
+    #[test]
+    fn activity_details_clip_one_enormous_line() {
+        let line = "x".repeat(100_000);
+        let details = clip_details(&line);
+        assert!(details.chars().count() <= 2001);
+        assert!(details.ends_with('…'), "{details}");
+    }
+
+    #[test]
+    fn empty_activity_details_are_empty() {
+        assert_eq!(clip_details(""), "");
+    }
+
+    #[test]
+    fn tool_names_map_to_activity_kinds_and_titles() {
+        assert_eq!(activity_kind("bash"), ActivityKind::Command);
+        assert_eq!(activity_kind("edit"), ActivityKind::Edit);
+        assert_eq!(activity_kind("read"), ActivityKind::Read);
+        assert_eq!(activity_kind("skill_load"), ActivityKind::Tool);
+        assert_eq!(
+            activity_title("bash", &serde_json::json!({"command": "cargo test\nmore"})),
+            "cargo test"
+        );
+        assert_eq!(
+            activity_title("edit", &serde_json::json!({"path": "src/main.rs"})),
+            "src/main.rs"
+        );
+    }
+
+    #[test]
+    fn enormous_assistant_messages_are_clipped_for_display() {
+        let text = "a".repeat(MAX_MESSAGE_CHARS + 100);
+        let shown = display_text(&text);
+        assert!(shown.chars().count() < text.chars().count());
+        assert!(shown.ends_with("full text)"));
+        let small = "hello";
+        assert!(matches!(display_text(small), std::borrow::Cow::Borrowed(_)));
     }
 }
