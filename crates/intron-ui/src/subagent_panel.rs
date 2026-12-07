@@ -544,7 +544,7 @@ impl SubagentPanel {
                     y: area.y + area.height - 2,
                     height: 1,
                     x: area.x + 1,
-                    ..area
+                    width: area.width.saturating_sub(2),
                 },
                 buf,
             );
@@ -1284,6 +1284,15 @@ mod tests {
         assert!(text.contains("›"), "no selected marker in {text:?}");
         assert!(text.contains("active only"), "{text:?}");
         assert!(text.contains("Esc close"), "{text:?}");
+        let hint_y = area.y + area.height - 2;
+        assert_eq!(
+            buffer
+                .cell((area.x + area.width - 1, hint_y))
+                .expect("hint row")
+                .symbol(),
+            " ",
+            "the hint drew past the panel's right edge"
+        );
 
         // The panel keeps its edges, header, one hint row and no cursor even
         // when the terminal is narrow.
