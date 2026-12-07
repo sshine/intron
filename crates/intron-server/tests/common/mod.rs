@@ -28,13 +28,16 @@ pub struct ChildSignal {
     pub session_id: String,
 }
 
-/// One child request, so a test can assert inherited model and effort.
+/// One child request, so a test can assert inherited model and effort, the
+/// task the child actually received, and the identity in its system prompt.
 #[derive(Debug, Clone)]
 pub struct ChildRequest {
     pub session_id: String,
     pub label: String,
     pub model: String,
     pub effort: Option<String>,
+    pub system: String,
+    pub user_texts: Vec<String>,
 }
 
 pub struct FakeProvider {
@@ -288,12 +291,20 @@ impl FakeProvider {
         .find(|label| system.contains(&format!("Label: {label}")))
         .unwrap_or("unknown")
         .to_string();
+        let user_texts = request
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(Message::text)
+            .collect();
         if let Ok(mut requests) = self.child_requests.lock() {
             requests.push(ChildRequest {
                 session_id: session_id.to_string(),
                 label: label.clone(),
                 model: request.model.clone(),
                 effort: request.effort.clone(),
+                system,
+                user_texts,
             });
         }
         match label.as_str() {

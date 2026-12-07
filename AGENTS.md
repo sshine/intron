@@ -125,7 +125,10 @@ editing a dispatcher.
   running children through a dynamic limiter; spawns beyond it queue.
 - The child inherits the parent's model and effective effort; an explicit
   `model` resolves its advertised effort from cached metadata. The child prompt
-  is the parent prompt plus a `subagent` section naming the child and task.
+  is the parent prompt plus a `subagent` section naming the child and its
+  parent; the task itself is the child's first user message (a resumed child
+  gets the follow-up as a new user message), because a provider rejects a
+  context with no user or assistant message.
 - An explicit parent abort cancels the child tree. Each cancelled child records
   `run_end: aborted` and is marked cancelled instead of starting a fresh parent
   run. A child that fails on its own delivers `state="error"`.

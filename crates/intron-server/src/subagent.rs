@@ -366,7 +366,9 @@ impl SubagentHost for SubagentManager {
         // Continue an existing child only when it really belongs to this
         // parent. A session id from another tree is rejected instead of being
         // silently adopted.
-        let child = if let Some(session_id) = &request.resume_session_id {
+        let (child_id, mut child_file, resumed) = if let Some(session_id) =
+            &request.resume_session_id
+        {
             let info = parent
                 .session_index
                 .lock()
@@ -387,7 +389,7 @@ impl SubagentHost for SubagentManager {
                 )));
             }
             let session = Session::open(&path)?;
-            (session_id.clone(), session)
+            (session_id.clone(), session, true)
         } else {
             let (info, path) = {
                 let mut index = parent
@@ -425,11 +427,28 @@ impl SubagentHost for SubagentManager {
                     return Err(error);
                 }
             };
-            (info.id, session)
+            (info.id, session, false)
         };
-        let child_id = child.0;
-        let child_session = Arc::new(Mutex::new(child.1));
-        // A resumed child keeps its conversation; a new child starts empty.
+
+        // The task is a real user message, never only a system-prompt section.
+        // Providers reject a request whose context has no user or assistant
+        // message, and the child transcript must carry its own task so the
+        // child can be inspected and resumed. A resumed child gets the
+        // follow-up as its newest user message, after the existing
+        // conversation.
+        let task = child_task_message(&request, resumed);
+        if let Err(error) = child_file.append_message(task) {
+            if !resumed {
+                // Do not leave an index entry whose transcript never became
+                // usable.
+                if let Ok(mut index) = parent.session_index.lock() {
+                    index.sessions.retain(|entry| entry.id != child_id);
+                    let _ = index.save();
+                }
+            }
+            return Err(error);
+        }
+        let child_session = Arc::new(Mutex::new(child_file));
         let child_messages = child_session
             .lock()
             .map(|session| session.context_messages())
@@ -742,6 +761,20 @@ fn child_model_and_effort(
     }
 }
 
+/// The user message that starts or continues a child. A new child gets the
+/// label and the full task; a resumed child gets only the follow-up, because
+/// its earlier task and answers are already in its transcript.
+fn child_task_message(request: &SubagentRequest, resumed: bool) -> Message {
+    if resumed {
+        Message::user(request.prompt.clone())
+    } else {
+        Message::user(format!(
+            "Task: {}\n\n{}",
+            request.description, request.prompt
+        ))
+    }
+}
+
 fn child_prompt(
     parent: &Arc<Inner>,
     request: &SubagentRequest,
@@ -754,12 +787,14 @@ fn child_prompt(
         inner: Arc::clone(parent),
     };
     let mut prompt = worker.build_prompt();
+    // The task itself lives in the child's first user message. The system
+    // prompt only carries identity, the parent link, and the final-answer
+    // contract, so the task is not duplicated.
     let mut body = format!(
         "You are a subagent running in child session {child_id}, spawned by session {parent_session_id}.\n\
          Label: {}\n\
-         Your task, from the parent:\n{}\n\n\
-         Work autonomously with the tools available. The parent receives only your final text, not your transcript, so include the concrete result, paths and any remaining work. Return one concise final answer.",
-        request.description, request.prompt
+         The user messages in this session carry your task and any follow-up. Work autonomously with the tools available. The parent receives only your final text, not your transcript, so include the concrete result, paths and any remaining work. Return one concise final answer.",
+        request.description
     );
     if depth >= max_depth {
         body.push_str("\nYou cannot spawn subagents at this depth.");
@@ -850,5 +885,38 @@ mod tests {
     fn a_description_cannot_break_the_attribute_quotes() {
         let text = background_result("s", "error", "a \"quoted\" label", "x");
         assert!(text.contains("description=\"a 'quoted' label\""));
+    }
+
+    fn request(prompt: &str) -> SubagentRequest {
+        SubagentRequest {
+            parent_session_id: "intr_parent".to_string(),
+            project_id: "project".to_string(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            description: "review parser".to_string(),
+            prompt: prompt.to_string(),
+            agent: "general".to_string(),
+            model: None,
+            effort: None,
+            depth: 0,
+            resume_session_id: None,
+        }
+    }
+
+    #[test]
+    fn a_new_child_task_is_a_user_message_with_the_label_and_prompt() {
+        let message = child_task_message(&request("find the bug"), false);
+        assert_eq!(message.role, intron_core::message::Role::User);
+        assert_eq!(
+            message.text(),
+            "Task: review parser\n\nfind the bug",
+            "the child task was not a labelled user message"
+        );
+    }
+
+    #[test]
+    fn a_resumed_child_gets_only_the_follow_up() {
+        let message = child_task_message(&request("check the fix"), true);
+        assert_eq!(message.role, intron_core::message::Role::User);
+        assert_eq!(message.text(), "check the fix");
     }
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{mpsc, oneshot};
 
 use common::*;
+use intron_core::message::Role;
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 
@@ -87,19 +88,81 @@ async fn background_subagents_return_first_and_deliver_later() {
         "the parent did not answer after the envelope"
     );
 
-    // Metadata is in both the index and the child header.
+    // Metadata is in both the index and the child header. The handle the tool
+    // returned, the header, and the delivered envelope all name the child, not
+    // the parent.
     assert_eq!(slow.parent_id.as_deref(), Some(parent_id.as_str()));
     assert_eq!(slow.agent.as_deref(), Some("general"));
     assert_eq!(slow.description.as_deref(), Some("slow child"));
-    let header = Session::open(SessionIndex::path_for(&slow.id))
-        .expect("child session")
-        .header;
+    assert_ne!(slow.id, parent_id, "a child reused the parent session id");
+    assert!(
+        parent_tool_result(&worker, &format!("sessionID: {}", slow.id)),
+        "the spawn handle did not name the child header id"
+    );
+    assert!(
+        envelope.contains(&format!("sessionID=\"{}\"", slow.id)),
+        "the delivery did not reference the child header id"
+    );
+    let child_session = Session::open(SessionIndex::path_for(&slow.id)).expect("child session");
+    let header = &child_session.header;
+    assert_eq!(
+        header.id, slow.id,
+        "the header id differs from the handle id"
+    );
+    assert_eq!(
+        header.provider_session_id, header.id,
+        "the child provider session borrowed another id"
+    );
     assert_eq!(header.parent_id.as_deref(), Some(parent_id.as_str()));
     assert_eq!(header.agent.as_deref(), Some("general"));
     assert_eq!(header.description.as_deref(), Some("slow child"));
 
-    // The child inherited the parent's model and effective effort.
+    // The child's transcript starts with its task as a user message.
+    let child_user_texts: Vec<_> = child_session
+        .context_messages()
+        .into_iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.text())
+        .collect();
+    assert_eq!(child_user_texts.len(), 1, "{child_user_texts:?}");
+    assert!(
+        child_user_texts[0].contains("Task: slow child"),
+        "{child_user_texts:?}"
+    );
+    assert!(
+        child_user_texts[0].contains("work slowly"),
+        "{child_user_texts:?}"
+    );
+
+    // The first child request carries the task as a user message and still
+    // identifies the child and its parent in the system prompt.
     let request = provider.child_request("slow child").expect("slow request");
+    assert!(
+        request
+            .user_texts
+            .iter()
+            .any(|text| text.contains("work slowly")),
+        "the child request had no user task: {:?}",
+        request.user_texts
+    );
+    assert!(
+        request
+            .system
+            .contains("You are a subagent running in child session"),
+        "{}",
+        request.system
+    );
+    assert!(request.system.contains(&parent_id), "{}", request.system);
+    assert!(
+        request.system.contains("Label: slow child"),
+        "{}",
+        request.system
+    );
+    assert!(
+        !request.system.contains("work slowly"),
+        "the task was duplicated in the system prompt"
+    );
+    // The child inherited the parent's model and effective effort.
     assert_eq!(request.model, "mock/scripted");
     assert_eq!(request.effort.as_deref(), Some("medium"));
 
@@ -198,9 +261,30 @@ async fn background_subagents_return_first_and_deliver_later() {
         session_message_text(&slow.id, "slow child result"),
         "the resumed child lost its previous context"
     );
+    let resumed_session =
+        Session::open(SessionIndex::path_for(&slow.id)).expect("resumed child session");
+    let resumed_user_texts: Vec<_> = resumed_session
+        .context_messages()
+        .into_iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.text())
+        .collect();
+    assert_eq!(resumed_user_texts.len(), 2, "{resumed_user_texts:?}");
     assert!(
-        provider.child_request("continued child").is_some(),
-        "the child did not receive the continuation label"
+        resumed_user_texts[0].contains("work slowly"),
+        "the resumed child lost its original task: {resumed_user_texts:?}"
+    );
+    assert_eq!(
+        resumed_user_texts[1], "continue the existing child",
+        "the follow-up was not appended as a user message"
+    );
+    let continued = provider
+        .child_request("continued child")
+        .expect("continued request");
+    assert_eq!(continued.session_id, slow.id);
+    assert_eq!(
+        continued.user_texts, resumed_user_texts,
+        "the resumed request did not carry the child transcript"
     );
 
     worker
