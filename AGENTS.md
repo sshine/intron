@@ -137,8 +137,36 @@ editing a dispatcher.
   root host session, which is a known limitation. Do not block the UI or await
   Scheme from the draw path for subagent events; emit `AgentEvent::Subagent`
   and let the TUI print one line per state transition.
-- Deferred: an agent overview/focus UI, recovery of interrupted children after
-  restart, and a shared rate-limit governor across parent and children.
+- The overview shows direct children of the session on screen, never the whole
+  descendant tree and never a root row. Nested children appear after switching
+  into a child, where they are that child's direct children.
+- `Down` at the visual end of the composer opens the overview in the composer's
+  slot and pushes the transcript up. An empty composer is the visual end, so it
+  opens the empty state; this is deliberate discoverability. Do not open in
+  shell mode, history browsing, an existing selection, or while a
+  command/model/effort/agent/argument popup is visible.
+- The panel owns the keyboard while open: `Esc` closes (preview first), `↑/↓`
+  selects or scrolls, `PgUp/PgDn` jumps, `Enter` opens the read-only preview,
+  `^D` cancels the selected child and its subtree, `^A` toggles active/inactive,
+  and `^C` closes without aborting the parent. A printable key in the list
+  closes and is swallowed; in the preview `s` and `Tab` switch and `r` retries
+  a partially written transcript.
+- Full switch is a real `Worker::attach_session` handoff, never
+  `session_focus`. One Worker and one process-wide Scheme host remain; the root
+  session stays open so background results have one audit record. Attach is
+  refused while a run is active or while the target child is still live.
+- A child uses the model and effort persisted in its header; an older child
+  without them inherits the current selection. The parent view, its activities,
+  shell blocks, history blocks and composer draft are saved and restored;
+  `Alt+Left` and `/parent` return.
+- A root envelope that arrives while a child is attached is appended to the
+  root and queued; `resume_root_background` answers it after the return. Do not
+  stream a root run into an attached child.
+- A switched child is replayed through `App::replay_session` and
+  `Worker::session_entries`; do not add a second replay path.
+- Deferred: recovery of interrupted children after restart, a full shell/
+  terminal registry, current-tool or token columns, and a shared rate-limit
+  governor across parent and children.
 - Mock-test matrix (each test binary owns one Worker; the fake provider is
   `intron-server/tests/common/mod.rs`). The gates are oneshots and channels, not
   sleeps: `subagents_contract` proves return-before-completion, exact envelope,
@@ -228,6 +256,10 @@ editing a dispatcher.
   A behavior test can pass while the screen is broken.
 - Popups render above the status/input rows; the quit modal owns the keyboard
   first. `CommandPopup`/`Popup` live in promptui, not in the app.
+- The subagent overview is one list in the composer slot, not a tab strip. Do
+  not add OpenCode's Shell or Terminals tabs: intron has no shell registry and
+  no PTY subsystem. The panel replaces the composer and its own half-block
+  edges; the transcript and below status row stay visible.
 - The composer's history, draft stack and kill ring live in promptui's
   `TextInputState`; the app owns only the clipboard sink. ^Y inserts at the
   cursor and prefers the system clipboard; ^U always mirrors to it.
