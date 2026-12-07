@@ -6,9 +6,7 @@ Scheme is the live extension layer: tools, hooks, commands, keys, status
 segments, panes and prompt sections are registered in an embedded scheme-rs
 image and take effect on the next turn or the next frame.
 
-This is a rewrite of the Guile harness at `../intron`, with the same XDG paths,
-session files and OpenCode Zen provider. The Guile image is retired; the Scheme
-dialect here is R6RS as implemented by scheme-rs.
+The Scheme dialect is R6RS as implemented by scheme-rs.
 
 ![intron chat](docs/screenshot-chat.png)
 
@@ -257,10 +255,6 @@ composer, type `cargo test`, and press Enter. It runs in the session directory
 through the `bash` tool and prints one compact output panel without prompting the
 model.
 
-On first boot, a Guile-style `init.scm` is moved to
-`init.scm.guile-<timestamp>` and replaced with the R6RS default. The Guile
-harness is retired, so nothing tries to read the old dialect.
-
 ## Plugins
 
 A plugin is a Scheme file in `~/.config/intron/plugins`. It is loaded after
@@ -335,7 +329,7 @@ just capture         # tmux text capture
 
 ## Status
 
-This rewrite has a working baseline and most of intron's runtime surface:
+intron-rs has a working baseline and most of its runtime surface:
 
 - **Working:** TUI, one-shot `-p`, JSON events, sessions and forks, projects and
   focus, skills, recaps, OpenCode and mock providers, all base tools, project
@@ -346,8 +340,7 @@ This rewrite has a working baseline and most of intron's runtime surface:
   session switching over the protocol, source/image registry, MCP groups, and
   a full transcript renderer with grouping and promptui-markdown.
 - **Deviation:** scheme-rs cannot interrupt a tight evaluator loop, so a
-  runaway eval is bounded by the supervisor, not by fuel. The Guile image is
-  retired; `init.scm` is now R6RS.
+  runaway eval is bounded by the supervisor, not by fuel.
 
 A failed run leaves the input usable and names the reason:
 
