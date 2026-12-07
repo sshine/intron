@@ -11,6 +11,7 @@ mod markdown;
 mod scroll;
 mod shell_block;
 mod statusline;
+mod subagent_panel;
 mod syntax;
 mod theme;
 mod transcript;
@@ -46,10 +47,11 @@ use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
 use intron_core::session::History;
+use intron_core::subagent::SubagentState;
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_scheme::registry::StatusSegment;
-use intron_server::Worker;
+use intron_server::{SessionView, Worker};
 use labels::{model_label, provider_label};
 use markdown::{TableStyle, markdown_text};
 use promptui_core::input::Input;
@@ -70,6 +72,7 @@ use statusline::{
     STATUS_SEPARATOR, StatusItem, StatusRegion, StatusSide, below_status, builtin_below_items,
     builtin_composer_items, centered_x, fit_composer_statusline, merge_status_items, spinner_width,
 };
+use subagent_panel::{SubagentPanel, clamp_panel_height};
 use transcript::{
     CellPos, Selection, SelectionMask, SelectionState, Transcript, TranscriptSnapshot,
 };
@@ -123,6 +126,34 @@ struct ArgumentCompletion {
     model: Option<String>,
 }
 
+/// The app-owned view of one session, saved across a real session handoff.
+/// The `Worker` owns the session and its agent; this struct only preserves what
+/// the TUI has drawn so returning to the parent is not a lossy reload.
+struct SavedSessionView {
+    session_id: String,
+    messages: MessageList,
+    scroll: ScrollBox,
+    activities: HashMap<usize, TurnActivity>,
+    markdown_masks: HashMap<usize, SelectionMask>,
+    shell_blocks: HashMap<usize, ShellBlock>,
+    assistant_index: Option<usize>,
+    assistant_text: String,
+    assistant_width: u16,
+    current_activity: Option<usize>,
+    thought_block: Option<usize>,
+    turn_prose: bool,
+    thought_text: String,
+    thought_started: Option<Instant>,
+    tool_items: HashMap<String, (usize, usize)>,
+    history_blocks: HashMap<usize, History>,
+    replayed_assistants: Vec<(usize, String)>,
+    history_seen: HashSet<String>,
+    context_tokens: u64,
+    activity: String,
+    input_text: String,
+    input_cursor: Position,
+}
+
 pub struct App {
     worker: Worker,
     theme: Theme,
@@ -153,6 +184,9 @@ pub struct App {
     /// The display-only agent catalog and its active label. A later subagent
     /// session can replace this with the session's own agent id.
     agent: AgentCatalog,
+    /// The agent label the statusline shows. It can be a child's own agent
+    /// (`general`), which is not necessarily in the root picker's catalog.
+    active_agent: String,
     session_id: String,
     cwd: String,
     context_tokens: u64,
@@ -263,6 +297,11 @@ pub struct App {
     flash: Option<(String, Instant)>,
     /// The last lifecycle state noted per background child.
     subagent_notes: SubagentNotes,
+    /// The overview list, filter, preview and selection.
+    subagent_panel: SubagentPanel,
+    /// Parent and child views the user has left. Alt+Left and `/parent` pop
+    /// one entry; the worker's session is the one actually rendered.
+    session_stack: Vec<SavedSessionView>,
 }
 
 impl App {
@@ -290,6 +329,7 @@ impl App {
         let model = worker.model();
         let effort = worker.effort();
         let agent = AgentCatalog::new(worker.agents(), Some(&worker.agent()));
+        let active_agent = worker.agent();
         let state = worker.state_json();
         let cwd = state
             .get("cwd")
@@ -326,6 +366,7 @@ impl App {
             model,
             effort,
             agent,
+            active_agent,
             session_id,
             cwd,
             context_tokens: 0,
@@ -386,6 +427,8 @@ impl App {
             last_click: None,
             flash: None,
             subagent_notes: SubagentNotes::default(),
+            subagent_panel: SubagentPanel::default(),
+            session_stack: Vec::new(),
         };
         // A resumed session replays its messages and persisted notes in path
         // order before the first frame. `history_seen` absorbs a live event for
@@ -594,6 +637,13 @@ impl App {
                     if self.busy || self.flash.is_some() {
                         changed = true;
                     }
+                    // An open overview shows queued -> running transitions and
+                    // a ticking elapsed column. The manager snapshot is a lock
+                    // over a handful of handles, not a file read.
+                    if self.subagent_panel.is_open() {
+                        self.refresh_subagent_rows(false);
+                        changed = true;
+                    }
                     if self
                         .flash
                         .as_ref()
@@ -785,9 +835,333 @@ impl App {
             // the display-only statusline without restarting the TUI.
             self.agent
                 .refresh(self.worker.agents(), Some(&self.worker.agent()));
+            if !self.worker.is_attached() {
+                self.active_agent = self.worker.agent();
+            }
             changed = true;
         }
         changed
+    }
+
+    /// Remove everything that floats above the composer. A session switch and
+    /// opening the overview both own the keyboard, so no picker may stay open
+    /// underneath them.
+    fn close_overlays(&mut self) {
+        self.command_popup.popup_mut().close();
+        self.model_picker = None;
+        self.effort_picker = None;
+        self.agent_picker = None;
+        self.argument_completion = None;
+    }
+
+    /// Save the app-owned transcript so a real session handoff can restore it
+    /// exactly, including the composer draft for this view.
+    fn take_session_view(&mut self) -> SavedSessionView {
+        let cursor = self.input.cursor();
+        SavedSessionView {
+            session_id: self.session_id.clone(),
+            messages: std::mem::replace(&mut self.messages, MessageList::new(self.theme)),
+            scroll: std::mem::replace(&mut self.scroll, ScrollBox::new()),
+            activities: std::mem::take(&mut *self.activities.borrow_mut()),
+            markdown_masks: std::mem::take(&mut *self.markdown_masks.borrow_mut()),
+            shell_blocks: std::mem::take(&mut *self.shell_blocks.borrow_mut()),
+            assistant_index: self.assistant_index,
+            assistant_text: std::mem::take(&mut self.assistant_text),
+            assistant_width: self.assistant_width,
+            current_activity: self.current_activity,
+            thought_block: self.thought_block,
+            turn_prose: self.turn_prose,
+            thought_text: std::mem::take(&mut self.thought_text),
+            thought_started: self.thought_started,
+            tool_items: std::mem::take(&mut self.tool_items),
+            history_blocks: std::mem::take(&mut *self.history_blocks.borrow_mut()),
+            replayed_assistants: std::mem::take(&mut self.replayed_assistants),
+            history_seen: std::mem::take(&mut self.history_seen),
+            context_tokens: self.context_tokens,
+            activity: std::mem::take(&mut self.activity),
+            input_text: self.input.content(),
+            input_cursor: cursor,
+        }
+    }
+
+    fn restore_session_view(&mut self, saved: SavedSessionView) {
+        self.messages = saved.messages;
+        self.scroll = saved.scroll;
+        *self.activities.borrow_mut() = saved.activities;
+        *self.markdown_masks.borrow_mut() = saved.markdown_masks;
+        *self.shell_blocks.borrow_mut() = saved.shell_blocks;
+        self.activity_areas.borrow_mut().clear();
+        self.transcript_snapshot = RefCell::new(TranscriptSnapshot::default());
+        self.selection = SelectionState::default();
+        self.assistant_index = saved.assistant_index;
+        self.assistant_text = saved.assistant_text;
+        self.assistant_width = saved.assistant_width;
+        self.assistant_dirty = false;
+        self.current_activity = saved.current_activity;
+        self.thought_block = saved.thought_block;
+        self.turn_prose = saved.turn_prose;
+        self.thought_text = saved.thought_text;
+        self.thought_started = saved.thought_started;
+        self.tool_items = saved.tool_items;
+        *self.history_blocks.borrow_mut() = saved.history_blocks;
+        self.replayed_assistants = saved.replayed_assistants;
+        self.history_seen = saved.history_seen;
+        self.context_tokens = saved.context_tokens;
+        self.activity = saved.activity;
+        self.input
+            .set_content(&saved.input_text, saved.input_cursor);
+        self.sync_command_popup();
+        self.refresh_input_color();
+        self.sync_composer_snapshot();
+    }
+
+    /// Replace the transcript with a replay of the worker's current session.
+    /// The session handle is the worker's; opening the file again would create
+    /// a second writer.
+    fn begin_fresh_view(&mut self, view: &SessionView) {
+        self.messages = MessageList::new(self.theme);
+        self.activities.borrow_mut().clear();
+        self.markdown_masks.borrow_mut().clear();
+        self.shell_blocks.borrow_mut().clear();
+        self.activity_areas.borrow_mut().clear();
+        self.transcript_snapshot = RefCell::new(TranscriptSnapshot::default());
+        self.selection = SelectionState::default();
+        self.scroll = ScrollBox::new();
+        self.assistant_index = None;
+        self.assistant_text.clear();
+        self.assistant_width = 0;
+        self.assistant_dirty = false;
+        self.current_activity = None;
+        self.thought_block = None;
+        self.turn_prose = false;
+        self.thought_text.clear();
+        self.thought_started = None;
+        self.tool_items.clear();
+        self.history_blocks.borrow_mut().clear();
+        self.replayed_assistants.clear();
+        self.history_seen.clear();
+        self.context_tokens = 0;
+        self.activity = "ready".to_string();
+        // The same replay path a resumed session uses at startup: messages and
+        // persisted history notes in path order.
+        self.replay_session();
+        self.scroll.scroll_to_bottom();
+        self.input.set_content("", Position::new(0, 0));
+        self.sync_command_popup();
+        self.refresh_input_color();
+        self.sync_composer_snapshot();
+        self.apply_session_metadata(view);
+        if view.attached {
+            self.note(format!(
+                "switched to subagent: {} · Alt+Left returns",
+                view.description.as_deref().unwrap_or(&view.id)
+            ));
+        } else if view.parent_id.is_some() {
+            self.note("returned to the parent session");
+        }
+    }
+
+    /// Point the app-side identity at the worker's current session. Called
+    /// after both a replay and a restored view.
+    fn apply_session_metadata(&mut self, view: &SessionView) {
+        self.session_id = view.id.clone();
+        self.cwd = self
+            .worker
+            .state_json()
+            .get("cwd")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        self.model = self.worker.model();
+        self.effort = self.worker.effort();
+        self.active_agent = self.worker.agent();
+        self.agent
+            .refresh(self.worker.agents(), Some(&self.active_agent));
+        self.busy = false;
+        self.shell_running = false;
+        self.close_overlays();
+        self.subagent_panel.reset();
+        if !view.attached && self.worker.pending_background() > 0 {
+            self.resume_root_background();
+        }
+    }
+
+    fn resume_root_background(&self) {
+        let worker = self.worker.clone();
+        tokio::spawn(async move {
+            if let Err(error) = worker.resume_root_background().await {
+                tracing::warn!(%error, "could not resume the root background result");
+            }
+        });
+    }
+
+    /// A real handoff: the worker's active session changes, and the app saves
+    /// the view it leaves. Refused while a run or shell command is active, so
+    /// there is never a second writer or a half-rendered stream.
+    fn switch_to_session(&mut self, session_id: &str) -> bool {
+        if self.busy || self.shell_running {
+            self.note("cannot switch sessions while a run is active");
+            return false;
+        }
+        if session_id == self.session_id {
+            self.subagent_panel.close();
+            return true;
+        }
+        let saved = self.take_session_view();
+        match self.worker.attach_session(session_id) {
+            Ok(view) => {
+                self.session_stack.push(saved);
+                self.begin_fresh_view(&view);
+                true
+            }
+            Err(error) => {
+                self.restore_session_view(saved);
+                self.note(format!("!! {error}"));
+                false
+            }
+        }
+    }
+
+    /// Alt+Left and `/parent`: pop the saved view, or attach the session's
+    /// recorded parent when this view was reached without a saved stack.
+    fn return_to_parent(&mut self) {
+        if self.busy || self.shell_running {
+            self.note("cannot switch sessions while a run is active");
+            return;
+        }
+        self.leave_shell_mode();
+        if let Some(saved) = self.session_stack.pop() {
+            let target = saved.session_id.clone();
+            let current = self.take_session_view();
+            match self.worker.attach_session(&target) {
+                Ok(view) => {
+                    self.restore_session_view(saved);
+                    self.apply_session_metadata(&view);
+                    if !view.attached {
+                        self.note("returned to the parent session");
+                    }
+                }
+                Err(error) => {
+                    self.session_stack.push(saved);
+                    self.restore_session_view(current);
+                    self.note(format!("!! {error}"));
+                }
+            }
+            return;
+        }
+        let Some(parent_id) = self.worker.session_view().parent_id else {
+            self.note("no parent session; this is the root");
+            return;
+        };
+        let current = self.take_session_view();
+        match self.worker.attach_session(&parent_id) {
+            Ok(view) => self.begin_fresh_view(&view),
+            Err(error) => {
+                self.restore_session_view(current);
+                self.note(format!("!! {error}"));
+            }
+        }
+    }
+
+    /// Open the overview at the visual end of the composer and close every
+    /// overlay that could otherwise steal the first key.
+    fn open_subagent_panel(&mut self) {
+        self.close_overlays();
+        self.selection.cancel();
+        self.leave_shell_mode();
+        self.subagent_panel.open();
+        self.refresh_subagent_rows(true);
+    }
+
+    /// The overview shows direct children of the session on screen. Nested
+    /// descendants appear after switching into a child, where they become that
+    /// child's direct children.
+    fn refresh_subagent_rows(&mut self, with_history: bool) {
+        let current = self.worker.session_id();
+        let live: Vec<_> = self
+            .worker
+            .subagent_snapshot()
+            .into_iter()
+            .filter(|row| row.parent_session_id == current)
+            .collect();
+        self.subagent_panel.refresh_live(&live);
+        if !with_history {
+            return;
+        }
+        let live_ids: std::collections::HashSet<String> =
+            live.iter().map(|row| row.session_id.clone()).collect();
+        let history = self
+            .worker
+            .session_children(&current)
+            .into_iter()
+            .filter(|info| !live_ids.contains(&info.id))
+            .map(|info| {
+                let status = self.worker.session_status(&info.id);
+                (1u32, info, status)
+            })
+            .collect();
+        self.subagent_panel
+            .merge_history(history, &live_ids, Instant::now());
+    }
+
+    fn interrupt_selected_subagent(&mut self) {
+        let Some(row) = self.subagent_panel.selected_row().cloned() else {
+            return;
+        };
+        if !row.state.is_active() {
+            self.note("subagent is no longer running");
+            return;
+        }
+        if self.worker.cancel_subagent(&row.session_id) {
+            self.note(format!("interrupting subagent: {}", row.description));
+        } else {
+            self.note("the subagent already finished");
+            self.refresh_subagent_rows(true);
+        }
+    }
+
+    fn switch_from_preview(&mut self) {
+        let Some(row) = self.subagent_panel.selected_row().cloned() else {
+            return;
+        };
+        if row.state.is_active() {
+            self.note("interrupt the subagent before switching to its session");
+            return;
+        }
+        self.switch_to_session(&row.session_id);
+    }
+
+    /// The panel owns the keyboard while it is open. Ctrl chords must be routed
+    /// here before `handle_overlay_key`, which rejects them.
+    fn handle_subagent_panel_key(&mut self, key: KeyEvent) -> bool {
+        let preview = self.subagent_panel.is_preview();
+        match panel_key(key, preview) {
+            PanelKey::Close => self.subagent_panel.close(),
+            PanelKey::ClosePreview => self.subagent_panel.close_preview(),
+            PanelKey::Next if preview => self.subagent_panel.preview_scroll_down(),
+            PanelKey::Next => self.subagent_panel.select_next(),
+            PanelKey::Previous if preview => self.subagent_panel.preview_scroll_up(),
+            PanelKey::Previous => self.subagent_panel.select_previous(),
+            PanelKey::PageDown if preview => self.subagent_panel.preview_page_down(),
+            PanelKey::PageDown => self.subagent_panel.select_page(1),
+            PanelKey::PageUp if preview => self.subagent_panel.preview_page_up(),
+            PanelKey::PageUp => self.subagent_panel.select_page(-1),
+            PanelKey::Open => {
+                if let Some(row) = self.subagent_panel.selected_row().cloned() {
+                    self.subagent_panel.open_preview(&row, self.theme);
+                }
+            }
+            PanelKey::Cancel => self.interrupt_selected_subagent(),
+            PanelKey::Filter => self.subagent_panel.toggle_filter(),
+            PanelKey::Switch => self.switch_from_preview(),
+            PanelKey::Retry => {
+                if let Some(error) = self.subagent_panel.retry_preview(self.theme) {
+                    self.note(error.message());
+                }
+            }
+            PanelKey::Ignore => {}
+        }
+        true
     }
 
     fn draw(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
@@ -815,12 +1189,28 @@ impl App {
             let pane_height = self.pane_height();
             let footer_height = self.slot_height(&self.footer_lines);
             let composer_height = self.slot_height(&self.composer_lines);
-            let panel_height = composer_panel_height(input_height);
+            let subagent_open = self.subagent_panel.is_open();
+            let desired_panel = if subagent_open {
+                self.subagent_panel.desired_height(area.width)
+            } else {
+                composer_panel_height(input_height)
+            };
+            // The panel, panes, below status and plugin slots are fixed; the
+            // transcript keeps at least three rows. The overview pushes the
+            // transcript up instead of covering it.
+            let other_fixed = pane_height
+                .saturating_add(1)
+                .saturating_add(footer_height)
+                .saturating_add(composer_height);
+            let panel_height = if subagent_open {
+                clamp_panel_height(desired_panel, area.height, other_fixed)
+            } else {
+                desired_panel
+            };
             let chunks = Layout::vertical([
                 Constraint::Min(3),
                 Constraint::Length(pane_height),
-                // The composer panel: a half-step top edge, the editable text,
-                // the agent/model statusline, and a half-step bottom edge.
+                // The composer panel, or the subagent overview in its place.
                 Constraint::Length(panel_height),
                 // Everything else the old status rows carried lives below the
                 // composer, led by the spinner.
@@ -849,7 +1239,9 @@ impl App {
                 ..panel_area
             };
             let below_status_area = chunks[3];
-            self.input_area = input_area;
+            if !subagent_open {
+                self.input_area = input_area;
+            }
 
             if self.theme.bg != Color::Reset {
                 frame.render_widget(
@@ -874,11 +1266,16 @@ impl App {
             if pane_height > 0 {
                 self.render_panes(chunks[1], frame.buffer_mut());
             }
-            self.render_composer_edge(panel_area, Edge::Top, frame.buffer_mut());
-            (&self.input).render(input_area, frame.buffer_mut());
-            self.render_composer_gap(composer_gap_area, frame.buffer_mut());
-            self.render_composer_status(composer_status_area, frame.buffer_mut());
-            self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
+            if subagent_open {
+                self.subagent_panel
+                    .render(panel_area, frame.buffer_mut(), self.theme);
+            } else {
+                self.render_composer_edge(panel_area, Edge::Top, frame.buffer_mut());
+                (&self.input).render(input_area, frame.buffer_mut());
+                self.render_composer_gap(composer_gap_area, frame.buffer_mut());
+                self.render_composer_status(composer_status_area, frame.buffer_mut());
+                self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
+            }
             self.render_below_status(below_status_area, frame.buffer_mut());
             if footer_height > 0 {
                 self.render_slot_lines(chunks[4], frame.buffer_mut(), &self.footer_lines);
@@ -888,7 +1285,7 @@ impl App {
             }
             if self.quit_modal {
                 self.render_quit_modal(screen_area, frame.buffer_mut());
-            } else {
+            } else if !subagent_open {
                 // Overlays grow upward from the composer's top edge, so they
                 // never cover the input or the statusline inside it.
                 let anchor = Rect {
@@ -1415,11 +1812,24 @@ impl App {
             }
             return;
         }
+        // The overview owns the keyboard while it is open. Its Ctrl chords
+        // (`^D`, `^A`, `^C`) must be routed before `handle_overlay_key`, which
+        // rejects every Ctrl chord.
+        if self.subagent_panel.is_open() {
+            self.handle_subagent_panel_key(key);
+            return;
+        }
         // A visible overlay owns its navigation and acceptance keys before
         // Scheme bindings, history or cursor movement can see them.
         if self.handle_overlay_key(key) {
             self.refresh_input_color();
             self.sync_composer_snapshot();
+            return;
+        }
+        // Alt+Left is the return gesture for a switched session. It is not a
+        // word-motion key here; `/parent` is the typed equivalent.
+        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left {
+            self.return_to_parent();
             return;
         }
         if let Some(name) = key_name(key) {
@@ -1480,6 +1890,20 @@ impl App {
             && !self.input.has_selection()
         {
             self.enter_shell_mode();
+            return;
+        }
+        // Down can only fall through to the editor as a no-op at this
+        // boundary; taking it here does not remove a real cursor motion.
+        if key.code == KeyCode::Down
+            && key.modifiers.is_empty()
+            && down_opens_overview(
+                &mut self.input,
+                &self.input_state,
+                self.input_area.width,
+                self.shell_mode,
+            )
+        {
+            self.open_subagent_panel();
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1866,6 +2290,7 @@ impl App {
     /// pickers. The catalog is display state for now; the async-subagent work
     /// can later replace the current label with a session's own agent id.
     fn open_agent_picker(&mut self) {
+        self.subagent_panel.close();
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
         self.model_picker = None;
@@ -1888,6 +2313,7 @@ impl App {
             Ok(selected) => {
                 self.agent.refresh(self.worker.agents(), Some(&selected));
                 self.agent.select(&selected);
+                self.active_agent = selected.clone();
                 self.note(format!("agent = {selected}"));
             }
             Err(error) => self.note(format!("!! {error}")),
@@ -1992,6 +2418,7 @@ impl App {
     }
 
     fn open_model_picker(&mut self) {
+        self.subagent_panel.close();
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
         self.agent_picker = None;
@@ -2006,6 +2433,7 @@ impl App {
     }
 
     fn open_effort_picker(&mut self) {
+        self.subagent_panel.close();
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
         self.agent_picker = None;
@@ -2107,6 +2535,12 @@ impl App {
         let content = self.input.content();
         self.command_popup.sync_from_input(&content);
         if self.command_popup.is_visible() {
+            // An overlay and the overview never share the composer slot. A
+            // plugin action can put a slash command in the input while the
+            // panel is open; the panel must not hide a visible popup.
+            if self.subagent_panel.is_open() {
+                self.subagent_panel.close();
+            }
             self.argument_completion = None;
         } else {
             self.sync_argument_completion();
@@ -2502,11 +2936,13 @@ impl App {
         match name {
             "quit" | "q" => self.should_quit = true,
             "help" => self.note(
-                "/help /quit /clear /model [QUERY] [EFFORT] /effort [LEVEL] /agent [NAME] /provider NAME /abort /tools /skills /session /recap\n\
+                "/help /quit /clear /model [QUERY] [EFFORT] /effort [LEVEL] /agent [NAME] /provider NAME /abort /tools /skills /session /recap /parent\n\
                  /model with no query opens the picker; /model haiku applies the best match; /model haiku high sets both\n\
                  /agent with no name opens the agent picker; /agent Plan selects an agent label\n\
+                 /parent returns to the previous session (Alt+Left does the same)\n\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
-                 ! at an empty composer enters shell mode; Enter runs the command in the focused project root",
+                 ! at an empty composer enters shell mode; Enter runs the command in the focused project root\n\
+                 Down at the visual end of the composer opens the subagent overview",
             ),
             "clear" => {
                 self.messages = MessageList::new(self.theme);
@@ -2585,15 +3021,23 @@ impl App {
                 self.note(format!("skills: {names}"));
             }
             "session" => {
+                let view = self.worker.session_view();
+                let parent = view
+                    .parent_id
+                    .as_deref()
+                    .map(|parent| format!(" parent {parent}"))
+                    .unwrap_or_default();
                 self.note(format!(
-                    "session {} at {}",
+                    "session {} at {}{}",
                     self.session_id,
                     self.worker
                         .session_file()
                         .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    parent
                 ));
             }
+            "parent" => self.return_to_parent(),
             "recap" => {
                 let facts = intron_core::recap::RecapFacts::from_path(
                     &self
@@ -2806,16 +3250,38 @@ impl App {
             }
             AgentEvent::Subagent {
                 session_id,
+                parent_session_id,
                 description,
                 state,
-                ..
             } => {
                 // A child runs beside the parent transcript. Show one compact
                 // line and leave `busy` to the parent's own runs; a background
                 // result starts an ordinary parent response. A replayed event
                 // for the same state is not a second transition.
-                if let Some(note) = self.subagent_notes.note(&session_id, &description, &state) {
-                    self.note(note);
+                //
+                // Only the current session's direct children belong in this
+                // view. A root child that finishes while another child is
+                // attached is recorded in the root and answered on return, not
+                // shown in the attached child's transcript.
+                if parent_session_id == self.session_id {
+                    let event_state = state;
+                    let state = SubagentState::from_event_state(&event_state);
+                    self.subagent_panel.note_terminal(
+                        &session_id,
+                        &parent_session_id,
+                        &description,
+                        state,
+                        Instant::now(),
+                    );
+                    if self.subagent_panel.is_open() {
+                        self.refresh_subagent_rows(true);
+                    }
+                    if let Some(note) =
+                        self.subagent_notes
+                            .note(&session_id, &description, &event_state)
+                    {
+                        self.note(note);
+                    }
                 }
             }
         }
@@ -3080,6 +3546,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("tools", "List registered tools"),
         CommandSpec::new("skills", "List available skills"),
         CommandSpec::new("session", "Show the current session"),
+        CommandSpec::new("parent", "Return to the parent session"),
         CommandSpec::new("recap", "Summarise the session so far"),
     ]
 }
@@ -3449,7 +3916,7 @@ fn parse_hex_color(text: &str) -> Option<Color> {
     }
 }
 
-fn truncate_width(text: &str, max: usize) -> String {
+pub(crate) fn truncate_width(text: &str, max: usize) -> String {
     if display_width(text) <= max {
         return text.to_string();
     }
@@ -3544,7 +4011,7 @@ impl App {
             self.scroll.is_following(),
         );
         builtins.extend(builtin_composer_items(
-            self.agent.current(),
+            &self.active_agent,
             activity,
             &model_label(&self.model),
             &provider_label(&provider),
@@ -3580,6 +4047,81 @@ impl App {
 enum Edge {
     Top,
     Bottom,
+}
+
+/// The overview's key map, separated from the app so every documented key has
+/// one testable answer. Printable keys in the list close the panel instead of
+/// typing into a hidden composer; in the preview `s`, `Tab` and `r` are
+/// deliberate commands and other printable keys are swallowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKey {
+    Close,
+    ClosePreview,
+    Next,
+    Previous,
+    PageUp,
+    PageDown,
+    Open,
+    Cancel,
+    Filter,
+    Switch,
+    Retry,
+    Ignore,
+}
+
+fn panel_key(key: KeyEvent, preview: bool) -> PanelKey {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('d') => PanelKey::Cancel,
+            KeyCode::Char('a') => PanelKey::Filter,
+            KeyCode::Char('c') => PanelKey::Close,
+            _ => PanelKey::Ignore,
+        };
+    }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+    if key.code == KeyCode::Esc {
+        return if preview {
+            PanelKey::ClosePreview
+        } else {
+            PanelKey::Close
+        };
+    }
+    if preview {
+        return match key.code {
+            KeyCode::Up => PanelKey::Previous,
+            KeyCode::Down => PanelKey::Next,
+            KeyCode::PageUp => PanelKey::PageUp,
+            KeyCode::PageDown => PanelKey::PageDown,
+            KeyCode::Char('s') | KeyCode::Tab if plain => PanelKey::Switch,
+            KeyCode::Char('r') if plain => PanelKey::Retry,
+            _ => PanelKey::Ignore,
+        };
+    }
+    match key.code {
+        KeyCode::Up => PanelKey::Previous,
+        KeyCode::Down => PanelKey::Next,
+        KeyCode::PageUp => PanelKey::PageUp,
+        KeyCode::PageDown => PanelKey::PageDown,
+        KeyCode::Enter => PanelKey::Open,
+        KeyCode::Char(_) if plain => PanelKey::Close,
+        _ => PanelKey::Ignore,
+    }
+}
+
+/// Down opens the overview only at the absolute visual end of the composer,
+/// never while history is being browsed, a selection is active or a shell
+/// command is being typed. An empty composer is the visual end; pressing Down
+/// there opens the empty state instead of doing nothing, which is how the
+/// gesture is discovered.
+fn down_opens_overview(
+    input: &mut TextField,
+    state: &TextInputState,
+    width: u16,
+    shell_mode: bool,
+) -> bool {
+    !shell_mode && !state.is_browsing() && !input.has_selection() && input.is_at_visual_end(width)
 }
 
 /// The half-step edge rows: one above the text and one below the statusline.
@@ -4550,6 +5092,26 @@ mod tests {
             .collect()
     }
 
+    /// The text the plain message blocks currently hold. Replayed assistant
+    /// prose lives in `replayed_assistants` until the next draw, so include it.
+    fn transcript_text(app: &App) -> String {
+        let mut lines = Vec::new();
+        for block in app.messages.blocks() {
+            if let ContentBlock::Message { content, .. } = block {
+                for line in &content.lines {
+                    lines.push(
+                        line.spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect::<String>(),
+                    );
+                }
+            }
+        }
+        lines.extend(app.replayed_assistants.iter().map(|(_, text)| text.clone()));
+        lines.join("\n")
+    }
+
     /// A thought becomes visible when reasoning starts, so it must land above
     /// the answer block rather than trailing below it.
     #[tokio::test]
@@ -4705,6 +5267,93 @@ mod tests {
             vec!["history", "user", "assistant", "history"]
         );
 
+        // A real session handoff. The child is a terminal audit record with
+        // prose and its own persisted history note; switching replays them in
+        // order, and returning restores the parent's exact app view and draft.
+        let child_id = "ses_ui_child";
+        let child_path = intron_core::session_index::SessionIndex::path_for(child_id);
+        let _ = std::fs::remove_file(&child_path);
+        let root_id = worker.session_id();
+        let mut child = intron_core::session::Session::create_child_with_model(
+            &child_path,
+            child_id,
+            directory.path().display().to_string(),
+            &root_id,
+            "general",
+            "review parser",
+            Some("fake/other".to_string()),
+            Some("high".to_string()),
+        )
+        .expect("child session");
+        child
+            .append_message(intron_core::message::Message::user("Task: review parser"))
+            .expect("child user");
+        child
+            .append_message(intron_core::message::Message::assistant(
+                "child answer in order",
+            ))
+            .expect("child assistant");
+        child
+            .append_history(History::new("Brief", "child history note"))
+            .expect("child history");
+
+        let mut app = App::new(worker.clone());
+        app.note("parent marker");
+        app.input.set_content(
+            "parent draft",
+            Position::new(0, "parent draft".chars().count()),
+        );
+        assert!(app.switch_to_session(child_id));
+        assert_eq!(app.session_id, child_id);
+        assert_eq!(app.session_stack.len(), 1);
+        assert_eq!(app.model, "fake/other");
+        assert_eq!(app.effort.as_deref(), Some("high"));
+        assert_eq!(app.active_agent, "general");
+        assert_eq!(app.worker.scheme().host.session_id(), child_id);
+        assert_eq!(
+            block_kinds(&app),
+            vec!["user", "assistant", "history", "system"],
+            "the switched child did not replay in path order"
+        );
+        assert!(
+            app.replayed_assistants
+                .iter()
+                .any(|(_, text)| text.contains("child answer in order")),
+            "{:?}",
+            app.replayed_assistants
+        );
+        assert_eq!(app.history_blocks.borrow().len(), 1);
+        assert_eq!(app.input.content(), "");
+        app.input.set_content(
+            "child draft",
+            Position::new(0, "child draft".chars().count()),
+        );
+
+        // Alt+Left returns to the saved parent view, not a replayed shell of
+        // it: the marker and the parent draft are both still there.
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.session_id, root_id);
+        assert!(app.session_stack.is_empty());
+        assert_eq!(app.input.content(), "parent draft");
+        assert_eq!(app.worker.scheme().host.session_id(), root_id);
+        assert_eq!(app.model, worker.model());
+        assert_eq!(app.effort, worker.effort());
+        assert!(
+            transcript_text(&app).contains("parent marker"),
+            "the parent view was not restored"
+        );
+        assert!(
+            !transcript_text(&app).contains("Task: review parser"),
+            "the child transcript leaked into the parent"
+        );
+
+        // `/parent` is the typed return gesture and pops the same stack.
+        assert!(app.switch_to_session(child_id));
+        assert_eq!(app.session_id, child_id);
+        app.submit("/parent".to_string());
+        assert_eq!(app.session_id, root_id);
+        assert_eq!(app.input.content(), "parent draft");
+
         // The model argument popup shares the same worker: its scheme host is
         // process-wide, and a second worker in this test binary would fail.
         model_argument_scenarios(worker).await;
@@ -4733,6 +5382,121 @@ mod tests {
         assert_eq!(
             notes.note("child-3", "probe", "cancelled").as_deref(),
             Some("subagent cancelled: probe")
+        );
+    }
+
+    #[test]
+    fn down_opens_the_overview_only_at_the_visual_end() {
+        let state = TextInputState::default();
+        let mut input = typed_input("hello");
+        assert!(down_opens_overview(&mut input, &state, 40, false));
+        assert!(
+            !down_opens_overview(&mut input, &state, 40, true),
+            "shell mode must keep Down as a no-op"
+        );
+
+        // Mid-text is a real cursor motion.
+        input.set_content("hello", Position::new(0, 2));
+        assert!(!down_opens_overview(&mut input, &state, 40, false));
+
+        // The last visual line of a wrapped draft is the boundary.
+        let mut wrapped = typed_input("one two three four");
+        assert!(down_opens_overview(&mut wrapped, &state, 8, false));
+        wrapped.set_content("one two three four", Position::new(0, 0));
+        assert!(!down_opens_overview(&mut wrapped, &state, 8, false));
+
+        // A multi-line draft opens only from the last line.
+        let mut multi = TextField::new(Theme::default());
+        multi.set_content("first\nsecond", Position::new(1, "second".chars().count()));
+        assert!(down_opens_overview(&mut multi, &state, 40, false));
+        multi.set_content("first\nsecond", Position::new(0, 5));
+        assert!(!down_opens_overview(&mut multi, &state, 40, false));
+
+        // An empty composer is the visual end and opens the empty-state panel.
+        let mut empty = typed_input("");
+        assert!(down_opens_overview(&mut empty, &state, 40, false));
+
+        // Before the first draw the width is zero and Down must not open.
+        assert!(!down_opens_overview(&mut empty, &state, 0, false));
+
+        // A selection consumes Down normally.
+        let mut selected = typed_input("hello");
+        selected.set_selection(promptui_core::selection::Selection::new(
+            Position::new(0, 1),
+            Position::new(0, 4),
+        ));
+        assert!(!down_opens_overview(&mut selected, &state, 40, false));
+
+        // History browsing owns Down (forward), even at the visual end.
+        let mut browsing = typed_input("");
+        let mut browsing_state = TextInputState::default();
+        browsing_state.history.record("earlier prompt");
+        let _ = browsing_state.handle(&mut browsing, Input::Up, 40);
+        assert!(browsing_state.is_browsing());
+        assert!(!down_opens_overview(
+            &mut browsing,
+            &browsing_state,
+            40,
+            false
+        ));
+    }
+
+    #[test]
+    fn the_overview_key_map_is_the_documented_one() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let none = KeyModifiers::NONE;
+        let control = KeyModifiers::CONTROL;
+        assert_eq!(panel_key(key(KeyCode::Esc, none), false), PanelKey::Close);
+        assert_eq!(
+            panel_key(key(KeyCode::Esc, none), true),
+            PanelKey::ClosePreview
+        );
+        assert_eq!(panel_key(key(KeyCode::Up, none), false), PanelKey::Previous);
+        assert_eq!(panel_key(key(KeyCode::Down, none), false), PanelKey::Next);
+        assert_eq!(
+            panel_key(key(KeyCode::PageUp, none), false),
+            PanelKey::PageUp
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::PageDown, none), false),
+            PanelKey::PageDown
+        );
+        assert_eq!(panel_key(key(KeyCode::Enter, none), false), PanelKey::Open);
+        assert_eq!(
+            panel_key(key(KeyCode::Enter, none), true),
+            PanelKey::Ignore,
+            "Enter opens the preview; it does not switch"
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('d'), control), false),
+            PanelKey::Cancel
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('a'), control), false),
+            PanelKey::Filter
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('c'), control), false),
+            PanelKey::Close
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('s'), none), true),
+            PanelKey::Switch
+        );
+        assert_eq!(panel_key(key(KeyCode::Tab, none), true), PanelKey::Switch);
+        assert_eq!(
+            panel_key(key(KeyCode::Char('r'), none), true),
+            PanelKey::Retry
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('x'), none), false),
+            PanelKey::Close,
+            "a printable key closes the list instead of typing into a hidden buffer"
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('x'), none), true),
+            PanelKey::Ignore,
+            "unknown printable keys are swallowed in the preview"
         );
     }
 }

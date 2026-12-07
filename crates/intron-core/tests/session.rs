@@ -48,6 +48,7 @@ fn a_child_session_records_its_parent_agent_and_description() {
     assert_eq!(session.header.parent_id.as_deref(), Some("parent-1"));
     assert_eq!(session.header.agent.as_deref(), Some("general"));
     assert_eq!(session.header.description.as_deref(), Some("review parser"));
+    assert_eq!(session.header.model, None);
 
     let reopened = Session::open(&path).expect("reopen");
     assert_eq!(reopened.header.parent_id.as_deref(), Some("parent-1"));
@@ -56,6 +57,33 @@ fn a_child_session_records_its_parent_agent_and_description() {
         reopened.header.description.as_deref(),
         Some("review parser")
     );
+}
+
+#[test]
+fn a_child_header_persists_its_model_and_effort() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("child.jsonl");
+    let session = Session::create_child_with_model(
+        &path,
+        "child-1",
+        "/tmp",
+        "parent-1",
+        "general",
+        "review parser",
+        Some("mock/scripted".to_string()),
+        Some("high".to_string()),
+    )
+    .expect("create child");
+    assert_eq!(session.header.model.as_deref(), Some("mock/scripted"));
+    assert_eq!(session.header.effort.as_deref(), Some("high"));
+
+    let json = serde_json::to_value(&session.header).expect("serialize header");
+    assert_eq!(json["model"], "mock/scripted");
+    assert_eq!(json["effort"], "high");
+
+    let reopened = Session::open(&path).expect("reopen");
+    assert_eq!(reopened.header.model.as_deref(), Some("mock/scripted"));
+    assert_eq!(reopened.header.effort.as_deref(), Some("high"));
 }
 
 #[test]

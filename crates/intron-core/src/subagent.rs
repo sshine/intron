@@ -7,8 +7,99 @@
 //! `<background-result>` message in the parent session.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::error::Result;
+
+/// The lifecycle of a background child as the overview shows it.
+///
+/// The manager knows `Queued` and `Running` directly. `Completed`, `Failed`
+/// and `Cancelled` come from a terminal `AgentEvent::Subagent` or from the
+/// last `run_end` entry in a child's transcript. `Unknown` is an audit record
+/// whose ending was never recorded (for example a child from an older run that
+/// was interrupted before it wrote a terminal entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+impl SubagentState {
+    /// Map a `run_end` reason to the overview state. The mapping is shared by
+    /// the manager's synthetic event and by historical rows so a `limit` child
+    /// cannot be reported as completed in one place and failed in another.
+    pub fn from_run_end(reason: &str) -> Self {
+        match reason {
+            "done" | "hook" | "terminated" | "steering" => Self::Completed,
+            "limit" | "error" | "truncated" => Self::Failed,
+            "aborted" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Map an `AgentEvent::Subagent` state string. The manager never sends a
+    /// queued transition; that state only comes from the live snapshot.
+    pub fn from_event_state(state: &str) -> Self {
+        match state {
+            "started" => Self::Running,
+            "completed" => Self::Completed,
+            "cancelled" => Self::Cancelled,
+            "error" | "failed" => Self::Failed,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Whether a child can still be interrupted or a full switch must wait.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The short word a row prints on the right.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One row of the subagent overview.
+///
+/// `started_at` is an in-process clock: a historical row from the session
+/// index has no reliable elapsed time and leaves it `None`. Likewise, `model`
+/// and `effort` are only known while the child is live; an index-only row
+/// prints `—` rather than guessing from the parent's selection.
+#[derive(Debug, Clone)]
+pub struct SubagentInfo {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub description: String,
+    pub agent: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub depth: u32,
+    pub state: SubagentState,
+    pub started_at: Option<Instant>,
+}
 
 /// Everything the child manager needs to start one background child.
 #[derive(Debug, Clone)]
@@ -60,5 +151,75 @@ pub trait SubagentHost: Send + Sync {
     /// The configured nesting limit. A context at this depth may not spawn.
     fn max_depth(&self) -> u32 {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_run_end_reason_has_one_overview_state() {
+        assert_eq!(
+            SubagentState::from_run_end("done"),
+            SubagentState::Completed
+        );
+        assert_eq!(
+            SubagentState::from_run_end("hook"),
+            SubagentState::Completed
+        );
+        assert_eq!(
+            SubagentState::from_run_end("terminated"),
+            SubagentState::Completed
+        );
+        assert_eq!(
+            SubagentState::from_run_end("steering"),
+            SubagentState::Completed
+        );
+        // A run that hit its turn limit did not complete its task. The
+        // manager's background envelope uses this same mapping, so the event
+        // and the row cannot disagree.
+        assert_eq!(SubagentState::from_run_end("limit"), SubagentState::Failed);
+        assert_eq!(SubagentState::from_run_end("error"), SubagentState::Failed);
+        assert_eq!(
+            SubagentState::from_run_end("truncated"),
+            SubagentState::Failed
+        );
+        assert_eq!(
+            SubagentState::from_run_end("aborted"),
+            SubagentState::Cancelled
+        );
+        assert_eq!(SubagentState::from_run_end(""), SubagentState::Unknown);
+    }
+
+    #[test]
+    fn event_states_and_run_ends_agree_on_the_terminal_words() {
+        assert_eq!(
+            SubagentState::from_event_state("started"),
+            SubagentState::Running
+        );
+        assert_eq!(
+            SubagentState::from_event_state("completed"),
+            SubagentState::Completed
+        );
+        assert_eq!(
+            SubagentState::from_event_state("cancelled"),
+            SubagentState::Cancelled
+        );
+        assert_eq!(
+            SubagentState::from_event_state("error"),
+            SubagentState::Failed
+        );
+        assert_eq!(
+            SubagentState::from_event_state("failed"),
+            SubagentState::Failed
+        );
+        assert_eq!(
+            SubagentState::from_event_state("anything"),
+            SubagentState::Unknown
+        );
+        assert!(SubagentState::Queued.is_active());
+        assert!(SubagentState::Running.is_active());
+        assert!(!SubagentState::Failed.is_active());
     }
 }

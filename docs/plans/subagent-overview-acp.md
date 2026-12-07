@@ -1,12 +1,16 @@
 # Subagent overview, ACP, and transcript history
 
-Status: revised research and design plan, 2026-12-07. Code read: intron-rs
-`17e6bdd` (`research/agent-overview-acp`). OpenCode read:
+Status: revised research and design plan, 2026-12-07. Implemented in
+`feat/subagent-overview`: direct-children list, preview, persisted child
+model/effort, and a real session handoff with a session stack. The ACP
+assessment and the transcript-history design remain design-only here. Code
+read: intron-rs `17e6bdd` (`research/agent-overview-acp`). OpenCode read:
 `/home/sshine/Projects/nursery/intron/opencode` at `045e9e3a23`.
 External protocol docs read on 2026-12-07; URLs are in the appendix.
 
-This is a plan, not an implementation. No product code or user configuration was
-changed.
+This plan predates the implementation. Where it says a full switch is "not in
+v1", the maintainer decision overrides it; the landed switch is a
+`Worker::attach_session` handoff, not `session_focus`.
 
 Maintainer decisions folded into this revision:
 
