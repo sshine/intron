@@ -71,8 +71,10 @@
                               (string-append "error: "
                                              (field result "error" "unknown")))))
               (if (field result "ok" #f)
-                  (begin
-                    (append-brief reply)
-                    "Session brief added to the transcript")
+                  (if (string=? reply "")
+                      "brief was empty; nothing appended"
+                      (begin
+                        (history/append! "Brief" reply)
+                        "Session brief added to the transcript"))
                   reply)))))
     (lambda () #f)))
