@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use intron_core::session::History;
 use promptui_core::widgets::message_list::{ContentBlock, MessageList, Role};
 use promptui_core::widgets::scroll_box::Scrollable;
 use promptui_core::widgets::turn_activity::TurnActivity;
@@ -620,6 +621,8 @@ pub struct Transcript<'a> {
     activities: &'a RefCell<HashMap<usize, TurnActivity>>,
     /// Compact `!` output panels, keyed by their placeholder block.
     shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
+    /// Persisted plugin notes, keyed by their placeholder block.
+    history_blocks: &'a RefCell<HashMap<usize, History>>,
     /// Markdown chrome (table rules/separators, code rails and labels), keyed
     /// by the assistant block it was laid out for.
     markdown_masks: &'a RefCell<HashMap<usize, SelectionMask>>,
@@ -643,6 +646,7 @@ impl<'a> Transcript<'a> {
         messages: &'a MessageList,
         activities: &'a RefCell<HashMap<usize, TurnActivity>>,
         shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
+        history_blocks: &'a RefCell<HashMap<usize, History>>,
         markdown_masks: &'a RefCell<HashMap<usize, SelectionMask>>,
         activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
         snapshot: &'a RefCell<TranscriptSnapshot>,
@@ -653,6 +657,7 @@ impl<'a> Transcript<'a> {
             messages,
             activities,
             shell_blocks,
+            history_blocks,
             markdown_masks,
             activity_areas,
             snapshot,
@@ -663,6 +668,9 @@ impl<'a> Transcript<'a> {
     }
 
     fn block_height(&self, index: usize, block: &ContentBlock, width: u16) -> u16 {
+        if let Some(history) = self.history_blocks.borrow().get(&index) {
+            return crate::history_block::height(history, width);
+        }
         if let Some(shell) = self.shell_blocks.borrow().get(&index) {
             return crate::shell_block::height(shell, width);
         }
@@ -793,6 +801,10 @@ impl Scrollable for Transcript<'_> {
                 width: area.width,
                 height: screen_height,
             };
+            if let Some(history) = self.history_blocks.borrow().get(&index) {
+                crate::history_block::render(history, rect, buf, skip, self.theme);
+                continue;
+            }
             if let Some(shell) = self.shell_blocks.borrow().get(&index) {
                 crate::shell_block::render(
                     shell,
@@ -1112,6 +1124,7 @@ mod tests {
         messages.push(Message::styled(Role::Assistant, content.text));
         let activities = RefCell::new(HashMap::new());
         let shell_blocks = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::new());
         let markdown_masks = RefCell::new(HashMap::from([(0, content.mask)]));
         let activity_areas = RefCell::new(HashMap::new());
         let snapshot = RefCell::new(TranscriptSnapshot::default());
@@ -1119,6 +1132,7 @@ mod tests {
             &messages,
             &activities,
             &shell_blocks,
+            &history_blocks,
             &markdown_masks,
             &activity_areas,
             &snapshot,
@@ -1137,6 +1151,7 @@ mod tests {
         messages: &MessageList,
         activities: &RefCell<HashMap<usize, TurnActivity>>,
         shell_blocks: &RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
+        history_blocks: &RefCell<HashMap<usize, History>>,
         markdown_masks: &RefCell<HashMap<usize, SelectionMask>>,
         width: u16,
         height: u16,
@@ -1148,6 +1163,7 @@ mod tests {
             messages,
             activities,
             shell_blocks,
+            history_blocks,
             markdown_masks,
             &activity_areas,
             &snapshot,
@@ -1328,11 +1344,13 @@ mod tests {
         block.finish("hello world", false);
         let shell_blocks = RefCell::new(HashMap::from([(0, block)]));
         let activities = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::new());
         let markdown_masks = RefCell::new(HashMap::new());
         let snapshot = render_custom(
             &messages,
             &activities,
             &shell_blocks,
+            &history_blocks,
             &markdown_masks,
             40,
             10,
@@ -1354,11 +1372,13 @@ mod tests {
         block.finish("/tmp/project", false);
         let shell_blocks = RefCell::new(HashMap::from([(0, block)]));
         let activities = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::new());
         let markdown_masks = RefCell::new(HashMap::new());
         let snapshot = render_custom(
             &messages,
             &activities,
             &shell_blocks,
+            &history_blocks,
             &markdown_masks,
             40,
             10,
@@ -1396,11 +1416,13 @@ mod tests {
         messages.push(Message::plain(Role::System, String::new()));
         let activities = RefCell::new(HashMap::from([(0, activity)]));
         let shell_blocks = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::new());
         let markdown_masks = RefCell::new(HashMap::new());
         let snapshot = render_custom(
             &messages,
             &activities,
             &shell_blocks,
+            &history_blocks,
             &markdown_masks,
             60,
             14,
@@ -1420,17 +1442,59 @@ mod tests {
     }
 
     #[test]
+    fn a_history_block_copies_its_title_and_body() {
+        let theme = crate::theme::theme_from_palette(Palette::default());
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::plain(Role::System, String::new()));
+        let activities = RefCell::new(HashMap::new());
+        let shell_blocks = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::from([(
+            0,
+            History::new("Note", "Deploy finished"),
+        )]));
+        let markdown_masks = RefCell::new(HashMap::new());
+        let snapshot = render_custom(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &history_blocks,
+            &markdown_masks,
+            40,
+            8,
+        );
+
+        let title = find_row(&snapshot, "Note");
+        let body = find_row(&snapshot, "Deploy finished");
+        assert_eq!(title + 1, body, "the title sits above the body");
+        let text = snapshot.selection_text(Selection::new(
+            CellPos::new(title as u16, 0),
+            CellPos::new(body as u16, 39),
+        ));
+        assert_eq!(text, "Note\nDeploy finished");
+        for forbidden in ['┃', '│', '╭', '╰'] {
+            assert!(!text.contains(forbidden), "chrome {forbidden:?} leaked");
+        }
+
+        let selection = snapshot
+            .block_selection(CellPos::new(body as u16, 5))
+            .expect("the note body is selectable");
+        assert_eq!(snapshot.selection_text(selection), "Note\nDeploy finished");
+    }
+
+    #[test]
     fn a_user_panel_selection_excludes_the_rail() {
         let theme = crate::theme::theme_from_palette(Palette::default());
         let mut messages = MessageList::new(theme);
         messages.push(Message::plain(Role::User, "hello there"));
         let activities = RefCell::new(HashMap::new());
         let shell_blocks = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::new());
         let markdown_masks = RefCell::new(HashMap::new());
         let snapshot = render_custom(
             &messages,
             &activities,
             &shell_blocks,
+            &history_blocks,
             &markdown_masks,
             40,
             8,
