@@ -1,5 +1,5 @@
 use intron_core::message::Message;
-use intron_core::session::{Session, SessionHeader};
+use intron_core::session::{History, Session, SessionHeader};
 
 #[test]
 fn append_fork_and_reopen_a_session_tree() {
@@ -56,6 +56,92 @@ fn a_child_session_records_its_parent_agent_and_description() {
         reopened.header.description.as_deref(),
         Some("review parser")
     );
+}
+
+#[test]
+fn history_entries_round_trip_and_stay_out_of_the_provider_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("history.jsonl");
+    let mut session = Session::create(&path, "s1", "/tmp").expect("create");
+    session
+        .append_message(Message::user("hello"))
+        .expect("append user");
+    let entry = session
+        .append_history(
+            History::new("Brief", "The turn changed the parser and its tests")
+                .with_source("turn-brief"),
+        )
+        .expect("append history");
+    assert_eq!(entry.kind, "history");
+    let history = entry.history.as_ref().expect("history payload");
+    assert_eq!(history.title, "Brief");
+    assert_eq!(history.source.as_deref(), Some("turn-brief"));
+
+    // A note is on the path, but only a message reaches the model.
+    assert_eq!(session.path().len(), 2);
+    assert_eq!(session.context_messages().len(), 1);
+    assert_eq!(session.history_entries().len(), 1);
+
+    let reopened = Session::open(&path).expect("reopen");
+    assert_eq!(reopened.context_messages().len(), 1);
+    let entries = reopened.history_entries();
+    assert_eq!(entries.len(), 1);
+    let history = entries[0].history.as_ref().expect("replayed history");
+    assert_eq!(history.title, "Brief");
+    assert_eq!(history.text, "The turn changed the parser and its tests");
+
+    let last = std::fs::read_to_string(&path)
+        .expect("session file")
+        .lines()
+        .last()
+        .expect("a history line")
+        .to_string();
+    let value: serde_json::Value = serde_json::from_str(&last).expect("history json");
+    assert_eq!(value["type"], "history");
+    assert_eq!(value["history"]["title"], "Brief");
+    assert_eq!(
+        value["history"]["text"],
+        "The turn changed the parser and its tests"
+    );
+    assert!(value.get("message").is_none());
+}
+
+#[test]
+fn history_on_a_forked_away_branch_is_not_replayed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("fork.jsonl");
+    let mut session = Session::create(&path, "s1", "/tmp").expect("create");
+    let user = session
+        .append_message(Message::user("first"))
+        .expect("append user");
+    session
+        .append_history(History::new("Note", "branch note"))
+        .expect("append history");
+    session.fork(&user.id).expect("fork");
+    session
+        .append_message(Message::assistant("branch"))
+        .expect("append assistant");
+    assert!(session.history_entries().is_empty());
+}
+
+#[test]
+fn a_session_written_before_history_still_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("old.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"session","version":1,"id":"old","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","providerSessionId":"old"}"#,
+            "\n",
+            r#"{"id":"e1","timestamp":"2026-01-01T00:00:01.000Z","type":"message","message":{"id":"m1","role":"user","content":[{"type":"text","text":"hello"}],"timestamp":"2026-01-01T00:00:01.000Z"}}"#,
+            "\n",
+        ),
+    )
+    .expect("write old session");
+    let session = Session::open(&path).expect("old session loads");
+    assert_eq!(session.context_messages().len(), 1);
+    assert!(session.history_entries().is_empty());
+    assert!(session.entries()[0].history.is_none());
 }
 
 #[test]

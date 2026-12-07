@@ -69,6 +69,39 @@ impl SessionHeader {
     }
 }
 
+/// A persisted transcript note. It is part of the session history and scrolls
+/// with it, but it is never sent to the model: [`Session::context_messages`]
+/// keeps only message entries.
+///
+/// The whole body is stored. The transcript's three-row cap is a draw-time
+/// decision, so a later, wider layout can still show more of the note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct History {
+    /// A short accent label such as `Brief`.
+    #[serde(default)]
+    pub title: String,
+    pub text: String,
+    /// The plugin that appended the note. A note from `init.scm` has no
+    /// source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl History {
+    pub fn new(title: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            text: text.into(),
+            source: None,
+        }
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+}
+
 /// One line after the header. Unknown fields and unknown entry types are kept
 /// as `Value` so a future entry kind does not make an old reader lose the line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +114,8 @@ pub struct Entry {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
     #[serde(
         rename = "stopReason",
         default,
@@ -107,6 +142,7 @@ impl Entry {
             timestamp: now_iso8601(),
             kind: "message".to_string(),
             message: Some(message),
+            history: None,
             stop_reason: None,
             turns: None,
             detail: None,
@@ -128,6 +164,7 @@ impl Entry {
             timestamp: now_iso8601(),
             kind: "run_end".to_string(),
             message: None,
+            history: None,
             stop_reason: Some(reason.into()),
             turns: Some(turns),
             detail: None,
@@ -149,11 +186,32 @@ impl Entry {
             timestamp: now_iso8601(),
             kind: "recap".to_string(),
             message: None,
+            history: None,
             stop_reason: None,
             turns: None,
             detail: None,
             key: Some(key.into()),
             summary: Some(summary.into()),
+            extra: HashMap::new(),
+        }
+    }
+
+    /// A persisted transcript note. It participates in the message-tree path
+    /// so replay sees it in order, but it has no `message` and therefore never
+    /// reaches the provider.
+    pub fn history(id: impl Into<String>, parent_id: Option<String>, history: History) -> Self {
+        Self {
+            id: id.into(),
+            parent_id,
+            timestamp: now_iso8601(),
+            kind: "history".to_string(),
+            message: None,
+            history: Some(history),
+            stop_reason: None,
+            turns: None,
+            detail: None,
+            key: None,
+            summary: None,
             extra: HashMap::new(),
         }
     }
@@ -296,6 +354,12 @@ impl Session {
         self.append(entry)
     }
 
+    pub fn append_history(&mut self, history: History) -> Result<Entry> {
+        let id = crate::util::new_id();
+        let entry = Entry::history(id, self.leaf.clone(), history);
+        self.append(entry)
+    }
+
     pub fn append(&mut self, entry: Entry) -> Result<Entry> {
         if let Some(writer) = self.writer.as_mut() {
             let line = serde_json::to_string(&entry)?;
@@ -348,6 +412,15 @@ impl Session {
             .into_iter()
             .filter(|entry| entry.kind == "message")
             .filter_map(|entry| entry.message.clone())
+            .collect()
+    }
+
+    /// Persisted notes on the current path, in transcript order. A note on a
+    /// forked-away branch is not replayed.
+    pub fn history_entries(&self) -> Vec<&Entry> {
+        self.path()
+            .into_iter()
+            .filter(|entry| entry.kind == "history")
             .collect()
     }
 

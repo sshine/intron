@@ -284,6 +284,9 @@ pub fn agent_event(event: &AgentEvent) -> (&'static str, serde_json::Value) {
         ),
         AgentEvent::AgentEnd => ("agent-end", json!({})),
         AgentEvent::Error { message } => ("error", json!({"message": message})),
+        AgentEvent::History { entry_id, history } => {
+            ("history", json!({"entryId": entry_id, "history": history}))
+        }
         AgentEvent::Subagent {
             session_id,
             parent_session_id,
