@@ -748,8 +748,16 @@ impl App {
                 ..panel_area
             };
             let composer_status_area = Rect {
-                y: input_area.y.saturating_add(input_height),
+                y: input_area
+                    .y
+                    .saturating_add(input_height)
+                    .saturating_add(COMPOSER_GAP_ROWS),
                 height: COMPOSER_STATUS_ROWS,
+                ..panel_area
+            };
+            let composer_gap_area = Rect {
+                y: input_area.y.saturating_add(input_height),
+                height: COMPOSER_GAP_ROWS,
                 ..panel_area
             };
             let below_status_area = chunks[3];
@@ -779,6 +787,7 @@ impl App {
             }
             self.render_composer_edge(panel_area, Edge::Top, frame.buffer_mut());
             (&self.input).render(input_area, frame.buffer_mut());
+            self.render_composer_gap(composer_gap_area, frame.buffer_mut());
             self.render_composer_status(composer_status_area, frame.buffer_mut());
             self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
             self.render_below_status(below_status_area, frame.buffer_mut());
@@ -905,6 +914,37 @@ impl App {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.set_char(glyph);
                 cell.set_style(style);
+            }
+        }
+    }
+
+    /// A blank panel row between the input and the statusline. It carries the
+    /// left rail so the vertical line is continuous through the gap, but it
+    /// never touches the half-block edge rows above and below.
+    fn render_composer_gap(&self, area: Rect, buf: &mut Buffer) {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let theme = self.theme;
+        let background = Style::default().bg(theme.element_bg);
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_char(' ');
+                    cell.set_style(background);
+                }
+            }
+        }
+        let border_color = composer_border(
+            theme,
+            self.shell_mode,
+            &self.input.content(),
+            self.input_state.history.current_is_sent(),
+        );
+        for y in area.y..area.y.saturating_add(area.height) {
+            if let Some(cell) = buf.cell_mut((area.x, y)) {
+                cell.set_char('┃');
+                cell.set_style(Style::default().fg(border_color).bg(theme.element_bg));
             }
         }
     }
@@ -3432,12 +3472,15 @@ enum Edge {
 
 /// The half-step edge rows: one above the text and one below the statusline.
 const COMPOSER_EDGE_ROWS: u16 = 2;
+/// A single blank interior row between the input and the statusline.
+const COMPOSER_GAP_ROWS: u16 = 1;
 /// The agent/model statusline row inside the panel.
 const COMPOSER_STATUS_ROWS: u16 = 1;
 
 /// The panel height for an editable text area of `input_height` rows.
 fn composer_panel_height(input_height: u16) -> u16 {
     input_height
+        .saturating_add(COMPOSER_GAP_ROWS)
         .saturating_add(COMPOSER_STATUS_ROWS)
         .saturating_add(COMPOSER_EDGE_ROWS)
 }
@@ -4179,10 +4222,12 @@ mod tests {
 
     #[test]
     fn the_composer_panel_is_a_half_step_around_input_and_statusline() {
-        // The text area keeps its own required height; the statusline sits on
-        // the bottom interior row and the two half-block edges surround it.
-        assert_eq!(composer_panel_height(1), 1 + 1 + 2);
-        assert_eq!(composer_panel_height(3), 3 + 1 + 2);
+        // The text area keeps its own required height; one blank interior row
+        // separates it from the statusline; the two half-block edges surround
+        // the panel.
+        assert_eq!(composer_panel_height(1), 1 + 1 + 1 + 2);
+        assert_eq!(composer_panel_height(3), 3 + 1 + 1 + 2);
+        assert_eq!(COMPOSER_GAP_ROWS, 1);
         assert_eq!(COMPOSER_STATUS_ROWS, 1);
         assert_eq!(COMPOSER_EDGE_ROWS, 2);
     }
