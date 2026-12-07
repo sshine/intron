@@ -3249,23 +3249,30 @@ impl App {
                 // line and leave `busy` to the parent's own runs; a background
                 // result starts an ordinary parent response. A replayed event
                 // for the same state is not a second transition.
-                let event_state = state;
-                let state = SubagentState::from_event_state(&event_state);
-                self.subagent_panel.note_terminal(
-                    &session_id,
-                    &parent_session_id,
-                    &description,
-                    state,
-                    Instant::now(),
-                );
-                if self.subagent_panel.is_open() {
-                    self.refresh_subagent_rows(true);
-                }
-                if let Some(note) =
-                    self.subagent_notes
-                        .note(&session_id, &description, &event_state)
-                {
-                    self.note(note);
+                //
+                // Only the current session's direct children belong in this
+                // view. A root child that finishes while another child is
+                // attached is recorded in the root and answered on return, not
+                // shown in the attached child's transcript.
+                if parent_session_id == self.session_id {
+                    let event_state = state;
+                    let state = SubagentState::from_event_state(&event_state);
+                    self.subagent_panel.note_terminal(
+                        &session_id,
+                        &parent_session_id,
+                        &description,
+                        state,
+                        Instant::now(),
+                    );
+                    if self.subagent_panel.is_open() {
+                        self.refresh_subagent_rows(true);
+                    }
+                    if let Some(note) =
+                        self.subagent_notes
+                            .note(&session_id, &description, &event_state)
+                    {
+                        self.note(note);
+                    }
                 }
             }
         }
