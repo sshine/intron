@@ -220,6 +220,16 @@ impl SubagentPanel {
         self.preview = None;
     }
 
+    /// Forget the previous session's rows after a real session handoff. Reopen
+    /// the panel to load the new session's direct children.
+    pub(crate) fn reset(&mut self) {
+        self.open = false;
+        self.show_inactive = false;
+        self.rows.clear();
+        self.selected = None;
+        self.preview = None;
+    }
+
     pub(crate) fn close_preview(&mut self) {
         self.preview = None;
     }
@@ -451,9 +461,7 @@ impl SubagentPanel {
     /// Reload the current preview. Returns the error so the caller can add a
     /// transcript note; the panel keeps the error row either way.
     pub(crate) fn retry_preview(&mut self, theme: Theme) -> Option<PreviewError> {
-        let Some(preview) = self.preview.take() else {
-            return None;
-        };
+        let preview = self.preview.take()?;
         let row = preview.row.clone();
         let mut reloaded = SubagentPreview {
             row,
@@ -953,7 +961,7 @@ impl SubagentPreview {
 fn fit_header(left: &str, right: &str, width: usize) -> (String, String) {
     let left_width = left.width();
     let right_width = right.width();
-    if left_width + right_width + 1 <= width {
+    if left_width + right_width < width {
         return (
             left.to_string(),
             format!("{}{}", " ".repeat(width - left_width - right_width), right),

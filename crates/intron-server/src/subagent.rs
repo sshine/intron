@@ -217,11 +217,11 @@ impl SubagentManager {
             return 0;
         };
         let mut count = 0;
-        if let Some(handle) = children.get(session_id) {
-            if !handle.cancelled.swap(true, Ordering::Relaxed) {
-                handle.abort.store(true, Ordering::Relaxed);
-                count += 1;
-            }
+        if let Some(handle) = children.get(session_id)
+            && !handle.cancelled.swap(true, Ordering::Relaxed)
+        {
+            handle.abort.store(true, Ordering::Relaxed);
+            count += 1;
         }
         let mut cancelled_ids = vec![session_id.to_string()];
         let mut index = 0;
