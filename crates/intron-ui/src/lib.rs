@@ -2290,6 +2290,7 @@ impl App {
     /// pickers. The catalog is display state for now; the async-subagent work
     /// can later replace the current label with a session's own agent id.
     fn open_agent_picker(&mut self) {
+        self.subagent_panel.close();
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
         self.model_picker = None;
@@ -2417,6 +2418,7 @@ impl App {
     }
 
     fn open_model_picker(&mut self) {
+        self.subagent_panel.close();
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
         self.agent_picker = None;
@@ -2431,6 +2433,7 @@ impl App {
     }
 
     fn open_effort_picker(&mut self) {
+        self.subagent_panel.close();
         self.command_popup.popup_mut().close();
         self.argument_completion = None;
         self.agent_picker = None;
@@ -2532,6 +2535,12 @@ impl App {
         let content = self.input.content();
         self.command_popup.sync_from_input(&content);
         if self.command_popup.is_visible() {
+            // An overlay and the overview never share the composer slot. A
+            // plugin action can put a slash command in the input while the
+            // panel is open; the panel must not hide a visible popup.
+            if self.subagent_panel.is_open() {
+                self.subagent_panel.close();
+            }
             self.argument_completion = None;
         } else {
             self.sync_argument_completion();
