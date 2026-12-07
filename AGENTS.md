@@ -150,6 +150,34 @@ editing a dispatcher.
   tool unit tests cover a missing host and the pre-spawn depth check; the UI
   unit test proves one note per state transition.
 
+## Persisted history notes
+
+- A `history` session entry (`History { title, text, source }`) is append-only
+  and lives on the message-tree path, so a fork and replay see it in order. It
+  is not a message: `context_messages` ignores it and the model never sees it.
+- `(history/append! title text)` is the generic bridge. Only `init.scm` and
+  plugin code may call it; the model's `eval` tool is rejected through
+  `HostState::begin_eval_tool`, including `persist: true`.
+- The bridge only queues in `HostState::pending_history`. `Worker::flush_history`
+  takes the batch under `history_flush`, appends each note once and emits
+  `AgentEvent::History { entry_id, history }`. The event loop flushes after
+  every dispatch; a run boundary, `Worker::eval` and the UI sampler flush the
+  other Scheme entry points. `Worker::append_history` is the same path for the
+  host and for tests.
+- The whole body is stored. `intron-ui/src/history_block.rs` draws a muted
+  system note with an accent title, capped at three rows at draw time, with an
+  ellipsis on the last clipped row. There is no border/rail; text is
+  selectable.
+- Replay is message-plus-note, not notes-only. `App::replay_session` walks
+  `Worker::session_entries` and pushes user/assistant prose and history notes in
+  path order; `run_end`, `recap`, tool results and reasoning are skipped. It is
+  the reusable path a later full session switch should share.
+- Replay and the live event can both see one note. `App::history_seen` keys on
+  the entry id; `push_history` ignores a repeated id. `/clear` clears the
+  blocks but keeps the seen set so a stale event cannot resurrect a note.
+- `history` is a UI notification and is not dispatched back to plugins; an
+  `"*"` subscriber appending from its own history handler would loop.
+
 ## Plugin rules
 
 - A plugin is a `.scm` file in `~/.config/intron/plugins` (or a directory with
@@ -233,6 +261,10 @@ editing a dispatcher.
 - The activity summary is counts only (`+ 7 commands, 13 thoughts, 25 tools`).
   Do not re-add promptui's `●` running marker or `— Running command: …` suffix;
   the status row owns the running verb.
+- A confirmed turn-brief and any generic plugin note are a persisted `history`
+  block in the transcript, not a footer slot. They scroll with the messages and
+  replay in path order. Keep the block's three-row cap in the renderer, never in
+  the stored entry.
 
 ## Status items
 
