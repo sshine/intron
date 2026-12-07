@@ -157,7 +157,9 @@ editing a dispatcher.
   is not a message: `context_messages` ignores it and the model never sees it.
 - `(history/append! title text)` is the generic bridge. Only `init.scm` and
   plugin code may call it; the model's `eval` tool is rejected through
-  `HostState::begin_eval_tool`, including `persist: true`.
+  `HostState::begin_eval_tool`, including `persist: true`, and a `,expr` REPL
+  form is Agent scope and is rejected. A plugin tool enters its registering
+  plugin's scope, so it counts as plugin code.
 - The bridge only queues in `HostState::pending_history`. `Worker::flush_history`
   takes the batch under `history_flush`, appends each note once and emits
   `AgentEvent::History { entry_id, history }`. The event loop flushes after

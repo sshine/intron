@@ -102,8 +102,10 @@ the same stored note again without having lost the rest.
 
 Only `init.scm` and plugin code may append. The model's `eval` tool is rejected,
 including with `persist: true`, so a note cannot be written by the model from
-inside a run. The entry records the plugin id as its `source`; an `init.scm`
-note has no source.
+inside a run. A `,expr` REPL form is Agent scope and is rejected too; a plugin
+tool runs in the scope of the plugin that registered it, so it counts as plugin
+code. The entry records the plugin id as its `source`; an `init.scm` note has
+no source.
 
 The host has no session handle. `(history/append! ...)` queues the note and the
 worker appends it after the event dispatch, run boundary or eval that produced
