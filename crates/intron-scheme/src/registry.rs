@@ -74,14 +74,24 @@ pub struct SchemeTool {
     spec: ToolSpec,
     procedure: Procedure,
     runtime: Arc<SchemeRuntime>,
+    /// The scope the tool was registered in. A plugin tool runs in its plugin
+    /// scope, so `plugin/option` and `history/append!` see the owner rather
+    /// than the agent turn that called it.
+    scope: Scope,
 }
 
 impl SchemeTool {
-    pub fn new(spec: ToolSpec, procedure: Procedure, runtime: Arc<SchemeRuntime>) -> Self {
+    pub fn new(
+        spec: ToolSpec,
+        procedure: Procedure,
+        runtime: Arc<SchemeRuntime>,
+        scope: Scope,
+    ) -> Self {
         Self {
             spec,
             procedure,
             runtime,
+            scope,
         }
     }
 }
@@ -100,11 +110,29 @@ impl ToolExecutor for SchemeTool {
     ) -> ToolResult {
         let args_value = json_to_value(&args);
         let call_value = json_to_value(&Json::String(call_id.to_string()));
-        match self
+        let host = match crate::host::require_host() {
+            Ok(host) => host,
+            Err(error) => return ToolResult::error(format!("{}: {error}", self.spec.name)),
+        };
+        // Mirror `SchemeKernel::call_as`: the tool's owner, not the agent turn
+        // that happened to invoke it, owns plugin/... bridges and any history
+        // note the tool appends.
+        let _serial = host.plugin_scope.lock().await;
+        let plugin = self.scope.plugin_id().unwrap_or("init").to_string();
+        let previous = host
+            .current_plugin
+            .write()
+            .map(|mut current| current.replace(plugin))
+            .unwrap_or(None);
+        let _reset = host.enter_scope(self.scope.clone());
+        let result = self
             .runtime
             .call(&self.procedure, &[args_value, call_value])
-            .await
-        {
+            .await;
+        if let Ok(mut current) = host.current_plugin.write() {
+            *current = previous;
+        }
+        match result {
             Ok(values) => tool_result_from_values(&values),
             Err(error) => ToolResult::error(format!("{} raised: {error}", self.spec.name)),
         }
