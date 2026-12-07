@@ -85,6 +85,40 @@ as their owner so reloads can remove them:
 each. Status items, panes and slots are sampled every 400 ms, so a timer
 updates a few times a second without a Scheme ticker.
 
+## Persisted history notes
+
+A slot is sampled and disappears on restart. `(history/append! title text)`
+adds a note to the session itself: it scrolls with the transcript, is replayed
+in order with the messages after a restart, and is never sent to the model.
+
+```scheme
+(history/append! "Brief" "The parser and its tests changed")
+```
+
+The title is the short accent label; the text is the full body. The whole body
+is stored, but the TUI draws at most three rows: the title row plus two muted
+body rows, with an ellipsis when the body is longer. A wider terminal can show
+the same stored note again without having lost the rest.
+
+Only `init.scm` and plugin code may append. The model's `eval` tool is rejected,
+including with `persist: true`, so a note cannot be written by the model from
+inside a run. A `,expr` REPL form is Agent scope and is rejected too; a plugin
+tool runs in the scope of the plugin that registered it, so it counts as plugin
+code. The entry records the plugin id as its `source`; an `init.scm` note has
+no source.
+
+The host has no session handle. `(history/append! ...)` queues the note and the
+worker appends it after the event dispatch, run boundary or eval that produced
+it, then emits a `history` event for the UI. The queue is taken as a batch under
+one lock, so a note is persisted once. The TUI tracks entry ids across replay
+and the live event, so resuming a session cannot show the same note twice.
+Plugins do not receive the `history` event; it is a UI notification, and
+dispatching it back would let an `"*"` subscriber append forever.
+
+`history` is deliberately not a footer region: a footer would not scroll, and a
+note that is part of the session should survive `,plugins-reload` and a
+restart. A reload removes plugin registrations, not notes already written.
+
 ## Status items
 
 Every built-in status component is an addressable item with a stable id, a
@@ -291,7 +325,8 @@ agent produced.
 Streaming `message-update` deltas are coalesced to one dispatch per 100 ms.
 They are an activity signal, not a token feed; a plugin that wants every token
 can read the session file with `session/transcript`. Every structural event
-(`run-start`, `tool-start`, `tool-end`, `run-end`, ...) is unthrottled.
+(`run-start`, `tool-start`, `tool-end`, `run-end`, ...) is unthrottled. The
+`history` event is UI-only and is not dispatched to plugins.
 
 ## Composer
 
@@ -322,7 +357,8 @@ binding, so the plugin can replace it without a config flag.
 | `(host/generate-text prompt [model])` | One stateless request through the configured provider. No session is created and nothing is added to the conversation. `model` is a `provider/model` id; `""` uses the current model. Raises on failure. |
 | `(host/try-generate-text prompt [model])` | The same request, but returns `((ok . #t) (text . "..."))` or `((ok . #f) (error . "..."))` instead of raising. Use this when a pending state has to be cleared. |
 | `(host/terminal-title! text)` | Set the terminal title on the next frame. Control characters are stripped and the text becomes one line. |
-| `(host/notify text)` | Add a system note to the transcript. |
+| `(host/notify text)` | Add a transient system note to the transcript. It is not persisted; use `history/append!` for a note that scrolls and replays. |
+| `(history/append! title text)` | Append a persisted note. Init and plugins only; the TUI caps the drawn block at three rows. |
 | `(session/id)` | The current session id. |
 | `(session/transcript max-chars)` | A compact transcript of the current turn: user prompts, assistant prose and one-line tool calls, truncated in the middle when long. |
 | `(session/list)` | All sessions from the index. |
@@ -357,8 +393,10 @@ keeps the rolling summary in storage, so the thread survives a restart.
 
 ## Ports of the OpenCode plugins
 
-The seven plugins in `~/Projects/garden/agency/plugins/authored` map onto this
-surface. The working ports are in [`examples/plugins`](../examples/plugins):
+The plugins in `~/Projects/garden/agency/plugins/authored` map onto this
+surface. The working ports are in [`examples/plugins`](../examples/plugins);
+`history-notes` is intron-specific and shows the generic history API without a
+model:
 
 | OpenCode plugin | intron port | Notes |
 |---|---|---|
@@ -366,15 +404,17 @@ surface. The working ports are in [`examples/plugins`](../examples/plugins):
 | `turn-timer` | `turn-timer.scm` | A right-hand status segment; per-session turns collapse to the one live session. |
 | `session-activity` | `session-activity.scm` | Tool verbs and `Composing…` from the event stream. |
 | `session-location` | `session-location.scm` | cwd and git branch above the composer; refreshed at run boundaries. |
-| `turn-brief` | `turn-brief.scm` | `run-end` + `session/transcript` + `host/generate-text`; footer slot. |
+| `turn-brief` | `turn-brief.scm` | `run-end` + `session/transcript` + `host/generate-text`; persisted history note. |
+| `history notes` | `history-notes.scm` | No model: `run-end` and `/note` use `history/append!` directly. |
 | `terminal-title` | `terminal-title.scm` | Rolling summary in plugin storage + `host/terminal-title!`. |
 | `spinner-blips` | `spinner-blips.scm` | The default spinner; seeded into the config dir. |
 | `subagent-meta` | `sessions-overview.scm` | intron has one live session and no subagents yet; the port shows the recent-session table the primitives support. |
 
 The OpenCode plugins sometimes inject nodes into host-owned renderables. intron
 does not expose its widget tree; the equivalent surface is the registered slot,
-status row and panel regions. A port uses a slot where OpenCode walks the
-render tree.
+status row, panel regions and persisted history notes. A port uses a slot where
+OpenCode walks the render tree, or `history/append!` when the node should
+scroll and survive a restart.
 
 ## Limits
 
@@ -387,6 +427,8 @@ render tree.
   current provider and the model you name.
 - Slots are plain single-style lines. There is no per-cell colour or custom
   renderable injection.
+- A history note is plain text with one accent title. It is persisted whole,
+  but drawn as at most three rows; there is no Markdown or per-cell colour.
 - intron has no subagent sessions yet, so `subagent-meta` has no exact
   equivalent.
 - `,plugins-reload` clears plugin commands, keys, status items, panes, events,

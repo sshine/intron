@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use scheme_rs::proc::Procedure;
@@ -10,6 +10,7 @@ use intron_core::plugin::{
     ComposerAction, ComposerSnapshot, PluginInfo, SpinnerSpec, TextGenerator,
 };
 use intron_core::provider::ProviderSpec;
+use intron_core::session::History;
 use intron_core::settings::Settings;
 use intron_core::tool::ToolRegistry;
 
@@ -82,6 +83,10 @@ pub struct HostState {
     /// into a `Turn` scope that is cleared when the run ends.
     pub current_turn: RwLock<Option<u64>>,
     turn_counter: AtomicU64,
+    /// Depth of the model's `eval` tool. `history/append!` is for init.scm and
+    /// plugins, not for an eval inside an agent run; a guard around the tool's
+    /// execution blocks it even when `persist: true` puts the eval in `Init`.
+    eval_tool_depth: AtomicUsize,
     /// `plugins.json`: `{ "plugin-id": { ...options... } }`.
     pub plugin_options: RwLock<Json>,
     /// Per-plugin persisted state, cached and written on demand.
@@ -93,6 +98,10 @@ pub struct HostState {
     pub composer_actions: Mutex<Vec<ComposerAction>>,
     /// Notices a plugin wants in the transcript, drained by the UI.
     pub notes: Mutex<Vec<String>>,
+    /// Persisted transcript notes queued by `(history/append! ...)`. The host
+    /// has no session handle; the worker drains this and appends to the
+    /// session after an event dispatch, a run, or an eval.
+    pub pending_history: Mutex<Vec<History>>,
     /// Scheme `display`, `write` and `newline` write here instead of the
     /// process stdout, which would corrupt the TUI frame. An active eval takes
     /// the buffer as `ReplResult.output`; output outside an eval becomes a
@@ -145,6 +154,7 @@ impl HostState {
             current_scope: RwLock::new(Scope::init()),
             current_turn: RwLock::new(None),
             turn_counter: AtomicU64::new(0),
+            eval_tool_depth: AtomicUsize::new(0),
             plugin_options: RwLock::new(
                 intron_core::config::read_json(&intron_core::config::plugin_options_file())
                     .unwrap_or(Json::Null),
@@ -155,6 +165,7 @@ impl HostState {
             composer: RwLock::new(ComposerSnapshot::default()),
             composer_actions: Mutex::new(Vec::new()),
             notes: Mutex::new(Vec::new()),
+            pending_history: Mutex::new(Vec::new()),
             output: Mutex::new(OutputCapture::default()),
             terminal_title: Mutex::new(None),
             generator: RwLock::new(None),
@@ -243,6 +254,17 @@ impl HostState {
             Ok(mut current) => current.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         }
+    }
+
+    /// Mark the model's `eval` tool as active for as long as the guard lives.
+    /// History appends are rejected while it is held.
+    pub fn begin_eval_tool(self: &Arc<Self>) -> EvalToolGuard {
+        self.eval_tool_depth.fetch_add(1, Ordering::SeqCst);
+        EvalToolGuard { host: self.clone() }
+    }
+
+    pub fn eval_tool_active(&self) -> bool {
+        self.eval_tool_depth.load(Ordering::SeqCst) > 0
     }
 
     /// Remove every registration `scope` owns, including its descendants.
@@ -359,6 +381,21 @@ impl HostState {
         }
     }
 
+    /// Queue a persisted transcript note. The worker owns the session and
+    /// takes the whole batch, so every queued note is appended exactly once.
+    pub fn push_history(&self, history: History) {
+        if let Ok(mut pending) = self.pending_history.lock() {
+            pending.push(history);
+        }
+    }
+
+    pub fn take_pending_history(&self) -> Vec<History> {
+        self.pending_history
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default()
+    }
+
     /// Scheme output is captured instead of written to stdout.
     /// `SchemeRuntime::eval_captured` brackets each REPL eval with
     /// `begin_output_capture` and `finish_output_capture` so the text lands in
@@ -455,6 +492,18 @@ impl HostState {
             .read()
             .map(|hooks| hooks.keys().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+/// Clears the eval-tool marker on every exit path, including an error and a
+/// cancelled future.
+pub struct EvalToolGuard {
+    host: Arc<HostState>,
+}
+
+impl Drop for EvalToolGuard {
+    fn drop(&mut self) {
+        self.host.eval_tool_depth.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

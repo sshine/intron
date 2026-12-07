@@ -28,7 +28,7 @@ use intron_core::recap::RecapFacts;
 use intron_core::selection::{
     FALLBACK_EFFORTS, ModelChoice, ModelSelection, choice_effort, effort_is_advertised,
 };
-use intron_core::session::Session;
+use intron_core::session::{History, Session};
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
 use intron_core::skill::SkillSet;
@@ -88,6 +88,9 @@ struct Inner {
     events: broadcast::Sender<AgentEvent>,
     busy: AtomicBool,
     abort: Arc<AtomicBool>,
+    /// Serializes history flushes so two drainers cannot interleave session
+    /// appends and live events in different orders.
+    history_flush: Mutex<()>,
     /// A `!` line owns its abort flag, separate from the model run.
     shell_abort: Arc<AtomicBool>,
     steering: Arc<Mutex<Vec<Message>>>,
@@ -232,6 +235,7 @@ impl Worker {
                 events,
                 busy: AtomicBool::new(false),
                 abort: Arc::new(AtomicBool::new(false)),
+                history_flush: Mutex::new(()),
                 shell_abort: Arc::new(AtomicBool::new(false)),
                 steering: Arc::new(Mutex::new(Vec::new())),
                 follow_up: Arc::new(Mutex::new(Vec::new())),
@@ -257,12 +261,27 @@ impl Worker {
             .set_generator(Arc::new(WorkerGenerator {
                 worker: worker.clone(),
             }));
+        let after_dispatch: Arc<dyn Fn() + Send + Sync> = {
+            // A weak edge keeps the event loop from pinning its own worker
+            // after the TUI or RPC client drops it.
+            let inner = Arc::downgrade(&worker.inner);
+            Arc::new(move || {
+                if let Some(inner) = inner.upgrade() {
+                    Worker { inner }.flush_history();
+                }
+            })
+        };
         intron_scheme::plugin::run_event_loop(
             worker.inner.scheme.clone(),
             worker.inner.events.subscribe(),
+            after_dispatch,
         );
         worker.refresh_context_window(worker.model());
         worker.refresh_model_metadata();
+        // An init.scm or plugin setup can append a history note before any UI
+        // or run exists; persist it now. The UI replay picks it up from the
+        // session, so the boot event does not need a receiver.
+        worker.flush_history();
         Ok(worker)
     }
 
@@ -598,6 +617,10 @@ impl Worker {
         drop(agent);
         let _ = forwarder.await;
         self.record_recap();
+        // The run-end event dispatch is asynchronous; a note it queued after
+        // this point is flushed by the event loop callback. This catches notes
+        // queued during the run itself when no UI sampler is running.
+        self.flush_history();
         Ok(outcome)
     }
 
@@ -978,6 +1001,79 @@ impl Worker {
         Ok(())
     }
 
+    /// Append every note queued by `(history/append! ...)` to the current
+    /// session and announce each one live. The queue is taken under one lock,
+    /// and `history_flush` serializes concurrent drainers, so a note is
+    /// persisted and announced exactly once. Returns how many were appended.
+    pub fn flush_history(&self) -> usize {
+        let _guard = self
+            .inner
+            .history_flush
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = self.inner.scheme.host.take_pending_history();
+        let mut appended = 0;
+        for history in pending {
+            match self.append_history_unlocked(history) {
+                Ok(_) => appended += 1,
+                Err(error) => tracing::warn!(%error, "could not append a history note"),
+            }
+        }
+        appended
+    }
+
+    /// Append one note and announce it live. The public entry point serializes
+    /// with [`flush_history`](Self::flush_history) so two producers cannot
+    /// interleave session order and event order.
+    pub fn append_history(&self, history: History) -> Result<intron_core::session::Entry> {
+        let _guard = self
+            .inner
+            .history_flush
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.append_history_unlocked(history)
+    }
+
+    fn append_history_unlocked(&self, history: History) -> Result<intron_core::session::Entry> {
+        let entry = {
+            let mut session = self
+                .inner
+                .session
+                .lock()
+                .map_err(|_| Error::message("session poisoned"))?;
+            session.append_history(history.clone())?
+        };
+        if let Ok(mut index) = self.inner.session_index.lock() {
+            index.touch(&self.session_id(), None);
+            let _ = index.save();
+        }
+        let _ = self.inner.events.send(AgentEvent::History {
+            entry_id: entry.id.clone(),
+            history,
+        });
+        Ok(entry)
+    }
+
+    /// Persisted notes on the current path, in transcript order.
+    pub fn history_entries(&self) -> Vec<intron_core::session::Entry> {
+        self.inner
+            .session
+            .lock()
+            .map(|session| session.history_entries().into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The whole session path in order, for transcript replay. `run_end` and
+    /// `recap` entries stay in the file for the agent; a replay helper picks
+    /// the messages and history notes it understands.
+    pub fn session_entries(&self) -> Vec<intron_core::session::Entry> {
+        self.inner
+            .session
+            .lock()
+            .map(|session| session.path_entries())
+            .unwrap_or_default()
+    }
+
     pub fn messages(&self) -> Vec<Message> {
         self.inner
             .session
@@ -1050,7 +1146,11 @@ impl Worker {
     }
 
     pub async fn eval(&self, source: &str) -> ReplResult {
-        self.inner.scheme.run_comma(source).await
+        let result = self.inner.scheme.run_comma(source).await;
+        // A REPL call can append a history note; persist it before returning
+        // so a headless caller sees the same session the TUI sampled.
+        self.flush_history();
+        result
     }
 
     pub fn scheme(&self) -> Arc<SchemeKernel> {
