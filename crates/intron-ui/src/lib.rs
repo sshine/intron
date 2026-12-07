@@ -5412,8 +5412,11 @@ mod tests {
         multi.set_content("first\nsecond", Position::new(0, 5));
         assert!(!down_opens_overview(&mut multi, &state, 40, false));
 
-        // Before the first draw the width is zero and Down must not open.
+        // An empty composer is the visual end and opens the empty-state panel.
         let mut empty = typed_input("");
+        assert!(down_opens_overview(&mut empty, &state, 40, false));
+
+        // Before the first draw the width is zero and Down must not open.
         assert!(!down_opens_overview(&mut empty, &state, 0, false));
 
         // A selection consumes Down normally.
