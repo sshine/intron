@@ -30,6 +30,13 @@ pub struct SessionHeader {
     /// The short label the parent gave this child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The effective model the child ran with. Absent for a session created
+    /// before this field existed; opening it then inherits the current model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effective effort the child ran with, when its model advertised one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 fn session_kind() -> String {
@@ -49,6 +56,8 @@ impl SessionHeader {
             parent_id: None,
             agent: None,
             description: None,
+            model: None,
+            effort: None,
         }
     }
 
@@ -61,10 +70,28 @@ impl SessionHeader {
         agent: impl Into<String>,
         description: impl Into<String>,
     ) -> Self {
+        Self::child_with_model(id, cwd, parent_id, agent, description, None, None)
+    }
+
+    /// A child header that also records the effective model and effort, so an
+    /// inactive overview row and a later session switch do not have to inherit
+    /// silently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn child_with_model(
+        id: impl Into<String>,
+        cwd: impl Into<String>,
+        parent_id: impl Into<String>,
+        agent: impl Into<String>,
+        description: impl Into<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Self {
         let mut header = Self::new(id, cwd);
         header.parent_id = Some(parent_id.into());
         header.agent = Some(agent.into());
         header.description = Some(description.into());
+        header.model = model;
+        header.effort = effort;
         header
     }
 }
@@ -204,6 +231,25 @@ impl Session {
         Self::create_with_header(
             path,
             SessionHeader::child(id, cwd, parent_id, agent, description),
+        )
+    }
+
+    /// Create a child session whose header records the effective model and
+    /// effort. A resumed child already has them in its header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_child_with_model(
+        path: impl Into<PathBuf>,
+        id: impl Into<String>,
+        cwd: impl Into<String>,
+        parent_id: impl Into<String>,
+        agent: impl Into<String>,
+        description: impl Into<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<Self> {
+        Self::create_with_header(
+            path,
+            SessionHeader::child_with_model(id, cwd, parent_id, agent, description, model, effort),
         )
     }
 

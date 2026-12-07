@@ -50,6 +50,7 @@ pub struct FakeProvider {
     pub many_started: AtomicUsize,
     many_release: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
     slow_release: Mutex<Option<oneshot::Receiver<()>>>,
+    grandchild_release: Mutex<Option<oneshot::Receiver<()>>>,
     busy_release: Mutex<Option<oneshot::Receiver<()>>>,
     cancel_release: Mutex<Option<oneshot::Receiver<()>>>,
     parent_wait_entered: Mutex<Option<oneshot::Sender<()>>>,
@@ -74,6 +75,7 @@ impl FakeProvider {
             many_started: AtomicUsize::new(0),
             many_release: tokio::sync::Mutex::new(many_release),
             slow_release: Mutex::new(None),
+            grandchild_release: Mutex::new(None),
             busy_release: Mutex::new(None),
             cancel_release: Mutex::new(None),
             parent_wait_entered: Mutex::new(None),
@@ -112,6 +114,14 @@ impl FakeProvider {
 
     pub fn set_slow_release(&self, receiver: oneshot::Receiver<()>) {
         if let Ok(mut slot) = self.slow_release.lock() {
+            *slot = Some(receiver);
+        }
+    }
+
+    /// Hold a depth-2 grandchild at its first request so an overview test can
+    /// observe its live row. Other test binaries leave it open.
+    pub fn set_grandchild_release(&self, receiver: oneshot::Receiver<()>) {
+        if let Ok(mut slot) = self.grandchild_release.lock() {
             *slot = Some(receiver);
         }
     }
@@ -407,6 +417,15 @@ impl FakeProvider {
                 reply(request, "override result", StopReason::Stop)
             }
             "grandchild" => {
+                self.note_started(&label, session_id);
+                let release = self
+                    .grandchild_release
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
                 let attempted = request
                     .messages
                     .iter()

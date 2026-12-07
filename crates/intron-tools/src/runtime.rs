@@ -68,6 +68,15 @@ impl RuntimeState {
         let state = self.clone();
         Arc::new(move || state.current_dir())
     }
+
+    /// Move the focused session without touching its project. The TUI calls
+    /// this after a real session handoff so session tools agree with what is
+    /// on screen; it is not a substitute for switching the worker's session.
+    pub fn set_focus_session(&self, session_id: &str) {
+        if let Ok(mut focus) = self.focus.lock() {
+            focus.session_id = session_id.to_string();
+        }
+    }
 }
 
 pub struct ProjectListTool(pub RuntimeState);

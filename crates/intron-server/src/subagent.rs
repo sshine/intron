@@ -23,7 +23,9 @@ use intron_core::selection::choice_effort;
 use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
-use intron_core::subagent::{SubagentHandle, SubagentHost, SubagentRequest};
+use intron_core::subagent::{
+    SubagentHandle, SubagentHost, SubagentInfo, SubagentRequest, SubagentState,
+};
 use intron_core::tool::{ToolContext, ToolRegistry};
 use intron_scheme::hooks::SchemeHooks;
 use intron_scheme::scope::Scope;
@@ -37,6 +39,18 @@ pub const NO_TEXT: &str = "Subagent completed without a text response.";
 /// cancellation can reach it; the result itself is delivered by the task.
 struct ChildHandle {
     parent_session_id: String,
+    /// The label, profile and resolved model/effort are captured at spawn so
+    /// the overview does not have to re-read the index or guess the parent's
+    /// selection while the child is live.
+    description: String,
+    agent: String,
+    model: String,
+    effort: Option<String>,
+    depth: u32,
+    /// False until the concurrency permit is acquired. A child waiting for a
+    /// permit is queued, not running.
+    running: Arc<AtomicBool>,
+    started_at: std::time::Instant,
     abort: Arc<AtomicBool>,
     /// Set only by an explicit cancel. A child that aborts on its own still
     /// delivers an error result; a child the parent cancelled does not start a
@@ -157,10 +171,92 @@ impl SubagentManager {
             .unwrap_or(0)
     }
 
+    /// A point-in-time snapshot of every live child (queued or running). A
+    /// terminal child is removed from the manager before its event is sent;
+    /// the UI merges this snapshot with the event tracker and the session
+    /// index, which is the audit record.
+    pub fn snapshot(&self) -> Vec<SubagentInfo> {
+        let Ok(children) = self.children.lock() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<SubagentInfo> = children
+            .iter()
+            .map(|(session_id, handle)| SubagentInfo {
+                session_id: session_id.clone(),
+                parent_session_id: handle.parent_session_id.clone(),
+                description: handle.description.clone(),
+                agent: handle.agent.clone(),
+                model: handle.model.clone(),
+                effort: handle.effort.clone(),
+                depth: handle.depth,
+                state: if handle.running.load(Ordering::Relaxed) {
+                    SubagentState::Running
+                } else {
+                    SubagentState::Queued
+                },
+                started_at: Some(handle.started_at),
+            })
+            .collect();
+        // Active rows first; within a group, the newest child first. A stable
+        // order keeps a selected row from jumping while the list refreshes.
+        rows.sort_by(|a, b| {
+            b.state
+                .is_active()
+                .cmp(&a.state.is_active())
+                .then_with(|| b.started_at.cmp(&a.started_at))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        rows
+    }
+
+    /// Cancel a selected child and every descendant it has in this manager.
+    /// Unlike [`SubagentManager::cancel_tree`], the selected child itself is
+    /// included. Returns how many handles were newly cancelled.
+    pub fn cancel_subtree(&self, session_id: &str) -> usize {
+        let Ok(children) = self.children.lock() else {
+            return 0;
+        };
+        let mut count = 0;
+        if let Some(handle) = children.get(session_id) {
+            if !handle.cancelled.swap(true, Ordering::Relaxed) {
+                handle.abort.store(true, Ordering::Relaxed);
+                count += 1;
+            }
+        }
+        let mut cancelled_ids = vec![session_id.to_string()];
+        let mut index = 0;
+        while index < cancelled_ids.len() {
+            let parent = cancelled_ids[index].clone();
+            index += 1;
+            for (id, handle) in children.iter() {
+                if handle.parent_session_id == parent
+                    && !handle.cancelled.swap(true, Ordering::Relaxed)
+                {
+                    handle.abort.store(true, Ordering::Relaxed);
+                    cancelled_ids.push(id.clone());
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn remove(&self, session_id: &str) {
         if let Ok(mut children) = self.children.lock() {
             children.remove(session_id);
         }
+    }
+
+    /// Whether this exact child has a live handle. A queued child is active.
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.children
+            .lock()
+            .map(|children| {
+                children
+                    .get(session_id)
+                    .is_some_and(|handle| !handle.join.is_finished())
+            })
+            .unwrap_or(false)
     }
 
     fn delivery_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -187,6 +283,30 @@ impl SubagentManager {
     ) {
         let lock = self.delivery_lock(&session_id);
         let _guard = lock.lock().await;
+        // If the TUI is attached to this nested parent, it already owns the
+        // session handle. Append through that handle instead of opening a
+        // second writer and running an agent the UI cannot see.
+        let attached_here = parent
+            .attached
+            .read()
+            .ok()
+            .and_then(|attached| attached.as_ref().map(|attached| attached.id.clone()))
+            .as_deref()
+            == Some(session_id.as_str());
+        if attached_here {
+            let current = match parent.session.read() {
+                Ok(current) => Arc::clone(&current),
+                Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+            };
+            if let Ok(mut session) = current.lock() {
+                let _ = session.append_message(Message::user(text));
+            }
+            if let Ok(mut index) = parent.session_index.lock() {
+                index.touch(&session_id, None);
+                let _ = index.save();
+            }
+            return;
+        }
         let path = SessionIndex::path_for(&session_id);
         let mut session = match Session::open(&path) {
             Ok(session) => session,
@@ -231,7 +351,7 @@ impl SubagentManager {
         let mut prompt = Worker {
             inner: parent.clone(),
         }
-        .build_prompt();
+        .build_root_prompt();
         prompt.set(
             "subagent",
             85,
@@ -316,11 +436,7 @@ impl SubagentManager {
 }
 
 fn root_session_id(parent: &Inner) -> String {
-    parent
-        .session
-        .lock()
-        .map(|session| session.header.id.clone())
-        .unwrap_or_default()
+    parent.root_session_id.clone()
 }
 
 fn depth_of(parent: &Arc<Inner>, session_id: &str) -> u32 {
@@ -362,6 +478,8 @@ impl SubagentHost for SubagentManager {
         let parent_session_id = request.parent_session_id.clone();
         let child_depth = request.depth.saturating_add(1);
         let max_depth = max_depth(&parent);
+        let settings = settings_for(&parent);
+        let (model, effort) = child_model_and_effort(&parent, &request, &settings);
 
         // Continue an existing child only when it really belongs to this
         // parent. A session id from another tree is rejected instead of being
@@ -404,17 +522,20 @@ impl SubagentHost for SubagentManager {
                     request.description.clone(),
                     request.description.clone(),
                 );
+                index.set_child_model(&info.id, &model, effort.as_deref());
                 let path = SessionIndex::path_for(&info.id);
                 index.save()?;
                 (info, path)
             };
-            let session = match Session::create_child(
+            let session = match Session::create_child_with_model(
                 &path,
                 info.id.clone(),
                 request.cwd.display().to_string(),
                 parent_session_id.clone(),
                 request.agent.clone(),
                 request.description.clone(),
+                Some(model.clone()),
+                effort.clone(),
             ) {
                 Ok(session) => session,
                 Err(error) => {
@@ -456,9 +577,13 @@ impl SubagentHost for SubagentManager {
 
         let child_abort = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(false));
         let child_tools = tools_for_depth(&parent.tools, child_depth, max_depth);
-        let settings = settings_for(&parent);
-        let (model, effort) = child_model_and_effort(&parent, &request, &settings);
+        let handle_description = request.description.clone();
+        let handle_agent = request.agent.clone();
+        let handle_model = model.clone();
+        let handle_effort = effort.clone();
+        let handle_started_at = std::time::Instant::now();
         let prompt = child_prompt(
             &parent,
             &request,
@@ -544,12 +669,14 @@ impl SubagentHost for SubagentManager {
         let child_for_task = child_id.clone();
         let description = request.description.clone();
         let cancelled_for_task = cancelled.clone();
+        let running_for_task = running.clone();
         let agent_session = child_session.clone();
         let parent_session_for_task = parent_session_id.clone();
         let join = tokio::spawn(async move {
             // The tool returned before this point. A queued child waits here
             // without blocking the parent.
             let _permit = limiter.acquire(concurrency).await;
+            running_for_task.store(true, Ordering::Relaxed);
             let outcome = if cancelled_for_task.load(Ordering::Relaxed) {
                 if let Ok(mut session) = agent_session.lock() {
                     let _ = session.append_run_end("aborted", 0);
@@ -574,7 +701,10 @@ impl SubagentHost for SubagentManager {
 
             let cancelled = cancelled_for_task.load(Ordering::Relaxed);
             let (state, body) = match &outcome {
-                None => ("cancelled", "Subagent was cancelled.".to_string()),
+                None => (
+                    SubagentState::Cancelled,
+                    "Subagent was cancelled.".to_string(),
+                ),
                 Some(outcome) => {
                     let body = outcome
                         .final_message
@@ -586,19 +716,21 @@ impl SubagentHost for SubagentManager {
                     } else {
                         body
                     };
-                    let state = match outcome.reason {
-                        RunEndReason::Aborted => "cancelled",
-                        RunEndReason::Error | RunEndReason::Truncated => "error",
-                        _ => "completed",
-                    };
-                    (state, body)
+                    // The overview and the background envelope share this
+                    // mapping: a run that hit its limit did not complete.
+                    (SubagentState::from_run_end(outcome.reason.as_str()), body)
                 }
+            };
+            let state_word = match state {
+                SubagentState::Completed => "completed",
+                SubagentState::Cancelled => "cancelled",
+                _ => "error",
             };
             let _ = parent_for_task.events.send(AgentEvent::Subagent {
                 session_id: child_for_task.clone(),
                 parent_session_id: parent_session_for_task.clone(),
                 description: description.clone(),
-                state: state.to_string(),
+                state: state_word.to_string(),
             });
             if cancelled {
                 // The parent aborted its whole tree. The child transcript
@@ -608,7 +740,7 @@ impl SubagentHost for SubagentManager {
             }
             let envelope = background_result(
                 &child_for_task,
-                if state == "completed" {
+                if state == SubagentState::Completed {
                     "completed"
                 } else {
                     "error"
@@ -639,6 +771,13 @@ impl SubagentHost for SubagentManager {
                 child_id.clone(),
                 ChildHandle {
                     parent_session_id,
+                    description: handle_description,
+                    agent: handle_agent,
+                    model: handle_model,
+                    effort: handle_effort,
+                    depth: child_depth,
+                    running,
+                    started_at: handle_started_at,
                     abort: child_abort,
                     cancelled,
                     join,

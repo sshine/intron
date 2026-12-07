@@ -32,6 +32,7 @@ use intron_core::session::Session;
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
 use intron_core::skill::SkillSet;
+use intron_core::subagent::{SubagentHost, SubagentInfo, SubagentState};
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::{ToolContext, ToolRegistry, ToolResult};
 use intron_provider::{MockProvider, OpenCodeProvider, ProviderRegistry};
@@ -72,7 +73,20 @@ impl Clone for Worker {
 }
 
 struct Inner {
-    session: Arc<Mutex<Session>>,
+    /// The session this process was started with. Background results always
+    /// route here, even while the TUI is attached to a child.
+    root_session: Arc<Mutex<Session>>,
+    root_session_id: String,
+    /// The session the user is looking at and prompting. It is the root
+    /// session until a switch; a switch is a real handoff of this handle, not
+    /// the tool-only runtime focus.
+    session: RwLock<Arc<Mutex<Session>>>,
+    /// The child view while attached. `None` at the root session.
+    attached: RwLock<Option<AttachedSession>>,
+    /// Envelopes that arrived for the root session while the TUI was attached
+    /// to a child. They are already appended to the root transcript; the queue
+    /// only tells a later return whether the root agent still needs a run.
+    pending_background: Mutex<Vec<String>>,
     session_index: Arc<Mutex<SessionIndex>>,
     runtime: RuntimeState,
     project_id: String,
@@ -100,6 +114,32 @@ struct Inner {
     /// The background child manager. It is installed after `Inner` exists
     /// because it holds a weak reference back to this struct.
     subagents: OnceLock<Arc<subagent::SubagentManager>>,
+}
+
+/// The child session the TUI is attached to, its link to the parent, and the
+/// model/effort it was created with. An older child header has no model or
+/// effort; those fields stay `None` and inherit the current selection.
+#[derive(Debug, Clone)]
+struct AttachedSession {
+    id: String,
+    parent_id: Option<String>,
+    agent: String,
+    description: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    depth: u32,
+}
+
+/// What the TUI needs to render a switched session's identity.
+#[derive(Debug, Clone)]
+pub struct SessionView {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub agent: String,
+    pub description: Option<String>,
+    pub depth: u32,
+    pub root_id: String,
+    pub attached: bool,
 }
 
 impl Worker {
@@ -214,9 +254,15 @@ impl Worker {
 
         tracing::info!("worker: broadcast");
         let (events, _) = broadcast::channel(512);
+        let root_session_id = session_id.clone();
+        let root_session = Arc::new(Mutex::new(session));
         let worker = Self {
             inner: Arc::new(Inner {
-                session: Arc::new(Mutex::new(session)),
+                root_session: root_session.clone(),
+                root_session_id,
+                session: RwLock::new(root_session),
+                attached: RwLock::new(None),
+                pending_background: Mutex::new(Vec::new()),
                 session_index,
                 runtime,
                 project_id,
@@ -303,20 +349,218 @@ impl Worker {
         self.inner.events.subscribe()
     }
 
+    /// The session the TUI is looking at. This is the root session until a
+    /// real switch, after which it is the attached child.
+    fn session_handle(&self) -> Arc<Mutex<Session>> {
+        match self.inner.session.read() {
+            Ok(session) => Arc::clone(&session),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
     pub fn session_id(&self) -> String {
-        self.inner
-            .session
+        self.session_handle()
             .lock()
             .map(|session| session.header.id.clone())
             .unwrap_or_default()
     }
 
+    /// The session this process was started with. Background results always
+    /// route here, even while a child view is attached.
+    pub fn root_session_id(&self) -> String {
+        self.inner.root_session_id.clone()
+    }
+
     pub fn session_file(&self) -> Option<PathBuf> {
-        self.inner
-            .session
+        self.session_handle()
             .lock()
             .ok()
             .and_then(|session| session.file().map(PathBuf::from))
+    }
+
+    /// The identity the TUI needs after a switch.
+    pub fn session_view(&self) -> SessionView {
+        let id = self.session_id();
+        let attached = self.inner.attached.read();
+        let attached = match attached {
+            Ok(attached) => attached.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        match attached {
+            Some(attached) if attached.id == id => SessionView {
+                id,
+                parent_id: attached.parent_id,
+                agent: attached.agent,
+                description: attached.description,
+                depth: attached.depth,
+                root_id: self.inner.root_session_id.clone(),
+                attached: true,
+            },
+            _ => SessionView {
+                id,
+                parent_id: None,
+                agent: self.root_agent(),
+                description: None,
+                depth: 0,
+                root_id: self.inner.root_session_id.clone(),
+                attached: false,
+            },
+        }
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.session_id() != self.inner.root_session_id
+    }
+
+    /// Open a child session and make it the session the TUI renders and
+    /// prompts. This is a real handoff of the `Worker`'s active session: the
+    /// root session stays open for background delivery. Refused while a run
+    /// is active, because two writers and two event streams must not overlap.
+    pub fn attach_session(&self, session_id: &str) -> Result<SessionView> {
+        if self.is_busy() {
+            return Err(Error::message(
+                "cannot switch sessions while a run is active; wait for it to finish",
+            ));
+        }
+        if self
+            .inner
+            .subagents
+            .get()
+            .is_some_and(|manager| manager.is_active(session_id))
+        {
+            return Err(Error::message(
+                "cannot switch to a subagent that is still running; interrupt it first",
+            ));
+        }
+        if session_id == self.inner.root_session_id {
+            let root = Arc::clone(&self.inner.root_session);
+            *self
+                .inner
+                .session
+                .write()
+                .map_err(|_| Error::message("session handle poisoned"))? = root;
+            *self
+                .inner
+                .attached
+                .write()
+                .map_err(|_| Error::message("attached session poisoned"))? = None;
+            self.after_session_switch(session_id)?;
+            return Ok(self.session_view());
+        }
+        let path = SessionIndex::path_for(session_id);
+        if !path.is_file() {
+            return Err(Error::message(format!(
+                "no such session file: {}",
+                path.display()
+            )));
+        }
+        let session = Session::open(&path)?;
+        let header = session.header.clone();
+        let attached = AttachedSession {
+            id: header.id.clone(),
+            parent_id: header.parent_id.clone(),
+            agent: header.agent.clone().unwrap_or_else(|| self.root_agent()),
+            description: header.description.clone(),
+            model: header.model.clone(),
+            effort: header.effort.clone(),
+            depth: self.depth_of_session(&header.id).max(1),
+        };
+        *self
+            .inner
+            .session
+            .write()
+            .map_err(|_| Error::message("session handle poisoned"))? =
+            Arc::new(Mutex::new(session));
+        *self
+            .inner
+            .attached
+            .write()
+            .map_err(|_| Error::message("attached session poisoned"))? = Some(attached);
+        self.after_session_switch(session_id)?;
+        Ok(self.session_view())
+    }
+
+    /// Keep the process-wide Scheme host and the tool focus pointed at the same
+    /// session the TUI now renders. This is bookkeeping for a real switch, not
+    /// a focus-only pretend switch.
+    fn after_session_switch(&self, session_id: &str) -> Result<()> {
+        if let Ok(mut current) = self.inner.scheme.host.session_id.write() {
+            *current = session_id.to_string();
+        }
+        let model = self.model();
+        if let Ok(mut current) = self.inner.scheme.host.model.write() {
+            *current = model;
+        }
+        self.inner.runtime.set_focus_session(session_id);
+        Ok(())
+    }
+
+    fn depth_of_session(&self, session_id: &str) -> u32 {
+        let Ok(index) = self.inner.session_index.lock() else {
+            return 1;
+        };
+        let mut depth = 0;
+        let mut current = index.get(session_id).cloned();
+        while let Some(info) = current {
+            let Some(parent_id) = info.parent_id else {
+                break;
+            };
+            depth += 1;
+            current = index.get(&parent_id).cloned();
+        }
+        depth
+    }
+
+    /// The effective model for the current view. An attached child uses the
+    /// model persisted in its header; an older child without one inherits the
+    /// current model.
+    fn attached_selection(&self) -> Option<(Option<String>, Option<String>)> {
+        let attached = self.inner.attached.read().ok()?;
+        attached
+            .as_ref()
+            .map(|attached| (attached.model.clone(), attached.effort.clone()))
+    }
+
+    fn root_agent(&self) -> String {
+        self.inner
+            .scheme
+            .host
+            .settings
+            .read()
+            .ok()
+            .map(|settings| settings.agent.clone())
+            .or_else(|| {
+                self.inner
+                    .settings
+                    .lock()
+                    .ok()
+                    .map(|settings| settings.agent.clone())
+            })
+            .unwrap_or_else(|| intron_core::settings::DEFAULT_AGENT.to_string())
+    }
+
+    /// The tool registry for the current view. An attached child at the depth
+    /// limit must not be able to spawn a nested child through an interactive
+    /// turn just because the root's registry still has the tool.
+    fn current_tools(&self) -> ToolRegistry {
+        let depth = self.session_view().depth;
+        let max_depth = self
+            .inner
+            .subagents
+            .get()
+            .map(|manager| SubagentHost::max_depth(manager.as_ref()))
+            .unwrap_or(1);
+        subagent::tools_for_depth(&self.inner.tools, depth, max_depth)
+    }
+
+    /// The number of background envelopes already appended to the root while
+    /// the user was looking at a child.
+    pub fn pending_background(&self) -> usize {
+        self.inner
+            .pending_background
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(0)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -332,13 +576,88 @@ impl Worker {
         }
     }
 
+    /// The live children of this worker, queued first-class. The overview
+    /// merges this with terminal events and the session index; a finished
+    /// child is removed from the manager before its event is sent.
+    pub fn subagent_snapshot(&self) -> Vec<SubagentInfo> {
+        self.inner
+            .subagents
+            .get()
+            .map(|manager| manager.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// The direct children of `parent_id` from the worker's locked index. This
+    /// is not a fresh `SessionIndex::load()`: the UI must not show a stale file
+    /// while a child is being created.
+    pub fn session_children(
+        &self,
+        parent_id: &str,
+    ) -> Vec<intron_core::session_index::SessionInfo> {
+        self.inner
+            .session_index
+            .lock()
+            .map(|index| index.children(parent_id).into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Every descendant of `root_id` from the locked index, with its depth.
+    /// Used for historical rows of nested children when the manager no longer
+    /// holds them.
+    pub fn session_descendants(
+        &self,
+        root_id: &str,
+    ) -> Vec<(u32, intron_core::session_index::SessionInfo)> {
+        self.inner
+            .session_index
+            .lock()
+            .map(|index| {
+                index
+                    .descendants(root_id)
+                    .into_iter()
+                    .map(|(depth, info)| (depth, info.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Cancel a child and its own subtree. Returns whether any live handle was
+    /// found; a terminal child is an audit record, not a cancellable run.
+    pub fn cancel_subagent(&self, session_id: &str) -> bool {
+        self.inner
+            .subagents
+            .get()
+            .map(|manager| manager.cancel_subtree(session_id) > 0)
+            .unwrap_or(false)
+    }
+
+    /// The terminal state of a session from its last `run_end` entry. Only
+    /// call this for an inactive row: a live child's state comes from the
+    /// manager snapshot, and opening its file while it writes is unnecessary.
+    pub fn session_status(&self, session_id: &str) -> SubagentState {
+        let path = SessionIndex::path_for(session_id);
+        match Session::open(&path) {
+            Ok(session) => session
+                .entries()
+                .iter()
+                .rev()
+                .find(|entry| entry.kind == "run_end")
+                .map(|entry| {
+                    SubagentState::from_run_end(entry.stop_reason.as_deref().unwrap_or_default())
+                })
+                .unwrap_or(SubagentState::Unknown),
+            Err(_) => SubagentState::Unknown,
+        }
+    }
+
     /// The context a tool invocation gets: the focused project root, never the
     /// process cwd. A `!` line runs through the same `bash` tool, so a shell
     /// command from the composer and a shell command from the model agree.
     fn tool_context(&self) -> ToolContext {
+        let session_id = self.session_id();
         ToolContext {
             cwd: self.inner.cwd.clone(),
-            session_id: self.session_id(),
+            session_id: session_id.clone(),
             project_id: self.inner.project_id.clone(),
             abort: self.inner.abort.clone(),
             reads: self.inner.reads.clone(),
@@ -348,8 +667,8 @@ impl Worker {
                 .subagents
                 .get()
                 .map(|manager| manager.clone() as Arc<dyn intron_core::subagent::SubagentHost>),
-            subagent_depth: 0,
-            agent_id: self.session_id(),
+            subagent_depth: self.session_view().depth,
+            agent_id: session_id,
         }
     }
 
@@ -415,6 +734,13 @@ impl Worker {
     /// busy run finishes before it drains that queue, [`drain_steering`] starts
     /// the run the envelope needs instead of losing it.
     pub async fn deliver_background(&self, text: String) -> Result<PromptResult> {
+        // While the TUI is looking at a child, the root agent must not stream
+        // into the attached transcript. Append the envelope to the root (the
+        // audit record) and let the return to the root answer it.
+        if self.is_attached() {
+            self.append_to_root(text)?;
+            return Ok(PromptResult::Queued);
+        }
         if self
             .inner
             .busy
@@ -433,6 +759,60 @@ impl Worker {
         self.inner.busy.store(false, Ordering::Relaxed);
         self.drain_steering().await;
         outcome.map(|outcome| PromptResult::Ran(Box::new(outcome)))
+    }
+
+    /// Append a background envelope to the root session exactly once and queue
+    /// it for the next root run. Used only while a child view is attached.
+    fn append_to_root(&self, text: String) -> Result<()> {
+        {
+            let mut root = self
+                .inner
+                .root_session
+                .lock()
+                .map_err(|_| Error::message("root session poisoned"))?;
+            root.append_message(Message::user(text.clone()))?;
+        }
+        if let Ok(mut index) = self.inner.session_index.lock() {
+            index.touch(&self.inner.root_session_id, None);
+            let _ = index.save();
+        }
+        if let Ok(mut pending) = self.inner.pending_background.lock() {
+            pending.push(text);
+        }
+        Ok(())
+    }
+
+    /// After returning to the root, answer any background envelopes that
+    /// arrived while a child was open. They are already in the root transcript,
+    /// so this is a run with no new user message.
+    pub async fn resume_root_background(&self) -> Result<bool> {
+        if self.is_attached() {
+            return Ok(false);
+        }
+        let pending = match self.inner.pending_background.lock() {
+            Ok(mut pending) if !pending.is_empty() => std::mem::take(&mut *pending),
+            _ => return Ok(false),
+        };
+        if self
+            .inner
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if let Ok(mut queue) = self.inner.pending_background.lock() {
+                let mut restored = pending;
+                restored.append(&mut *queue);
+                *queue = restored;
+            }
+            return Ok(false);
+        }
+        self.inner.abort.store(false, Ordering::Relaxed);
+        self.inner.scheme.begin_turn();
+        let outcome = self.run(None, None).await;
+        self.inner.scheme.end_turn().await;
+        self.inner.busy.store(false, Ordering::Relaxed);
+        self.drain_steering().await;
+        outcome.map(|_| true)
     }
 
     async fn run_user(&self, user: Message, title: Option<String>) -> Result<PromptResult> {
@@ -484,8 +864,9 @@ impl Worker {
             }
             self.inner.abort.store(false, Ordering::Relaxed);
             self.inner.scheme.begin_turn();
+            let session = self.session_handle();
             for message in &messages {
-                if let Ok(mut session) = self.inner.session.lock() {
+                if let Ok(mut session) = session.lock() {
                     let _ = session.append_message(message.clone());
                 }
             }
@@ -504,11 +885,10 @@ impl Worker {
 
     async fn run(&self, user: Option<Message>, title: Option<&str>) -> Result<RunOutcome> {
         tracing::info!("worker: run start");
+        let session_handle = self.session_handle();
         if let Some(user) = user {
             {
-                let mut session = self
-                    .inner
-                    .session
+                let mut session = session_handle
                     .lock()
                     .map_err(|_| Error::message("session poisoned"))?;
                 session.append_message(user)?;
@@ -523,9 +903,7 @@ impl Worker {
                 let _ = index.save();
             }
         }
-        let messages = self
-            .inner
-            .session
+        let messages = session_handle
             .lock()
             .map_err(|_| Error::message("session poisoned"))?
             .context_messages();
@@ -551,7 +929,7 @@ impl Worker {
             }
         });
 
-        let session = self.inner.session.clone();
+        let session = session_handle.clone();
         let session_index = self.inner.session_index.clone();
         let id = self.session_id();
         let on_message: Arc<dyn Fn(&Message) + Send + Sync> = Arc::new(move |message: &Message| {
@@ -562,7 +940,7 @@ impl Worker {
                 index.touch(&id, None);
             }
         });
-        let session = self.inner.session.clone();
+        let session = session_handle.clone();
         let on_run_end: Arc<dyn Fn(RunEndReason, u32) + Send + Sync> =
             Arc::new(move |reason: RunEndReason, turns: u32| {
                 if let Ok(mut session) = session.lock() {
@@ -578,7 +956,7 @@ impl Worker {
             .clone();
         let mut agent = Agent {
             provider,
-            tools: self.inner.tools.clone(),
+            tools: self.current_tools(),
             hooks,
             settings,
             session_id: self.session_id(),
@@ -602,6 +980,38 @@ impl Worker {
     }
 
     fn build_prompt(&self) -> PromptSections {
+        let mut prompt = self.build_root_prompt();
+        let view = self.session_view();
+        if view.attached {
+            // The root project section names the boot session. An attached
+            // child must identify itself and its parent instead, or the model
+            // will think it is still the root conversation.
+            prompt.set(
+                "project_context",
+                80,
+                format!(
+                    "root: {}\nsession: {}\nparent: {}\nsubagent label: {}",
+                    self.inner.cwd.display(),
+                    view.id,
+                    view.parent_id.as_deref().unwrap_or("—"),
+                    view.description.as_deref().unwrap_or("—")
+                ),
+            );
+            prompt.set(
+                "subagent",
+                85,
+                format!(
+                    "You are continuing subagent session {}. Its transcript already carries the task and earlier answers. Work with the tools available and return one concise final answer for your parent.",
+                    view.id
+                ),
+            );
+        }
+        prompt
+    }
+
+    /// The prompt a child or a nested delivery uses: the root sections and the
+    /// live Scheme sections, never the attached child's override.
+    pub(crate) fn build_root_prompt(&self) -> PromptSections {
         let mut prompt = self.inner.prompt.clone();
         if let Ok(sections) = self.inner.scheme.host.prompt_sections.read() {
             for section in sections.iter() {
@@ -612,6 +1022,9 @@ impl Worker {
     }
 
     pub fn model(&self) -> String {
+        if let Some((Some(model), _)) = self.attached_selection() {
+            return model;
+        }
         self.inner
             .settings
             .lock()
@@ -627,6 +1040,18 @@ impl Worker {
             .unwrap_or_else(|_| "unknown".to_string())
     }
 
+    /// A child view uses the model and effort persisted in its header. Changing
+    /// the root selection while attached would either leak into the child or be
+    /// silently undone on return, so require a return first.
+    fn refuse_selection_change(&self) -> Result<()> {
+        if self.is_attached() {
+            return Err(Error::message(
+                "switch back to the parent session before changing the model, effort or agent",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn selection(&self) -> Result<ModelSelection> {
         let settings = self
             .inner
@@ -639,6 +1064,7 @@ impl Worker {
     /// Set a bare model or a `provider/model` reference. A provider prefix
     /// switches the provider; a bare model keeps the current one.
     pub fn select_model(&self, value: &str) -> Result<ModelSelection> {
+        self.refuse_selection_change()?;
         let current = self.selection()?;
         let mut selection =
             ModelSelection::resolve(None, Some(value), &current.provider, &current.model)?;
@@ -650,6 +1076,7 @@ impl Worker {
     /// Switch provider, optionally with a `provider/model` reference, and use
     /// that provider's default model when no model is given.
     pub fn select_provider(&self, value: &str) -> Result<ModelSelection> {
+        self.refuse_selection_change()?;
         let current = self.selection()?;
         let mut selection =
             ModelSelection::resolve(Some(value), None, &current.provider, &current.model)?;
@@ -772,28 +1199,19 @@ impl Worker {
 
     /// The effort the status row and the next request should use.
     pub fn effort(&self) -> Option<String> {
+        if let Some((Some(_), effort)) = self.attached_selection() {
+            return effort;
+        }
         self.resolve_effort(&self.model())
     }
 
-    /// The active agent label. This is display state for now: agent profiles
-    /// arrive with the subagent work, which can replace this with a session's
-    /// own agent id.
+    /// The active agent label: the attached child's own agent, otherwise the
+    /// configured root agent.
     pub fn agent(&self) -> String {
-        self.inner
-            .scheme
-            .host
-            .settings
-            .read()
-            .ok()
-            .map(|settings| settings.agent.clone())
-            .or_else(|| {
-                self.inner
-                    .settings
-                    .lock()
-                    .ok()
-                    .map(|settings| settings.agent.clone())
-            })
-            .unwrap_or_else(|| intron_core::settings::DEFAULT_AGENT.to_string())
+        if self.is_attached() {
+            return self.session_view().agent;
+        }
+        self.root_agent()
     }
 
     /// The agent catalog, defaults first and configured extras after them.
@@ -819,6 +1237,7 @@ impl Worker {
     /// the display-only seam the subagent work will extend; an unknown name is
     /// rejected so a typo cannot silently stick.
     pub fn select_agent(&self, name: &str) -> Result<String> {
+        self.refuse_selection_change()?;
         let selected = {
             let mut settings = self
                 .inner
@@ -873,6 +1292,7 @@ impl Worker {
     /// model's advertised list; when metadata is unavailable, the conservative
     /// fallback list keeps a typo from being persisted.
     pub fn select_effort(&self, level: &str) -> Result<ModelSelection> {
+        self.refuse_selection_change()?;
         let level = level.trim();
         if level.is_empty() {
             return Err(Error::message("effort needs a level, e.g. /effort high"));
@@ -979,19 +1399,27 @@ impl Worker {
     }
 
     pub fn messages(&self) -> Vec<Message> {
-        self.inner
-            .session
+        self.session_handle()
             .lock()
             .map(|session| session.context_messages())
             .unwrap_or_default()
     }
 
     pub fn entries_json(&self) -> Value {
-        self.inner
-            .session
+        self.session_handle()
             .lock()
             .map(|session| serde_json::to_value(session.path_entries()).unwrap_or(Value::Null))
             .unwrap_or(Value::Null)
+    }
+
+    /// The current session's branch in order, for a UI replay after a real
+    /// session switch. The UI must not reopen the file: the worker owns the
+    /// single writer for this session.
+    pub fn session_entries(&self) -> Vec<intron_core::session::Entry> {
+        self.session_handle()
+            .lock()
+            .map(|session| session.path_entries())
+            .unwrap_or_default()
     }
 
     pub fn state_json(&self) -> Value {
@@ -1008,6 +1436,10 @@ impl Worker {
             "provider": self.provider_name(),
             "busy": self.is_busy(),
             "sessionId": self.session_id(),
+            "sessionParentId": self.session_view().parent_id,
+            "rootSessionId": self.inner.root_session_id,
+            "attached": self.is_attached(),
+            "pendingBackground": self.pending_background(),
             "sessionFile": self.session_file().map(|path| path.display().to_string()),
             "cwd": self.inner.cwd.display().to_string(),
             "projectId": self.inner.project_id,
@@ -1176,7 +1608,8 @@ fn default_mock() -> MockProvider {
 
 impl Worker {
     fn record_recap(&self) {
-        let Ok(mut session) = self.inner.session.lock() else {
+        let session = self.session_handle();
+        let Ok(mut session) = session.lock() else {
             return;
         };
         let path = session.path_entries();
@@ -1195,7 +1628,8 @@ impl Worker {
 
     /// The one-sentence recap for the current session, written or computed.
     pub fn recap_text(&self) -> String {
-        let Ok(session) = self.inner.session.lock() else {
+        let session = self.session_handle();
+        let Ok(session) = session.lock() else {
             return "session unavailable".to_string();
         };
         if let Some(recap) = session.last_recap()
