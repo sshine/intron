@@ -601,12 +601,13 @@ impl SubagentPanel {
         let height = area.height as usize;
         let start = window_start(selected, visible.len(), height);
         let now = Instant::now();
+        let layout = ColumnLayout::for_rows(&visible, area.width as usize, now);
         for (offset, row) in visible.iter().skip(start).take(height).enumerate() {
             let selected = self
                 .selected
                 .as_deref()
                 .is_some_and(|id| id == row.session_id);
-            let line = row_line(row, area.width as usize, selected, now, theme);
+            let line = row_line_with_layout(row, &layout, selected, now, theme);
             Paragraph::new(line)
                 .style(Style::default().bg(theme.element_bg))
                 .render(
@@ -767,9 +768,157 @@ pub(crate) fn clamp_panel_height(desired: u16, screen_height: u16, other_fixed: 
     desired.min(available).max(PANEL_CHROME.min(desired))
 }
 
+/// Fixed widths for one tabular row. Columns are dropped in the documented
+/// order when the table cannot fit; the remaining values always start at the
+/// same cell so the list reads as columns rather than a dot-separated line.
+#[derive(Debug, Clone)]
+struct ColumnLayout {
+    lead: usize,
+    description: usize,
+    agent: Option<usize>,
+    model: Option<usize>,
+    effort: Option<usize>,
+    elapsed: Option<usize>,
+    status: Option<usize>,
+    separator: usize,
+}
+
+impl ColumnLayout {
+    fn for_rows(rows: &[&SubagentRow], width: usize, now: Instant) -> Self {
+        let indent = rows
+            .iter()
+            .map(|row| {
+                usize::try_from(row.depth.saturating_sub(1))
+                    .unwrap_or(3)
+                    .min(3)
+                    * 2
+            })
+            .max()
+            .unwrap_or(0);
+        let lead = (2 + indent + 2).min(width);
+        let agent = rows
+            .iter()
+            .map(|row| agent_text(row).width())
+            .max()
+            .unwrap_or(1);
+        let model = rows
+            .iter()
+            .map(|row| model_text(row).width())
+            .max()
+            .unwrap_or(1);
+        let effort = rows
+            .iter()
+            .map(|row| effort_text(row).width())
+            .max()
+            .unwrap_or(1);
+        let elapsed = rows
+            .iter()
+            .map(|row| elapsed_text(row, now).width())
+            .max()
+            .unwrap_or(1);
+        let status = rows
+            .iter()
+            .map(|row| row.state.label().width())
+            .max()
+            .unwrap_or(1);
+        let mut layout = Self {
+            lead,
+            description: 1,
+            agent: Some(agent),
+            model: Some(model),
+            effort: Some(effort),
+            elapsed: Some(elapsed),
+            status: Some(status),
+            separator: 2,
+        };
+        loop {
+            let other = layout.other_width();
+            if lead + MIN_DESCRIPTION_WIDTH + other <= width {
+                break;
+            }
+            if layout.effort.is_some() {
+                layout.effort = None;
+            } else if layout.model.is_some() {
+                layout.model = None;
+            } else if layout.agent.is_some() {
+                layout.agent = None;
+            } else if layout.status.is_some() {
+                layout.status = None;
+            } else if layout.elapsed.is_some() {
+                layout.elapsed = None;
+            } else {
+                break;
+            }
+        }
+        layout.description = width.saturating_sub(lead + layout.other_width()).max(1);
+        layout
+    }
+
+    fn other_width(&self) -> usize {
+        let widths = [
+            self.agent,
+            self.model,
+            self.effort,
+            self.elapsed,
+            self.status,
+        ];
+        let count = widths.iter().filter(|width| width.is_some()).count();
+        widths.iter().flatten().sum::<usize>() + count * self.separator
+    }
+}
+
+fn description_text(row: &SubagentRow) -> String {
+    if row.description.is_empty() {
+        "—".to_string()
+    } else {
+        row.description.clone()
+    }
+}
+
+fn agent_text(row: &SubagentRow) -> String {
+    if row.agent.is_empty() {
+        "—".to_string()
+    } else {
+        row.agent.clone()
+    }
+}
+
+fn model_text(row: &SubagentRow) -> String {
+    row.model.clone().unwrap_or_else(|| "—".to_string())
+}
+
+fn effort_text(row: &SubagentRow) -> String {
+    row.effort.clone().unwrap_or_else(|| "—".to_string())
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let text = truncate_width(text, width);
+    let padding = width.saturating_sub(text.width());
+    format!("{text}{}", " ".repeat(padding))
+}
+
+fn pad_left(text: &str, width: usize) -> String {
+    let text = truncate_width(text, width);
+    let padding = width.saturating_sub(text.width());
+    format!("{}{text}", " ".repeat(padding))
+}
+
+/// A single-row layout for rendering tests.
+#[cfg(test)]
 fn row_line(
     row: &SubagentRow,
     width: usize,
+    selected: bool,
+    now: Instant,
+    theme: Theme,
+) -> Line<'static> {
+    let layout = ColumnLayout::for_rows(&[row], width, now);
+    row_line_with_layout(row, &layout, selected, now, theme)
+}
+
+fn row_line_with_layout(
+    row: &SubagentRow,
+    layout: &ColumnLayout,
     selected: bool,
     now: Instant,
     theme: Theme,
@@ -780,47 +929,10 @@ fn row_line(
             .unwrap_or(3)
             .min(3),
     );
-    let fixed = 2 + indent.width() + 2;
+    let lead_padding = layout.lead.saturating_sub(2 + indent.width() + 2);
+    let description = pad_right(&description_text(row), layout.description);
     let elapsed = elapsed_text(row, now);
-    let mut status = row.state.label().to_string();
-    let mut columns = vec![
-        if row.agent.is_empty() {
-            "—".to_string()
-        } else {
-            row.agent.clone()
-        },
-        row.model.clone().unwrap_or_else(|| "—".to_string()),
-        row.effort.clone().unwrap_or_else(|| "—".to_string()),
-    ];
-    // The documented shrink order: effort, model, agent, then the status
-    // word. The glyph, description and elapsed time stay longest.
-    while column_width(&columns) + fixed + MIN_DESCRIPTION_WIDTH + suffix_width(&elapsed, &status)
-        > width
-    {
-        if columns.pop().is_none() {
-            break;
-        }
-    }
-    if column_width(&columns) + fixed + MIN_DESCRIPTION_WIDTH + suffix_width(&elapsed, &status)
-        > width
-    {
-        status.clear();
-    }
-    if width < 20 {
-        columns.clear();
-        status.clear();
-    }
-    let used = fixed
-        + column_width(&columns)
-        + if columns.is_empty() { 0 } else { 3 }
-        + suffix_width(&elapsed, &status);
-    let description_width = width.saturating_sub(used).max(3);
-    let description = if row.description.is_empty() {
-        "—".to_string()
-    } else {
-        row.description.clone()
-    };
-    let description = truncate_width(&description, description_width);
+    let status = row.state.label();
 
     let mut spans = Vec::new();
     spans.push(Span::styled(
@@ -834,48 +946,50 @@ fn row_line(
         format!("{glyph} "),
         Style::default().fg(glyph_color),
     ));
+    if lead_padding > 0 {
+        spans.push(Span::raw(" ".repeat(lead_padding)));
+    }
     let mut description_style = Style::default().fg(theme.text);
     if selected {
         description_style = description_style.add_modifier(Modifier::BOLD);
     }
     spans.push(Span::styled(description, description_style));
-    if !columns.is_empty() {
+    if let Some(width) = layout.agent {
+        spans.push(Span::raw(" ".repeat(layout.separator)));
         spans.push(Span::styled(
-            format!("  {}", columns.join(" · ")),
+            pad_right(&agent_text(row), width),
             Style::default().fg(theme.text_muted),
         ));
     }
-    if !elapsed.is_empty() {
+    if let Some(width) = layout.model {
+        spans.push(Span::raw(" ".repeat(layout.separator)));
         spans.push(Span::styled(
-            format!("  {elapsed}"),
+            pad_right(&model_text(row), width),
             Style::default().fg(theme.text_muted),
         ));
     }
-    if !status.is_empty() {
+    if let Some(width) = layout.effort {
+        spans.push(Span::raw(" ".repeat(layout.separator)));
         spans.push(Span::styled(
-            format!("  {status}"),
+            pad_right(&effort_text(row), width),
+            Style::default().fg(theme.text_muted),
+        ));
+    }
+    if let Some(width) = layout.elapsed {
+        spans.push(Span::raw(" ".repeat(layout.separator)));
+        spans.push(Span::styled(
+            pad_left(&elapsed, width),
+            Style::default().fg(theme.text_muted),
+        ));
+    }
+    if let Some(width) = layout.status {
+        spans.push(Span::raw(" ".repeat(layout.separator)));
+        spans.push(Span::styled(
+            pad_right(status, width),
             Style::default().fg(glyph_color),
         ));
     }
     Line::from(spans)
-}
-
-fn suffix_width(elapsed: &str, status: &str) -> usize {
-    let mut width = 0;
-    if !elapsed.is_empty() {
-        width += 2 + elapsed.width();
-    }
-    if !status.is_empty() {
-        width += 2 + status.width();
-    }
-    width
-}
-
-fn column_width(columns: &[String]) -> usize {
-    if columns.is_empty() {
-        return 0;
-    }
-    columns.iter().map(|column| column.width()).sum::<usize>() + 3 * (columns.len() - 1)
 }
 
 fn elapsed_text(row: &SubagentRow, now: Instant) -> String {
@@ -1159,6 +1273,59 @@ mod tests {
     }
 
     #[test]
+    fn columns_line_up_across_rows() {
+        let first = SubagentRow {
+            session_id: "a".to_string(),
+            parent_session_id: "root".to_string(),
+            description: "short".to_string(),
+            agent: "general".to_string(),
+            model: Some("mock/a".to_string()),
+            effort: Some("high".to_string()),
+            depth: 1,
+            state: SubagentState::Running,
+            started_at: None,
+            elapsed: Some(Duration::from_secs(7)),
+            created_at: None,
+            terminal: false,
+        };
+        let second = SubagentRow {
+            session_id: "b".to_string(),
+            parent_session_id: "root".to_string(),
+            description: "a much longer description".to_string(),
+            agent: "general".to_string(),
+            model: Some("mock/scripted".to_string()),
+            effort: Some("max".to_string()),
+            depth: 1,
+            state: SubagentState::Completed,
+            started_at: None,
+            elapsed: Some(Duration::from_secs(84)),
+            created_at: None,
+            terminal: true,
+        };
+        let now = Instant::now();
+        let rows = [&first, &second];
+        let layout = ColumnLayout::for_rows(&rows, 120, now);
+        let text = |row: &SubagentRow| {
+            row_line_with_layout(row, &layout, false, now, Theme::default())
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        let a = text(&first);
+        let b = text(&second);
+        assert_eq!(a.find("short"), b.find("a much"), "{a}\n{b}");
+        for (left, right) in [
+            ("general", "general"),
+            ("mock/", "mock/"),
+            ("high", "max"),
+            ("running", "done"),
+        ] {
+            assert_eq!(a.find(left), b.find(right), "columns must align:\n{a}\n{b}");
+        }
+    }
+
+    #[test]
     fn the_rows_drop_columns_in_the_documented_order() {
         let row = SubagentRow {
             session_id: "s".to_string(),
@@ -1175,7 +1342,17 @@ mod tests {
             terminal: false,
         };
         let wide = row_text(&row, 120);
-        assert!(wide.contains("general · mock/scripted · high"), "{wide}");
+        assert!(wide.contains("general"), "{wide}");
+        assert!(wide.contains("mock/scripted"), "{wide}");
+        assert!(wide.contains("high"), "{wide}");
+        assert!(
+            !wide.contains('·'),
+            "the table no longer uses dot separators: {wide}"
+        );
+        let agent = wide.find("general").expect("agent column");
+        let model = wide.find("mock/scripted").expect("model column");
+        let effort = wide.find("high").expect("effort column");
+        assert!(agent < model && model < effort, "{wide}");
         let medium = row_text(&row, 60);
         assert!(medium.width() <= 60, "{medium:?}");
         assert!(!medium.contains("high"), "{medium}");
