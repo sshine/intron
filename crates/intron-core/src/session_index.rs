@@ -157,11 +157,7 @@ impl SessionIndex {
             .iter()
             .filter(|info| info.parent_id.as_deref() == Some(parent_id))
             .collect();
-        children.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        children.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         children
     }
 
