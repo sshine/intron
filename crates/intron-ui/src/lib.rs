@@ -11,6 +11,7 @@ mod markdown;
 mod scroll;
 mod shell_block;
 mod statusline;
+mod subagent_panel;
 mod syntax;
 mod theme;
 mod transcript;
@@ -46,6 +47,7 @@ use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
 use intron_core::session::History;
+use intron_core::subagent::SubagentState;
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_scheme::registry::StatusSegment;
@@ -70,6 +72,7 @@ use statusline::{
     STATUS_SEPARATOR, StatusItem, StatusRegion, StatusSide, below_status, builtin_below_items,
     builtin_composer_items, centered_x, fit_composer_statusline, merge_status_items, spinner_width,
 };
+use subagent_panel::{SubagentPanel, clamp_panel_height};
 use transcript::{
     CellPos, Selection, SelectionMask, SelectionState, Transcript, TranscriptSnapshot,
 };
@@ -153,6 +156,9 @@ pub struct App {
     /// The display-only agent catalog and its active label. A later subagent
     /// session can replace this with the session's own agent id.
     agent: AgentCatalog,
+    /// The agent label the statusline shows. It can be a child's own agent
+    /// (`general`), which is not necessarily in the root picker's catalog.
+    active_agent: String,
     session_id: String,
     cwd: String,
     context_tokens: u64,
@@ -263,6 +269,8 @@ pub struct App {
     flash: Option<(String, Instant)>,
     /// The last lifecycle state noted per background child.
     subagent_notes: SubagentNotes,
+    /// The overview list, filter, preview and selection.
+    subagent_panel: SubagentPanel,
 }
 
 impl App {
@@ -290,6 +298,7 @@ impl App {
         let model = worker.model();
         let effort = worker.effort();
         let agent = AgentCatalog::new(worker.agents(), Some(&worker.agent()));
+        let active_agent = worker.agent();
         let state = worker.state_json();
         let cwd = state
             .get("cwd")
@@ -326,6 +335,7 @@ impl App {
             model,
             effort,
             agent,
+            active_agent,
             session_id,
             cwd,
             context_tokens: 0,
@@ -386,6 +396,7 @@ impl App {
             last_click: None,
             flash: None,
             subagent_notes: SubagentNotes::default(),
+            subagent_panel: SubagentPanel::default(),
         };
         // A resumed session replays its messages and persisted notes in path
         // order before the first frame. `history_seen` absorbs a live event for
@@ -594,6 +605,13 @@ impl App {
                     if self.busy || self.flash.is_some() {
                         changed = true;
                     }
+                    // An open overview shows queued -> running transitions and
+                    // a ticking elapsed column. The manager snapshot is a lock
+                    // over a handful of handles, not a file read.
+                    if self.subagent_panel.is_open() {
+                        self.refresh_subagent_rows(false);
+                        changed = true;
+                    }
                     if self
                         .flash
                         .as_ref()
@@ -785,9 +803,112 @@ impl App {
             // the display-only statusline without restarting the TUI.
             self.agent
                 .refresh(self.worker.agents(), Some(&self.worker.agent()));
+            if !self.worker.is_attached() {
+                self.active_agent = self.worker.agent();
+            }
             changed = true;
         }
         changed
+    }
+
+    /// Remove everything that floats above the composer. A session switch and
+    /// opening the overview both own the keyboard, so no picker may stay open
+    /// underneath them.
+    fn close_overlays(&mut self) {
+        self.command_popup.popup_mut().close();
+        self.model_picker = None;
+        self.effort_picker = None;
+        self.agent_picker = None;
+        self.argument_completion = None;
+    }
+
+    /// Open the overview at the visual end of the composer and close every
+    /// overlay that could otherwise steal the first key.
+    fn open_subagent_panel(&mut self) {
+        self.close_overlays();
+        self.selection.cancel();
+        self.leave_shell_mode();
+        self.subagent_panel.open();
+        self.refresh_subagent_rows(true);
+    }
+
+    /// The overview shows direct children of the session on screen. Nested
+    /// descendants appear after switching into a child, where they become that
+    /// child's direct children.
+    fn refresh_subagent_rows(&mut self, with_history: bool) {
+        let current = self.worker.session_id();
+        let live: Vec<_> = self
+            .worker
+            .subagent_snapshot()
+            .into_iter()
+            .filter(|row| row.parent_session_id == current)
+            .collect();
+        self.subagent_panel.refresh_live(&live);
+        if !with_history {
+            return;
+        }
+        let live_ids: std::collections::HashSet<String> =
+            live.iter().map(|row| row.session_id.clone()).collect();
+        let history = self
+            .worker
+            .session_children(&current)
+            .into_iter()
+            .filter(|info| !live_ids.contains(&info.id))
+            .map(|info| {
+                let status = self.worker.session_status(&info.id);
+                (1u32, info, status)
+            })
+            .collect();
+        self.subagent_panel
+            .merge_history(history, &live_ids, Instant::now());
+    }
+
+    fn interrupt_selected_subagent(&mut self) {
+        let Some(row) = self.subagent_panel.selected_row().cloned() else {
+            return;
+        };
+        if !row.state.is_active() {
+            self.note("subagent is no longer running");
+            return;
+        }
+        if self.worker.cancel_subagent(&row.session_id) {
+            self.note(format!("interrupting subagent: {}", row.description));
+        } else {
+            self.note("the subagent already finished");
+            self.refresh_subagent_rows(true);
+        }
+    }
+
+    /// The panel owns the keyboard while it is open. Ctrl chords must be routed
+    /// here before `handle_overlay_key`, which rejects them.
+    fn handle_subagent_panel_key(&mut self, key: KeyEvent) -> bool {
+        let preview = self.subagent_panel.is_preview();
+        match panel_key(key, preview) {
+            PanelKey::Close => self.subagent_panel.close(),
+            PanelKey::ClosePreview => self.subagent_panel.close_preview(),
+            PanelKey::Next if preview => self.subagent_panel.preview_scroll_down(),
+            PanelKey::Next => self.subagent_panel.select_next(),
+            PanelKey::Previous if preview => self.subagent_panel.preview_scroll_up(),
+            PanelKey::Previous => self.subagent_panel.select_previous(),
+            PanelKey::PageDown if preview => self.subagent_panel.preview_page_down(),
+            PanelKey::PageDown => self.subagent_panel.select_page(1),
+            PanelKey::PageUp if preview => self.subagent_panel.preview_page_up(),
+            PanelKey::PageUp => self.subagent_panel.select_page(-1),
+            PanelKey::Open => {
+                if let Some(row) = self.subagent_panel.selected_row().cloned() {
+                    self.subagent_panel.open_preview(&row, self.theme);
+                }
+            }
+            PanelKey::Cancel => self.interrupt_selected_subagent(),
+            PanelKey::Filter => self.subagent_panel.toggle_filter(),
+            PanelKey::Retry => {
+                if let Some(error) = self.subagent_panel.retry_preview(self.theme) {
+                    self.note(error.message());
+                }
+            }
+            PanelKey::Ignore => {}
+        }
+        true
     }
 
     fn draw(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
@@ -815,12 +936,28 @@ impl App {
             let pane_height = self.pane_height();
             let footer_height = self.slot_height(&self.footer_lines);
             let composer_height = self.slot_height(&self.composer_lines);
-            let panel_height = composer_panel_height(input_height);
+            let subagent_open = self.subagent_panel.is_open();
+            let desired_panel = if subagent_open {
+                self.subagent_panel.desired_height(area.width)
+            } else {
+                composer_panel_height(input_height)
+            };
+            // The panel, panes, below status and plugin slots are fixed; the
+            // transcript keeps at least three rows. The overview pushes the
+            // transcript up instead of covering it.
+            let other_fixed = pane_height
+                .saturating_add(1)
+                .saturating_add(footer_height)
+                .saturating_add(composer_height);
+            let panel_height = if subagent_open {
+                clamp_panel_height(desired_panel, area.height, other_fixed)
+            } else {
+                desired_panel
+            };
             let chunks = Layout::vertical([
                 Constraint::Min(3),
                 Constraint::Length(pane_height),
-                // The composer panel: a half-step top edge, the editable text,
-                // the agent/model statusline, and a half-step bottom edge.
+                // The composer panel, or the subagent overview in its place.
                 Constraint::Length(panel_height),
                 // Everything else the old status rows carried lives below the
                 // composer, led by the spinner.
@@ -849,7 +986,9 @@ impl App {
                 ..panel_area
             };
             let below_status_area = chunks[3];
-            self.input_area = input_area;
+            if !subagent_open {
+                self.input_area = input_area;
+            }
 
             if self.theme.bg != Color::Reset {
                 frame.render_widget(
@@ -874,11 +1013,16 @@ impl App {
             if pane_height > 0 {
                 self.render_panes(chunks[1], frame.buffer_mut());
             }
-            self.render_composer_edge(panel_area, Edge::Top, frame.buffer_mut());
-            (&self.input).render(input_area, frame.buffer_mut());
-            self.render_composer_gap(composer_gap_area, frame.buffer_mut());
-            self.render_composer_status(composer_status_area, frame.buffer_mut());
-            self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
+            if subagent_open {
+                self.subagent_panel
+                    .render(panel_area, frame.buffer_mut(), self.theme);
+            } else {
+                self.render_composer_edge(panel_area, Edge::Top, frame.buffer_mut());
+                (&self.input).render(input_area, frame.buffer_mut());
+                self.render_composer_gap(composer_gap_area, frame.buffer_mut());
+                self.render_composer_status(composer_status_area, frame.buffer_mut());
+                self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
+            }
             self.render_below_status(below_status_area, frame.buffer_mut());
             if footer_height > 0 {
                 self.render_slot_lines(chunks[4], frame.buffer_mut(), &self.footer_lines);
@@ -888,7 +1032,7 @@ impl App {
             }
             if self.quit_modal {
                 self.render_quit_modal(screen_area, frame.buffer_mut());
-            } else {
+            } else if !subagent_open {
                 // Overlays grow upward from the composer's top edge, so they
                 // never cover the input or the statusline inside it.
                 let anchor = Rect {
@@ -1415,6 +1559,13 @@ impl App {
             }
             return;
         }
+        // The overview owns the keyboard while it is open. Its Ctrl chords
+        // (`^D`, `^A`, `^C`) must be routed before `handle_overlay_key`, which
+        // rejects every Ctrl chord.
+        if self.subagent_panel.is_open() {
+            self.handle_subagent_panel_key(key);
+            return;
+        }
         // A visible overlay owns its navigation and acceptance keys before
         // Scheme bindings, history or cursor movement can see them.
         if self.handle_overlay_key(key) {
@@ -1480,6 +1631,20 @@ impl App {
             && !self.input.has_selection()
         {
             self.enter_shell_mode();
+            return;
+        }
+        // Down can only fall through to the editor as a no-op at this
+        // boundary; taking it here does not remove a real cursor motion.
+        if key.code == KeyCode::Down
+            && key.modifiers.is_empty()
+            && down_opens_overview(
+                &mut self.input,
+                &self.input_state,
+                self.input_area.width,
+                self.shell_mode,
+            )
+        {
+            self.open_subagent_panel();
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1888,6 +2053,7 @@ impl App {
             Ok(selected) => {
                 self.agent.refresh(self.worker.agents(), Some(&selected));
                 self.agent.select(&selected);
+                self.active_agent = selected.clone();
                 self.note(format!("agent = {selected}"));
             }
             Err(error) => self.note(format!("!! {error}")),
@@ -2504,9 +2670,10 @@ impl App {
             "help" => self.note(
                 "/help /quit /clear /model [QUERY] [EFFORT] /effort [LEVEL] /agent [NAME] /provider NAME /abort /tools /skills /session /recap\n\
                  /model with no query opens the picker; /model haiku applies the best match; /model haiku high sets both\n\
-                 /agent with no name opens the agent picker; /agent Plan selects an agent label\n\
+                 /agent with no name opens the agent picker; /agent Plan selects an agent label\n\\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
-                 ! at an empty composer enters shell mode; Enter runs the command in the focused project root",
+                 ! at an empty composer enters shell mode; Enter runs the command in the focused project root\n\
+                 Down at the visual end of the composer opens the subagent overview",
             ),
             "clear" => {
                 self.messages = MessageList::new(self.theme);
@@ -2585,13 +2752,20 @@ impl App {
                 self.note(format!("skills: {names}"));
             }
             "session" => {
+                let view = self.worker.session_view();
+                let parent = view
+                    .parent_id
+                    .as_deref()
+                    .map(|parent| format!(" parent {parent}"))
+                    .unwrap_or_default();
                 self.note(format!(
-                    "session {} at {}",
+                    "session {} at {}{}",
                     self.session_id,
                     self.worker
                         .session_file()
                         .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    parent
                 ));
             }
             "recap" => {
@@ -2806,15 +2980,30 @@ impl App {
             }
             AgentEvent::Subagent {
                 session_id,
+                parent_session_id,
                 description,
                 state,
-                ..
             } => {
                 // A child runs beside the parent transcript. Show one compact
                 // line and leave `busy` to the parent's own runs; a background
                 // result starts an ordinary parent response. A replayed event
                 // for the same state is not a second transition.
-                if let Some(note) = self.subagent_notes.note(&session_id, &description, &state) {
+                let event_state = state;
+                let state = SubagentState::from_event_state(&event_state);
+                self.subagent_panel.note_terminal(
+                    &session_id,
+                    &parent_session_id,
+                    &description,
+                    state,
+                    Instant::now(),
+                );
+                if self.subagent_panel.is_open() {
+                    self.refresh_subagent_rows(true);
+                }
+                if let Some(note) =
+                    self.subagent_notes
+                        .note(&session_id, &description, &event_state)
+                {
                     self.note(note);
                 }
             }
@@ -3449,7 +3638,7 @@ fn parse_hex_color(text: &str) -> Option<Color> {
     }
 }
 
-fn truncate_width(text: &str, max: usize) -> String {
+pub(crate) fn truncate_width(text: &str, max: usize) -> String {
     if display_width(text) <= max {
         return text.to_string();
     }
@@ -3544,7 +3733,7 @@ impl App {
             self.scroll.is_following(),
         );
         builtins.extend(builtin_composer_items(
-            self.agent.current(),
+            &self.active_agent,
             activity,
             &model_label(&self.model),
             &provider_label(&provider),
@@ -3580,6 +3769,79 @@ impl App {
 enum Edge {
     Top,
     Bottom,
+}
+
+/// The overview's key map, separated from the app so every documented key has
+/// one testable answer. Printable keys in the list close the panel instead of
+/// typing into a hidden composer; in the preview `s`, `Tab` and `r` are
+/// deliberate commands and other printable keys are swallowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKey {
+    Close,
+    ClosePreview,
+    Next,
+    Previous,
+    PageUp,
+    PageDown,
+    Open,
+    Cancel,
+    Filter,
+    Retry,
+    Ignore,
+}
+
+fn panel_key(key: KeyEvent, preview: bool) -> PanelKey {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('d') => PanelKey::Cancel,
+            KeyCode::Char('a') => PanelKey::Filter,
+            KeyCode::Char('c') => PanelKey::Close,
+            _ => PanelKey::Ignore,
+        };
+    }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+    if key.code == KeyCode::Esc {
+        return if preview {
+            PanelKey::ClosePreview
+        } else {
+            PanelKey::Close
+        };
+    }
+    if preview {
+        return match key.code {
+            KeyCode::Up => PanelKey::Previous,
+            KeyCode::Down => PanelKey::Next,
+            KeyCode::PageUp => PanelKey::PageUp,
+            KeyCode::PageDown => PanelKey::PageDown,
+            KeyCode::Char('r') if plain => PanelKey::Retry,
+            _ => PanelKey::Ignore,
+        };
+    }
+    match key.code {
+        KeyCode::Up => PanelKey::Previous,
+        KeyCode::Down => PanelKey::Next,
+        KeyCode::PageUp => PanelKey::PageUp,
+        KeyCode::PageDown => PanelKey::PageDown,
+        KeyCode::Enter => PanelKey::Open,
+        KeyCode::Char(_) if plain => PanelKey::Close,
+        _ => PanelKey::Ignore,
+    }
+}
+
+/// Down opens the overview only at the absolute visual end of the composer,
+/// never while history is being browsed, a selection is active or a shell
+/// command is being typed. An empty composer is the visual end; pressing Down
+/// there opens the empty state instead of doing nothing, which is how the
+/// gesture is discovered.
+fn down_opens_overview(
+    input: &mut TextField,
+    state: &TextInputState,
+    width: u16,
+    shell_mode: bool,
+) -> bool {
+    !shell_mode && !state.is_browsing() && !input.has_selection() && input.is_at_visual_end(width)
 }
 
 /// The half-step edge rows: one above the text and one below the statusline.
@@ -4733,6 +4995,113 @@ mod tests {
         assert_eq!(
             notes.note("child-3", "probe", "cancelled").as_deref(),
             Some("subagent cancelled: probe")
+        );
+    }
+
+    #[test]
+    fn down_opens_the_overview_only_at_the_visual_end() {
+        let state = TextInputState::default();
+        let mut input = typed_input("hello");
+        assert!(down_opens_overview(&mut input, &state, 40, false));
+        assert!(
+            !down_opens_overview(&mut input, &state, 40, true),
+            "shell mode must keep Down as a no-op"
+        );
+
+        // Mid-text is a real cursor motion.
+        input.set_content("hello", Position::new(0, 2));
+        assert!(!down_opens_overview(&mut input, &state, 40, false));
+
+        // The last visual line of a wrapped draft is the boundary.
+        let mut wrapped = typed_input("one two three four");
+        assert!(down_opens_overview(&mut wrapped, &state, 8, false));
+        wrapped.set_content("one two three four", Position::new(0, 0));
+        assert!(!down_opens_overview(&mut wrapped, &state, 8, false));
+
+        // A multi-line draft opens only from the last line.
+        let mut multi = TextField::new(Theme::default());
+        multi.set_content("first\nsecond", Position::new(1, "second".chars().count()));
+        assert!(down_opens_overview(&mut multi, &state, 40, false));
+        multi.set_content("first\nsecond", Position::new(0, 5));
+        assert!(!down_opens_overview(&mut multi, &state, 40, false));
+
+        // Before the first draw the width is zero and Down must not open.
+        let mut empty = typed_input("");
+        assert!(!down_opens_overview(&mut empty, &state, 0, false));
+
+        // A selection consumes Down normally.
+        let mut selected = typed_input("hello");
+        selected.set_selection(promptui_core::selection::Selection::new(
+            Position::new(0, 1),
+            Position::new(0, 4),
+        ));
+        assert!(!down_opens_overview(&mut selected, &state, 40, false));
+
+        // History browsing owns Down (forward), even at the visual end.
+        let mut browsing = typed_input("");
+        let mut browsing_state = TextInputState::default();
+        browsing_state.history.record("earlier prompt");
+        let _ = browsing_state.handle(&mut browsing, Input::Up, 40);
+        assert!(browsing_state.is_browsing());
+        assert!(!down_opens_overview(
+            &mut browsing,
+            &browsing_state,
+            40,
+            false
+        ));
+    }
+
+    #[test]
+    fn the_overview_key_map_is_the_documented_one() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let none = KeyModifiers::NONE;
+        let control = KeyModifiers::CONTROL;
+        assert_eq!(panel_key(key(KeyCode::Esc, none), false), PanelKey::Close);
+        assert_eq!(
+            panel_key(key(KeyCode::Esc, none), true),
+            PanelKey::ClosePreview
+        );
+        assert_eq!(panel_key(key(KeyCode::Up, none), false), PanelKey::Previous);
+        assert_eq!(panel_key(key(KeyCode::Down, none), false), PanelKey::Next);
+        assert_eq!(
+            panel_key(key(KeyCode::PageUp, none), false),
+            PanelKey::PageUp
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::PageDown, none), false),
+            PanelKey::PageDown
+        );
+        assert_eq!(panel_key(key(KeyCode::Enter, none), false), PanelKey::Open);
+        assert_eq!(
+            panel_key(key(KeyCode::Enter, none), true),
+            PanelKey::Ignore,
+            "Enter opens the preview; it does not switch"
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('d'), control), false),
+            PanelKey::Cancel
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('a'), control), false),
+            PanelKey::Filter
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('c'), control), false),
+            PanelKey::Close
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('r'), none), true),
+            PanelKey::Retry
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('x'), none), false),
+            PanelKey::Close,
+            "a printable key closes the list instead of typing into a hidden buffer"
+        );
+        assert_eq!(
+            panel_key(key(KeyCode::Char('x'), none), true),
+            PanelKey::Ignore,
+            "unknown printable keys are swallowed in the preview"
         );
     }
 }
