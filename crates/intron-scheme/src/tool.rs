@@ -44,6 +44,10 @@ impl ToolExecutor for EvalTool {
     }
 
     async fn execute(&self, _ctx: &ToolContext, _call_id: &str, args: Value) -> ToolResult {
+        // A history note is an extension decision. Keep the marker on for every
+        // mode of the model's eval tool, including `persist: true` (which would
+        // otherwise look like an init.scm append through its Init scope).
+        let _eval_guard = self.kernel.host.begin_eval_tool();
         let mode = args
             .get("mode")
             .and_then(|value| value.as_str())

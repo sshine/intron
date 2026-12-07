@@ -4,6 +4,7 @@ mod activity;
 mod agent;
 mod clipboard;
 mod code_panel;
+mod history_block;
 mod labels;
 mod log;
 mod markdown;
@@ -17,7 +18,7 @@ mod transcript;
 pub use log::{LogWriter, TuiLog};
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +45,7 @@ use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
+use intron_core::session::History;
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
 use intron_scheme::registry::StatusSegment;
@@ -173,6 +175,18 @@ pub struct App {
     /// message list. A shell command deliberately does not create a
     /// `TurnActivity`.
     shell_blocks: RefCell<HashMap<usize, ShellBlock>>,
+    /// Persisted plugin notes, stored beside placeholder blocks in the message
+    /// list so they scroll with the transcript.
+    history_blocks: RefCell<HashMap<usize, History>>,
+    /// Assistant messages replayed from the session, keyed by block. Their
+    /// Markdown is laid out on the first draw, when the content width is
+    /// known, and re-laid out on a resize like a streaming reply.
+    replayed_assistants: Vec<(usize, String)>,
+    /// History entry ids already shown. Replay and the live event can both
+    /// deliver the same note; this makes that one block, not two. `/clear`
+    /// deliberately keeps the set so a stale event cannot resurrect a cleared
+    /// note.
+    history_seen: HashSet<String>,
     /// The activity block for the current phase (prose segment). It survives
     /// tool-only turns so a long tool loop reads as one summary.
     current_activity: Option<usize>,
@@ -324,6 +338,9 @@ impl App {
             markdown_masks: RefCell::new(HashMap::new()),
             activity_areas: RefCell::new(HashMap::new()),
             shell_blocks: RefCell::new(HashMap::new()),
+            history_blocks: RefCell::new(HashMap::new()),
+            history_seen: HashSet::new(),
+            replayed_assistants: Vec::new(),
             current_activity: None,
             thought_block: None,
             turn_prose: false,
@@ -370,10 +387,76 @@ impl App {
             flash: None,
             subagent_notes: SubagentNotes::default(),
         };
+        // A resumed session replays its messages and persisted notes in path
+        // order before the first frame. `history_seen` absorbs a live event for
+        // the same note if the background event loop races this snapshot.
+        app.replay_session();
         // Warm the model cache so `/model hai` can rank as soon as the first
         // key arrives. This never blocks the first frame.
         app.request_models(ModelRequest::Cache);
         app
+    }
+
+    /// Replay the current session path into the transcript. Messages and
+    /// history notes keep their relative order; `run_end` and `recap` entries
+    /// are bookkeeping and are skipped, as are tool calls and reasoning (the
+    /// transcript replays prose, not the activity summary).
+    ///
+    /// This is deliberately small and reuses `Worker::session_entries`, so a
+    /// full session switch elsewhere can call the same replay helper.
+    fn replay_session(&mut self) {
+        // Force the first draw to lay out replayed replies even when a later
+        // session switch reuses an App whose width is already known.
+        self.assistant_width = 0;
+        for entry in self.worker.session_entries() {
+            if entry.kind == "history" {
+                if let Some(history) = entry.history {
+                    self.push_history(&entry.id, history);
+                }
+                continue;
+            }
+            if entry.kind != "message" {
+                continue;
+            }
+            let Some(message) = entry.message else {
+                continue;
+            };
+            match message.role {
+                intron_core::message::Role::User => {
+                    let text = display_text(&message.text()).into_owned();
+                    if !text.is_empty() {
+                        self.messages.push(UiMessage::plain(Role::User, text));
+                    }
+                }
+                intron_core::message::Role::Assistant => {
+                    let text = message.answer_text();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    self.messages
+                        .push(UiMessage::plain(Role::Assistant, String::new()));
+                    let index = self.messages.len().saturating_sub(1);
+                    self.replayed_assistants
+                        .push((index, display_text(&text).into_owned()));
+                }
+                intron_core::message::Role::System | intron_core::message::Role::ToolResult => {}
+            }
+        }
+        // A replayed session opens on the newest message, not the first.
+        self.scroll.scroll_to_bottom();
+    }
+
+    /// Put a persisted note in transcript order. The placeholder keeps it in
+    /// the message list; the side table supplies the history renderer.
+    fn push_history(&mut self, entry_id: &str, history: History) {
+        if !self.history_seen.insert(entry_id.to_string()) {
+            return;
+        }
+        self.messages
+            .push(UiMessage::plain(Role::System, String::new()));
+        let index = self.messages.len().saturating_sub(1);
+        self.history_blocks.borrow_mut().insert(index, history);
+        self.follow_if_following();
     }
 
     pub async fn run(mut self, log: Arc<TuiLog>) -> io::Result<()> {
@@ -592,6 +675,11 @@ impl App {
                 ticker.tick().await;
                 let footer = kernel.slot_lines("footer").await;
                 let composer = kernel.slot_lines("composer").await;
+                // A command, key, slot or status item can call
+                // `(history/append! ...)`. The event loop flushes after every
+                // dispatched event; this timer catches the other Scheme entry
+                // points so the note appears without waiting for a run.
+                worker.flush_history();
                 let (table_border, palette) = kernel
                     .host
                     .settings
@@ -773,6 +861,7 @@ impl App {
                 &self.messages,
                 &self.activities,
                 &self.shell_blocks,
+                &self.history_blocks,
                 &self.markdown_masks,
                 &self.activity_areas,
                 &self.transcript_snapshot,
@@ -1346,12 +1435,16 @@ impl App {
                 // The snapshot is current, and the done signal tells the UI to
                 // drain the actions the handler enqueued.
                 self.sync_composer_snapshot();
+                let worker = self.worker.clone();
                 let tx = self.repl_tx.clone();
                 let done = self.scheme_done_tx.clone();
                 tokio::spawn(async move {
                     if let Some(Ok(text)) = scheme.run_key(&name).await {
                         let _ = tx.send(text);
                     }
+                    // A key handler can call `(history/append! ...)`; persist
+                    // it now rather than waiting for the status sampler.
+                    worker.flush_history();
                     let _ = done.send(());
                 });
                 return;
@@ -2388,6 +2481,7 @@ impl App {
                 .map(|commands| commands.iter().any(|entry| entry.name == name))
                 .unwrap_or(false);
             if bound {
+                let worker = self.worker.clone();
                 let tx = self.repl_tx.clone();
                 let name = name.to_string();
                 let rest = rest.to_string();
@@ -2397,6 +2491,9 @@ impl App {
                         Some(Err(error)) => format!("!! {error}"),
                         None => format!("no such command: {name}"),
                     };
+                    // `(history/append! ...)` from a command is visible on this
+                    // frame, not after the next sampler tick.
+                    worker.flush_history();
                     let _ = tx.send(text);
                 });
                 return;
@@ -2417,6 +2514,8 @@ impl App {
                 self.markdown_masks.borrow_mut().clear();
                 self.activity_areas.borrow_mut().clear();
                 self.shell_blocks.borrow_mut().clear();
+                self.history_blocks.borrow_mut().clear();
+                self.replayed_assistants.clear();
                 self.current_activity = None;
                 self.turn_prose = false;
                 self.thought_text.clear();
@@ -2702,6 +2801,9 @@ impl App {
                 self.current_activity = None;
                 self.note(format!("error: {message}"));
             }
+            AgentEvent::History { entry_id, history } => {
+                self.push_history(&entry_id, history);
+            }
             AgentEvent::Subagent {
                 session_id,
                 description,
@@ -2947,6 +3049,16 @@ impl App {
         self.assistant_width = width;
         if self.assistant_index.is_some() && !self.assistant_text.is_empty() {
             self.set_assistant_text_from_current();
+        }
+        // Replayed replies use the same Markdown renderer as a live one. They
+        // were pushed before the first draw, when the content width was still
+        // unknown; lay them out now and again on a resize.
+        for (index, text) in &self.replayed_assistants {
+            let output = markdown_text(&display_text(text), self.palette, width, self.table_style);
+            if let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(*index) {
+                *content = output.text;
+            }
+            self.markdown_masks.borrow_mut().insert(*index, output.mask);
         }
     }
 }
@@ -4423,6 +4535,9 @@ mod tests {
                 if activities.contains_key(&index) {
                     return "activity";
                 }
+                if app.history_blocks.borrow().contains_key(&index) {
+                    return "history";
+                }
                 match block {
                     ContentBlock::Message { role, .. } => match role {
                         Role::Assistant => "assistant",
@@ -4538,6 +4653,56 @@ mod tests {
             &kinds[kinds.len() - 2..],
             ["assistant", "activity"],
             "{kinds:?}"
+        );
+
+        // A persisted note is shown live and replayed from the session. The
+        // same entry must not become a second block when both paths see it.
+        let mut live = App::new(worker.clone());
+        assert!(live.history_blocks.borrow().is_empty());
+        let entry = worker
+            .append_history(History::new(
+                "Brief",
+                "The turn changed the parser and its tests",
+            ))
+            .expect("append history");
+        let history = entry.history.clone().expect("history payload");
+        live.on_agent_event(AgentEvent::History {
+            entry_id: entry.id.clone(),
+            history: history.clone(),
+        });
+        assert_eq!(live.history_blocks.borrow().len(), 1);
+        assert_eq!(block_kinds(&live), vec!["history"]);
+        {
+            let blocks = live.history_blocks.borrow();
+            let shown = blocks.values().next().expect("one history block");
+            assert_eq!(shown.title, "Brief");
+        }
+
+        let mut replay = App::new(worker.clone());
+        assert_eq!(replay.history_blocks.borrow().len(), 1);
+        replay.on_agent_event(AgentEvent::History {
+            entry_id: entry.id.clone(),
+            history: history.clone(),
+        });
+        assert_eq!(
+            replay.history_blocks.borrow().len(),
+            1,
+            "the live event for a replayed entry must not add a second block"
+        );
+
+        // Message-plus-note replay: the user prompt, the assistant reply and a
+        // later note keep their order on the session path.
+        worker
+            .prompt("replay me".to_string())
+            .await
+            .expect("mock prompt");
+        worker
+            .append_history(History::new("Brief", "after the answer"))
+            .expect("append history");
+        let ordered = App::new(worker.clone());
+        assert_eq!(
+            block_kinds(&ordered),
+            vec!["history", "user", "assistant", "history"]
         );
 
         // The model argument popup shares the same worker: its scheme host is

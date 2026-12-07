@@ -480,6 +480,7 @@ pub fn register_tool(name: Value, options_value: Value) -> Result<Value, Excepti
         spec,
         execute,
         host.runtime.clone(),
+        host.current_scope(),
     )));
     if let Ok(mut scopes) = host.tool_scopes.write() {
         scopes.insert(name.clone(), host.current_scope());

@@ -28,6 +28,10 @@ const EXAMPLES: &[(&str, &str)] = &[
         include_str!("../../../examples/plugins/turn-brief.scm"),
     ),
     (
+        "history-notes.scm",
+        include_str!("../../../examples/plugins/history-notes.scm"),
+    ),
+    (
         "terminal-title.scm",
         include_str!("../../../examples/plugins/terminal-title.scm"),
     ),
@@ -159,12 +163,16 @@ async fn every_example_plugin_loads_and_contributes() {
         "the final duration stays in the status row"
     );
 
-    // The footer slot exists; with no sessions it is empty rather than an error.
+    // The brief port moved from a footer slot to a persisted history note.
     let footer = kernel.slot_lines("footer").await;
     assert!(
-        footer.iter().any(|(name, _)| name == "turn-brief"),
+        !footer.iter().any(|(name, _)| name == "turn-brief"),
         "{footer:?}"
     );
+    let pending = kernel.host.take_pending_history();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].title, "Run");
+    assert_eq!(pending[0].source.as_deref(), Some("history-notes"));
 
     // The cut-paste keys queue controller actions.
     kernel

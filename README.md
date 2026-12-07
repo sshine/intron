@@ -75,8 +75,9 @@ fetches; see the [Tavily privacy policy](https://tavily.com/privacy).
   environment or the system keyring. `subagent` starts a background child and
   returns immediately; its answer arrives later as a `<background-result>`
   message.
-- JSONL session trees with `parentId`, forking by moving the leaf, `run_end`
-  and `recap` entries; attach, serve and restart supervision.
+- JSONL session trees with `parentId`, forking by moving the leaf, `run_end`,
+  `recap` and persisted `history` note entries; attach, serve and restart
+  supervision.
 - promptui TUI with an OpenCode-style transparent layout: airy margins, a panel
   only for the user message and the composer, streaming text, status rows,
   multi-line input, mouse-wheel scrolling, and per-turn `+ 12 commands, 8 thoughts, 4 reads` activity summaries that expand on click. `/` commands,
@@ -84,8 +85,9 @@ fetches; see the [Tavily privacy policy](https://tavily.com/privacy).
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
   panes, prompt sections, and Init/Plugin/Agent/Turn registration scopes.
 - Scheme plugins with events, footer/composer slots, composer edits, a custom
-  spinner, model calls, terminal titles and persisted per-plugin state;
-  ports of the agency OpenCode plugins live in `examples/plugins`.
+  spinner, model calls, terminal titles, persisted history notes that scroll
+  and replay with the transcript, and persisted per-plugin state; ports of the
+  agency OpenCode plugins live in `examples/plugins`.
 - Mock provider for offline tests and screenshots.
 
 ## Layout
@@ -282,6 +284,13 @@ means a plugin you delete stays deleted.
     (lambda () #f)))
 ```
 
+A note that should scroll with the transcript and survive a restart is a
+persisted history entry, not a slot:
+
+```scheme
+(history/append! "Brief" "The parser and its tests changed")
+```
+
 ```sh
 ,plugins          # list loaded plugins and errors
 ,plugins-reload   # re-read the directory and re-run every setup
@@ -289,9 +298,10 @@ means a plugin you delete stays deleted.
 
 Ports of the OpenCode plugins in `~/Projects/garden/agency` live in
 [`examples/plugins`](examples/plugins): cut-paste, turn-timer, session-activity,
-session-location, turn-brief, terminal-title, spinner-blips and a
+session-location, turn-brief, history-notes, terminal-title, spinner-blips and a
 sessions-overview stand-in for subagent-meta. [`docs/plugins.md`](docs/plugins.md)
-documents the event table, slots, composer bridges, storage and model calls.
+documents the event table, slots, history notes, composer bridges, storage and
+model calls.
 
 ## Capture and visual validation
 

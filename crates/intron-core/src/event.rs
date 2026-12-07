@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::message::{Message, Usage};
+use crate::session::History;
 use crate::tool::ToolResult;
 
 /// Incremental updates while a provider streams one assistant message.
@@ -86,6 +87,13 @@ pub enum AgentEvent {
     AgentEnd,
     Error {
         message: String,
+    },
+    /// A persisted transcript note was appended to the session. The UI draws
+    /// it live; the session file replays it after a restart. `entry_id` lets
+    /// the UI ignore the same note when both the live event and replay see it.
+    History {
+        entry_id: String,
+        history: History,
     },
     /// A background child changed state. The parent transcript shows a compact
     /// line instead of a fake user message.
