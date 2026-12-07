@@ -10,17 +10,26 @@ changed.
 
 Maintainer decisions folded into this revision:
 
-- The overview is a minimal single list. No `Shell` or `Terminals` tabs.
+- The overview is a minimal single direct-children list. No `Shell` or
+  `Terminals` tabs, and the current session is not a root row.
+- Down opens at the visual end even on an empty composer or with no children;
+  the empty state is explicit. `^D` interrupts the child and its subtree.
 - Overview actions are interrupt, preview, full session switch, and show
   inactive. Preview comes first; full switch is a second stage and is tested
   successively. Broken historical children are left untouched.
+- Full switch is same-cwd/same-project and uses the child's persisted
+  model/effort when present, otherwise inherits. The return gesture is
+  `Alt+Left`/`/parent` over a `{ session, selection }` stack.
 - The in-process `SubagentHost` stays. ACP is not a replacement. ACP is
   archived and merged into A2A; evaluate A2A only if external or cross-host
   agents become a goal.
 - The Brief is not a footer above the composer. It becomes a persisted
   transcript history element that scrolls with the messages. The wiring is
   generic for plugins that append history objects; it is not specialized to
-  `turn-brief`.
+  `turn-brief`. `history/append!` is `Init`/`Plugin` only.
+- Message-plus-note replay is required; notes-only is not enough. Persist
+  optional model/effort on sessions, derive status from `run_end`, and show
+  `—` only when truly unknown.
 
 The plan answers three separate questions:
 
@@ -74,7 +83,7 @@ The plan answers three separate questions:
 
 | Capability | Current code | Gap for an overview |
 |---|---|---|
-| Child identity and parent link | `SessionInfo.parent_id`, `agent`, `description`, timestamps in `crates/intron-core/src/session_index.rs:10-32`; `SessionHeader` mirrors them in `crates/intron-core/src/session.rs:14-33` | Good enough for labels and a tree; no model, effort, or status |
+| Child identity and parent link | `SessionInfo.parent_id`, `agent`, `description`, timestamps in `crates/intron-core/src/session_index.rs:10-32`; `SessionHeader` mirrors them in `crates/intron-core/src/session.rs:14-33` | Good enough for labels and a flat direct-children list; no model, effort, or status |
 | Child creation | `SessionIndex::create_child` (`session_index.rs:77-103`), `SessionHeader::child` (`session.rs:55-69`), called from `SubagentManager::spawn` (`crates/intron-server/src/subagent.rs:392-428`) | `title` is the description, so the row label is available |
 | Live manager state | `ChildHandle` only has `parent_session_id`, abort flags, and a join handle (`subagent.rs:38-46`); `SubagentManager` has `children` and `delivery_locks` (`:94-102`) | No description, agent, model, effort, depth, start time, or queued/running distinction |
 | Running count | `SubagentManager::running` counts every unfinished join (`subagent.rs:148-158`); exposed as `subagentsRunning` in `Worker::state_json` (`crates/intron-server/src/lib.rs:1014-1019`) | Counts queued children as running; no list |
@@ -176,9 +185,11 @@ For each row, key by `session_id`:
    last `run_end` entry in the child session proves a terminal state. Read the
    child session only when the panel opens or the row is selected, not every
    frame.
-1. **Nested**: the root manager receives events for every descendant with a
-   `parent_session_id`; the index has the parent chain. Show a tree indented by
-   depth, with the root session as the top row (optional; see questions).
+1. **Direct only**: the panel lists children whose `parent_session_id` is the
+   current session. Deeper descendants still reach the manager's event stream
+   and snapshot, but they are not rows in this panel, and the current session
+   is not a root row. The tracker may keep them keyed by id; the view filters
+   them out.
 
 Status mapping should be explicit and shared:
 
@@ -201,27 +212,29 @@ every reason except `Error`, `Truncated`, and `Aborted` as `"completed"`
 reported as completed. The overview should use the `run_end` reason where it
 has one, or the same mapping should be changed deliberately.
 
-#### Model and effort
+#### Model, effort, and status
 
 The child's effective model/effort is computed in
 `child_model_and_effort` (`subagent.rs:725-743`), after the child session has
 already been created. There is no field for it in `SessionInfo` or
 `SessionHeader`, so historical rows cannot show it.
 
-Two options:
+The decision is persistent:
 
-- **Live only (smallest):** `ChildHandle` stores the resolved pair; rows from
-  the index show `—`. No schema change.
-- **Persistent (recommended if inactive rows matter):** compute the pair
-  before `create_child`, store `model` and `effort` as optional fields on
-  `SessionInfo` and `SessionHeader`, and write them when the child is created.
-  Serde defaults keep old index files and transcripts readable. This is the
+- Compute the pair before `create_child` where possible.
+- Add optional `model` and `effort` fields to `SessionInfo` and
+  `SessionHeader`, and write them when a session is created or when its
+  selection changes. `model` is the full `<provider>/<model>` id; `effort` is
+  the effective level or `None`.
+- Serde defaults keep old index files and transcripts readable. This is the
   same compatibility pattern already used for `parent_id`, `agent`, and
   `description`.
-
-Do not add a `status` field to the index in the first slice. Status changes on
-every run and would turn `SessionIndex::touch` into a hot write; terminal state
-from `run_end` or the event tracker is enough for v1.
+- A row shows `—` only when both live and persisted evidence are missing. Do
+  not guess a model from the current global setting.
+- Status is not persisted as a separate index field. It is derived from
+  `run_end` as in the table above; a missing/unreadable transcript is
+  `Unknown`, not a fabricated `Completed`. This keeps `SessionIndex::touch`
+  from becoming a hot status write.
 
 #### What is not available
 
@@ -258,19 +271,20 @@ slots; only the editable input and its statusline disappear.
   order on narrow terminals: effort, then model, then agent, then status word;
   keep glyph, description, and elapsed. At `60x20`, only glyph, description,
   and elapsed should remain.
-- **Sorting:** tree order by parent, with active (`Queued`/`Running`) before
-  inactive siblings; within a group, newest start first. If the panel shows
-  only direct children, drop the indent. Compare OpenCode's
-  `sessionFamily` + `prefix` approach (`subagents-tab.tsx:43-70`).
+- **Sorting:** direct children only, with active (`Queued`/`Running`) before
+  inactive; within a group, newest start first. No tree indent and no current
+  session root row. Deeper descendants are not rows. Compare OpenCode's
+  `sessionFamily` only as prior art, not as the intron scope.
 - **Filter:** default `active` only, matching OpenCode's `subagents-filter`
   (`subagents-tab.tsx:40-42`, `:69`). `^A` toggles "show inactive". Counts in
   the header use the filtered list plus total; do not call
   `state_json["subagentsRunning"]`, which includes queued children.
 - **Selection:** one highlighted row using `theme.element_bg`, accent text for
   the selected row. Mouse selection is optional; keyboard first.
-- **Actions:** `^D` interrupt, `Enter` preview, `^A` show inactive. Full
-  session switch is a second-stage action inside the preview (`s`), not a
-  separate list key, so the preview path is exercised first.
+- **Actions:** `^D` interrupt the selected child and its subtree, `Enter`
+  preview, `^A` show inactive. Full session switch is a second-stage action
+  inside the preview (`s`), not a separate list key, so the preview path is
+  exercised first.
 - **Broken historical children are left untouched.** A row whose session file
   is missing or unreadable is shown as `Unknown`; preview and switch are
   disabled. Do not repair, rewrite, or synthesize a missing transcript.
@@ -319,8 +333,9 @@ Important routing details:
   normally.
 - Do not open in shell mode; a `!` command is not a prompt and Down at its end
   should stay a no-op.
-- Empty composer: `is_at_visual_end` is true. Decide whether Down opens the
-  empty-state panel or does nothing; see questions.
+- Empty composer: `is_at_visual_end` is true, so Down opens the panel. This is
+  the same boundary gesture as a non-empty composer, and the panel shows its
+  `No active subagents` empty state. Do not add a content-length condition.
 - Before the first draw `input_area.width` is 0. `is_at_visual_end(0)` is false
   in promptui (test at `text_field.rs:1900`), so Down will not open before the
   first frame. That is acceptable; no special case is needed.
@@ -350,7 +365,7 @@ Key routing while open:
 | `Up` / `Down` | Move selection; wrap or stop at ends (pick one; OpenCode wraps Down, closes on Up at first) |
 | `Enter` | Open the selected child transcript preview (see 1.6) |
 | `s` (preview) | Full-switch the TUI to the idle child session (second stage; see 1.7) |
-| `^D` | Cancel selected child, or its subtree (see 1.6) |
+| `^D` | Cancel selected child and its subtree (see 1.6) |
 | `^A` | Toggle active/inactive filter |
 | `PgUp` / `PgDn` | Scroll the list or preview when it exceeds the panel |
 | `^C` | Close the panel or return from preview, do not abort the parent (OpenCode binds Ctrl+C to close its composer) |
@@ -414,8 +429,8 @@ cancels a whole tree (`Worker::abort` -> `cancel_tree`,
 `SubagentManager::cancel_subtree(session_id)` that marks the selected child and
 then its descendants, and expose it as `Worker::cancel_subagent`. A plain
 `cancel(id)` only marks one handle (`subagent.rs:640-650`). Report a failed
-cancel as a note, not a panic. Whether the list key cancels only the selected
-child or its subtree remains a maintainer question.
+cancel as a note, not a panic. The default is child plus subtree, matching the
+parent-abort semantics.
 
 **Preview (first stage):** load the child session read-only and render its
 messages in a `MessageList` inside the panel, with `ScrollBox` for scrolling.
@@ -551,7 +566,7 @@ status values. Reset:
 | `spinner_started` | Reset only when a run starts |
 | `model_picker`, `effort_picker`, `agent_picker`, `argument_completion`, `command_popup`, `overview` | Close |
 | `session_id`, `cwd`, `context_tokens`, `context_window` | Read from the new `Worker`/session; reset tokens to 0 |
-| `model`, `effort`, `agent` | Refresh from `Worker`; these are global settings, not per-session |
+| `model`, `effort`, `agent` | Refresh from `Worker`: target persisted selection when present, otherwise inherited; `agent` is still the global label |
 | `scheme_generation`, `scheme_status`, `footer_lines`, `composer_lines` | Let the next sampler refresh them |
 | `flash`, `pending_title`, `quit_modal` | Clear |
 | `clear_screen` | Set true to repaint from scratch |
@@ -568,9 +583,10 @@ overview closes on switch so it cannot point at the old root.
 
 #### Switching back
 
-Keep a small `session_stack: Vec<String>` in `App`. Attaching to a child pushes
-the current session id; attaching to the parent pops. Add a way back that does
-not overload typing:
+Keep a small `session_stack: Vec<SessionStackEntry>` in `App`, where the entry
+carries the session id and the `ModelSelection` captured before leaving (see
+the model section below). Attaching to a child pushes the current entry;
+attaching to the parent pops it. Add a way back that does not overload typing:
 
 - `Alt+Left` / `/parent`: pop and attach the previous session when idle.
 - In the child, the overview lists the child's own children, not the parent;
@@ -582,13 +598,42 @@ the child must finish before switching back (precondition 1).
 
 #### Model, provider, and effort
 
-`Settings.model`, `provider`, and effort are global, not per-session
-(`crates/intron-core/src/settings.rs`; `Inner.settings`). The child inherited
-the parent's model at spawn, but a full switch does not restore a historical
-model. The minimal design therefore says: after switching, the next turn uses
-the TUI's current model/provider/effort. Persisting a per-session model and
-switching it on attach is separate work; if the overview shows model/effort,
-mark it as historical metadata, not a promise that the next turn uses it.
+`Settings.model`, `provider`, and effort are global today
+(`crates/intron-core/src/settings.rs`; `Inner.settings`), but the decision is
+that a switch uses the target session's persisted model/effort when present,
+otherwise inherits the current selection.
+
+Add optional `model` and `effort` to `SessionHeader`/`SessionInfo` (see 1.2).
+`model` is the full `<provider>/<model>` id, so the provider is recoverable
+with `ModelSelection::resolve`. The attach path:
+
+1. Read the target header/index. If `model` is present, resolve the provider and
+   model; use the stored `effort` when the model advertises it, otherwise let
+   the existing effort resolver choose. If `model` is absent, keep the current
+   selection (the "inherit" default).
+1. Apply the selection as a runtime-only session selection. Do not call the
+   persisting `install_selection` path (`crates/intron-server/src/lib.rs:941-979`)
+   because attaching to a child must not overwrite the user's global
+   `settings.json`. Add a non-persisting variant or a
+   `session_selection: RwLock<Option<ModelSelection>>` that `model()`,
+   `provider_name()`, `effort()`, and `selection()` prefer while attached.
+1. If the provider name changes, build/install that provider in the live
+   provider slot; do not write the choice to disk. Refresh the context window.
+1. On switch back, use the parent's persisted selection if present; otherwise
+   restore the `ModelSelection` captured in the `App` stack entry for the
+   session being left.
+
+`App.session_stack` therefore stores `{ session_id, selection }`, not just an
+id. Switching to a child captures the current selection; switching back pops it
+and applies the parent's persisted selection or the captured fallback. This is
+why the stack is not merely a breadcrumb.
+
+Write the header selection when a session is created: reorder `Worker::new` so
+the model selection is resolved before `Session::create`, or update the header
+before the first message. For children, compute the pair before
+`SessionIndex::create_child`. Old sessions without these fields inherit on
+attach and show `—` in the overview until they are used with a selection; do
+not invent a historical model.
 
 #### Why not start a second `Worker`
 
@@ -605,6 +650,11 @@ a safe or cheap attach mechanism.
    `state_json()["sessionId"]` change; the child file is appended by the next
    prompt, not the parent file.
 1. Switch back; assert the parent file is appended and the child file is not.
+1. Switch to a child with persisted model/effort; assert `Worker::model`,
+   `effort`, and `state_json()` reflect them, and switching back restores the
+   parent's selection.
+1. Switch to a child without persisted fields; assert it inherits the current
+   selection.
 1. Reject a switch while the selected child is running.
 1. Reject a switch while a sibling child is running (single writer).
 1. Reject a different cwd/project session.
@@ -619,7 +669,7 @@ a safe or cheap attach mechanism.
 | Layer | Change | Why |
 |---|---|---|
 | `intron-server` | `SubagentInfo` snapshot; metadata/state/start time in `ChildHandle`; `cancel_subtree`; `Worker::{subagent_snapshot, session_children, cancel_subagent}`; `Worker::attach_session` | Overview and full switch need live state and a safe session handoff; no public list or attach today |
-| `intron-core` | `Session::open_read_only`; optional `model`/`effort` on `SessionInfo` and `SessionHeader`; shared status mapping helper; generic `note` entry constructor | Preview must not open an append writer; historical rows and consistent `Limit` handling; history persistence |
+| `intron-core` | `Session::open_read_only`; optional `model`/`effort` on `SessionInfo` and `SessionHeader`; shared status mapping helper; generic `note` entry constructor | Preview must not open an append writer; persisted historical/attach selection and consistent `Limit` handling; history persistence |
 | `intron-scheme` | `set_session_context`/host session-id setter; generic `history/append!` bridge; docs | Full switch updates `(host/session-id)` and `host/cwd`; plugins append history generically |
 | `intron-ui` | `SubagentPanel` state and renderer; Down predicate; overlay routing; preview loader; full-switch reset; generic `HistoryBlock` and transcript replay | The actual UI and history surface |
 | `intron-server/tests` | A new `subagents_overview.rs` binary (one Worker per binary) for snapshot/attach; history bridge tests | Prove queued/running/terminal snapshots, attach preconditions, JSONL append |
@@ -842,6 +892,10 @@ Add a Scheme bridge in `(intron host)`:
 - `title` may be `""` for an untitled note.
 - The bridge records `host.current_plugin_name()` and `host.current_scope()` as
   `source`; it does not know about `turn-brief`.
+- It is available only to `Scope::Init` and `Scope::Plugin`. A model `eval`
+  (`Scope::Turn`) and a REPL/Agent registration are rejected with an
+  actionable error. The check is `host.current_scope()`; do not infer it from
+  the caller's text.
 - It must not write the session file from the Scheme task. The Scheme host is
   process-wide and the `Worker` owns the single writer.
 
@@ -929,10 +983,10 @@ A minimal generic replay:
 - Unknown/malformed kinds: skip and log. Broken historical children are left
   untouched (maintainer decision); do not repair old files.
 
-If full message replay is considered too large for the first slice, it is still
-the honest prerequisite for "the Brief scrolls with the rest of the messages".
-A note-only replay is a fallback that should be labelled as incomplete; it does
-not meet the stated ordering requirement.
+Message-plus-note replay is required. A notes-only replay is not sufficient:
+the Brief must appear relative to the messages it summarizes. Assistant
+Markdown and tool-call/tool-result rendering may be staged, but the message
+blocks themselves must be present in `Entry::path` order.
 
 Replay must not duplicate a live event. The app reads the file once at startup;
 `AgentEvent::History` is only for appends after that point. If the UI is
@@ -992,16 +1046,17 @@ is the first caller, not a special case.
   `ChildHandle`.
 - Set `Running` after `limiter.acquire`; keep `Queued` before it.
 - Add `Worker::{subagent_snapshot, session_children, cancel_subagent}`.
-- Add optional `model`/`effort` to `SessionInfo` and `SessionHeader` if
-  historical columns are in scope; otherwise document the `—` fallback.
-- Add `SessionIndex::children(parent_id)` and a shared depth helper (the
-  manager's `depth_of` at `subagent.rs:326-340` is private).
+- Add optional `model`/`effort` to `SessionInfo` and `SessionHeader`, write
+  them when a session is created or its selection changes, and use `—` only
+  when both live and persisted evidence are missing.
+- Add `SessionIndex::children(parent_id)` for direct children. Do not walk
+  descendants into the panel.
 - Add `Session::open_read_only` for preview. Do not use `Session::open` for a
   read-only view; it opens the append writer.
 - Tests: a new `intron-server/tests/subagents_overview.rs` (one Worker per
   binary) proves queued, running, completed, failed, cancelled, metadata, and
-  nested parent ids. `intron-core/tests/session_index.rs` proves the child
-  filter and old-index compatibility.
+  direct parent filtering. `intron-core/tests/session_index.rs` proves the
+  child filter and old-index compatibility.
 
 ### Phase 1: minimal single-list panel and Down gesture
 
@@ -1013,10 +1068,10 @@ is the first caller, not a special case.
   hints, and empty state. No tab strip.
 - Add `^A`, `^D`, `Esc`, `Enter` handling (Enter can be a stub until Phase 2).
 - Close all other overlays when opening; close the overview when opening one.
-- Tests: pure `down_opens_overview` predicate for end/mid-text/wrapped/
-  multi-line/selection/history/shell; row filter; status formatting; panel
-  height clamp; key routing with a fake panel state. Do not boot a second
-  `Worker` in the UI test binary.
+- Tests: pure `down_opens_overview` predicate for empty/no-children, end,
+  mid-text, wrapped, multi-line, selection, history, and shell; direct-child
+  filtering; status formatting; panel height clamp; key routing with a fake
+  panel state. Do not boot a second `Worker` in the UI test binary.
 
 ### Phase 2: preview (first staging step)
 
@@ -1035,21 +1090,26 @@ is the first caller, not a special case.
 - Add `Worker::transcript_entries` and basic `App::replay_entries` for
   messages (and notes if Phase 4 is already in). A switch that shows a blank
   transcript is not acceptable.
-- Add `App::session_stack`, the reset table, and `Alt+Left`/`/parent`.
+- Add `App::session_stack` entries with the captured `ModelSelection`, the
+  reset table, and `Alt+Left`/`/parent`.
+- Apply the target session's persisted model/effort when present, otherwise
+  inherit the current selection; use a runtime-only session selection so the
+  global `settings.json` is not overwritten.
 - Stage the tests successively: preview only, then switch to an idle child,
   then switch back, then a prompt in the child and a prompt after returning.
 - Reject running children, finishing children (quiescence), running siblings,
   queued steering/follow-up, and different cwd/project sessions.
-- Assert `(host/session-id)`, `state_json()["sessionId"]`, `session_file`, and
-  the tool context all follow the swap; assert the Scheme host does not create
-  a second kernel.
+- Assert the child's persisted model/effort applies, switching back restores
+  the parent's selection, `(host/session-id)` changes and returns,
+  `state_json()["sessionId"]` and `session_file` follow, and the Scheme host
+  does not create a second kernel.
 
 ### Phase 4: inactive rows and generic history
 
 Inactive rows:
 
-- Merge index-only children into the panel; compute depth from the parent
-  chain; read the last `run_end` entry for status.
+- Merge index-only direct children into the panel; read the last `run_end`
+  entry for status. Do not walk deeper descendants into this list.
 - Default to active only; `^A` shows inactive. Sort active first, then
   `updated_at` descending.
 - Cap the tracker (e.g. 64 rows) and trim oldest inactive rows.
@@ -1066,10 +1126,10 @@ Generic history (independent track, can land before or after Phase 3):
   `Entry::path` order.
 - Migrate `examples/plugins/turn-brief.scm` only. Do not edit the user's
   `~/.config/intron/plugins/turn-brief.scm`.
-- Tests: note append is exactly once and persisted; replay order matches the
-  path; a 3-row cap holds at 120/80/60 columns; control characters are
-  rejected; a late note for another session is dropped; the old footer still
-  works until migration.
+- Tests: note append is exactly once and persisted; message-plus-note replay
+  order matches the path; a 3-row cap holds at 120/80/60 columns; control
+  characters are rejected; a model `eval` append is rejected; a late note for
+  another session is dropped; the old footer still works until migration.
 
 ### Phase 5: ACP/A2A decision (no product code)
 
@@ -1082,16 +1142,16 @@ Generic history (independent track, can land before or after Phase 3):
 
 | Area | Test | Where |
 |---|---|---|
-| Manager snapshot | queued vs running; model/effort; depth; parent id | `intron-server/tests/subagents_overview.rs` |
+| Manager snapshot | queued vs running; model/effort; parent id; direct-child filter | `intron-server/tests/subagents_overview.rs` |
 | Terminal events | completed/failed/cancelled; manager removes handle; tracker keeps row | new server test + `intron-ui` unit |
 | Cancel | `^D` on selected running child; subtree; queued child | `intron-server/tests/subagents_cancel.rs` extension |
-| Index history | old index loads; children filter; model/effort defaults | `intron-core/tests/session_index.rs` |
-| Down gesture | end, mid-text, wrapped, multi-line, history, selection, shell | `intron-ui` unit |
-| Panel keys | Esc, Up/Down, Enter, s, ^D, ^A, ^C, printable | `intron-ui` unit |
-| Layout | panel height clamp; wrap/ellipsis/wide glyph | `intron-ui` unit |
+| Index history | old index loads; direct children filter; persisted model/effort; `run_end` status; `—` only when unknown | `intron-core/tests/session_index.rs` |
+| Down gesture | empty, no children, end, mid-text, wrapped, multi-line, history, selection, shell | `intron-ui` unit |
+| Panel keys | direct children only; Esc, Up/Down, Enter, s, ^D, ^A, ^C, printable | `intron-ui` unit |
+| Layout | panel height clamp; wrap/ellipsis/wide glyph; empty state | `intron-ui` unit |
 | Preview | fixture session; partial line; read-only open; scroll | `intron-ui` unit |
-| Full switch | idle child, running child, running sibling, cwd/project, back stack | new server test + `intron-ui` unit |
-| History entry | note JSON shape; append once; late note dropped; replay order | `intron-server` + `intron-core` + `intron-ui` |
+| Full switch | idle child, running child, running sibling, cwd/project, model/effort, back stack | new server test + `intron-ui` unit |
+| History entry | note JSON shape; append once; model eval rejected; late note dropped; message+note replay order | `intron-server` + `intron-core` + `intron-ui` |
 | History render | 3-row cap at 120/80/60; wide glyph; control chars | `intron-ui` unit |
 | Visual | panel and history at 120x40, 80x24, 60x20 | `just shot` / `just capture` |
 
@@ -1104,6 +1164,7 @@ PNGs and inspect:
 
 - the panel replaces the composer without losing the transcript or the below
   status row;
+- the empty state is shown on an empty composer with no children;
 - a long description truncates with `…`, not a clipped wide glyph;
 - the selected row is distinguishable without relying on colour alone;
 - the hint row is not clipped at 60 columns;
@@ -1133,36 +1194,29 @@ behaviour test can coexist with a broken screen.
   persisted transcript history entry with generic plugin append wiring; do not
   specialize the app to `turn-brief`; do not edit the user's config.
 
-### Open
+### Resolved defaults (2026-12-07)
 
-1. **Tree scope:** direct children only, or the full descendant tree (default
-   `subagentDepth` is 1)? Should the current session appear as the root row?
-   "Minimal single list" does not settle this.
-1. **Down boundary:** should Down open on an empty composer and when there are
-   no children (empty state), or only when there is text and at least one
-   child?
-1. **Interrupt scope:** should `^D` cancel only the selected child or its whole
-   subtree (matching parent abort)?
-1. **Full switch scope:** is same-cwd/same-project sufficient for the first
-   stage? The minimal design rejects cross-project attachment because
-   `Inner.cwd`/`project_id` are immutable. Should the next turn use the TUI's
-   current global model, or should the child's historical model be restored
-   (which needs per-session model persistence)?
-1. **Replay scope:** the TUI currently replays nothing. Should the history
-   work add full message replay (user/assistant/tool blocks) in the same
-   change, or is a message-plus-note replay sufficient for the first slice?
-   A notes-only replay does not satisfy "scrolls with the rest of the
-   messages".
-1. **History API shape:** is `(history/append! title text)` the right generic
-   bridge, and may a model `eval` append history, or only plugins/init? Should
-   `detail.format` stay `text/plain` in v1, or allow structured notes?
-1. **History visual:** is a muted system note with an accent title and a
-   three-row total cap right, or should a history block have a bordered panel
-   like `ShellBlock`? The cap is currently display-only; confirm the stored
-   body may be longer than three rows.
-1. **Persist status/model/effort:** for inactive rows and full switch, do we
-   add optional fields to `SessionInfo`/`SessionHeader`, or keep them live-only
-   and show `—` after restart?
+1. **Tree scope:** direct children only. The current session is not a root row;
+   deeper descendants are not rows.
+1. **Down boundary:** opens at the visual end even for an empty composer and
+   when there are no children. The empty state is `No active subagents`.
+1. **Interrupt:** `^D` cancels the selected child plus its subtree.
+1. **Full switch:** same cwd/project only. Use the child's persisted
+   model/effort when present, otherwise inherit the current selection. Keep a
+   `session_stack` of `{ session_id, selection }` and provide
+   `Alt+Left`/`/parent` as the return gesture.
+1. **Replay:** message-plus-note replay is required. Notes-only is not enough.
+1. **History API:** `(history/append! title text)` is for `Init` and `Plugin`
+   scopes only. A model `eval` (`Turn`) or REPL `Agent` append is rejected.
+1. **History visual:** muted system note with an accent title, a three-row
+   draw cap, and the full body persisted.
+1. **Persist status/model/effort:** persist optional `model`/`effort` on
+   `SessionInfo` and `SessionHeader`; derive status from `run_end`; show `—`
+   only when neither live nor persisted evidence exists.
+
+No open questions remain. The phased plan above reflects these defaults; new
+questions should be raised only if implementation uncovers a concrete
+constraint.
 
 ## Appendix: sources read
 
