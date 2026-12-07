@@ -1,12 +1,26 @@
-# Subagent overview, ACP, and the Brief footer
+# Subagent overview, ACP, and transcript history
 
-Status: research and design plan, 2026-12-07. Code read: intron-rs `17e6bdd`
-(`research/agent-overview-acp`). OpenCode read:
+Status: revised research and design plan, 2026-12-07. Code read: intron-rs
+`17e6bdd` (`research/agent-overview-acp`). OpenCode read:
 `/home/sshine/Projects/nursery/intron/opencode` at `045e9e3a23`.
 External protocol docs read on 2026-12-07; URLs are in the appendix.
 
 This is a plan, not an implementation. No product code or user configuration was
 changed.
+
+Maintainer decisions folded into this revision:
+
+- The overview is a minimal single list. No `Shell` or `Terminals` tabs.
+- Overview actions are interrupt, preview, full session switch, and show
+  inactive. Preview comes first; full switch is a second stage and is tested
+  successively. Broken historical children are left untouched.
+- The in-process `SubagentHost` stays. ACP is not a replacement. ACP is
+  archived and merged into A2A; evaluate A2A only if external or cross-host
+  agents become a goal.
+- The Brief is not a footer above the composer. It becomes a persisted
+  transcript history element that scrolls with the messages. The wiring is
+  generic for plugins that append history objects; it is not specialized to
+  `turn-brief`.
 
 The plan answers three separate questions:
 
@@ -14,8 +28,9 @@ The plan answers three separate questions:
    the composer open it?
 1. Does ACP (`agentcommunicationprotocol.dev`) fit intron's in-process
    `SubagentHost`, or is it only for external agents?
-1. How should the `turn-brief` footer move above the composer and wrap to at
-   most three lines?
+1. How should the Brief become a persisted transcript history entry that
+   wraps to at most three rows and replays on resume, with generic plugin
+   wiring?
 
 ## Summary
 
@@ -40,18 +55,18 @@ The plan answers three separate questions:
   `AgentEvent::Subagent` for terminal transitions. The manager currently knows
   only "child handle exists" and "join is not finished"; it does not record
   model, effort, queue-vs-run state, or start time.
-- **ACP does not fit `SubagentHost`.** ACP is an HTTP/REST agent-to-agent
-  protocol, not an in-process child contract. Mapping it to `SubagentHost`
-  would create two session models, lose intron's tool inheritance and local
-  transcript, and require a poller for remote runs. ACP was merged into A2A
-  and its repository was archived on 2025-08-27. If external-agent
-  interoperability becomes a goal, evaluate A2A v1.0 instead. A local
-  JSONL/Unix-socket transport is the cheaper path for cross-intron sessions.
-- **The Brief should move above the composer panel and wrap in the UI, not in
-  the plugin.** The plugin emits one long `Brief: ...` line on purpose; the UI
-  currently truncates every slot line to one row. Moving all `footer` slots
-  above the panel is layout-safe, but the three-line cap needs a decision:
-  per registered slot, or for the whole region.
+- **ACP stays out of `SubagentHost`.** The maintainer accepted the research:
+  ACP is an HTTP/REST agent-to-agent protocol, archived and merged into A2A.
+  The in-process `SubagentHost` is the right contract for intron's children.
+  Evaluate A2A v1.0 only if external or cross-host agents become a goal; a
+  local JSONL/Unix-socket transport is cheaper for cross-intron sessions.
+- **The Brief becomes a transcript history entry.** Append a generic `note`
+  entry to the session JSONL, render it through a placeholder block and a
+  custom `HistoryBlock` (the same ordering pattern as activities and shell
+  blocks), and replay it with the rest of the transcript. The plugin bridge
+  appends generic title/body objects; it does not know about `turn-brief`.
+  The current `footer` slot remains for other plugins and the user's config is
+  not edited.
 
 ## 1. Subagent overview
 
@@ -66,9 +81,9 @@ The plan answers three separate questions:
 | Lifecycle events | `AgentEvent::Subagent { session_id, parent_session_id, description, state }` (`crates/intron-core/src/event.rs:89-98`), sent at spawn (`subagent.rs:629-634`) and at terminal state (`:578-583`) | No timestamp, model, effort, or current tool; "started" is emitted before the concurrency permit |
 | TUI reaction | `SubagentNotes` only remembers the last state per child and prints one note (`crates/intron-ui/src/lib.rs:91-111`, `:2705-2718`) | No persistent rows, no selection, no actions |
 | Child transcript | Written through `on_message` / `on_run_end` (`subagent.rs:476-498`) | Child message/tool events are deliberately not sent to the parent's broadcast (`:500-503`), so a live "current tool" column is not available |
-| Child prompt | `child_prompt` puts the task in the system prompt (`subagent.rs:745-769`); `child_messages` starts empty (`:432-436`) | A separate agent is fixing the empty user message; overview preview depends on that fix |
+| Child prompt | At this worktree's `17e6bdd`, `child_prompt` still puts the task in the system prompt (`subagent.rs:745-769`) and `child_messages` starts empty (`:432-436`) | AGENTS.md now specifies the task is the child's first user message (a resumed child gets the follow-up as a new user message), because a provider rejects a context with no user/assistant message. The separate fix is expected to land; preview and replay assume it, so verify the fix is present before relying on a fresh child transcript |
 | Session switching | One `Worker` owns one session; `--session` selects it at boot (`crates/intron/src/main.rs:49-51`); `intron attach` talks to a socket (`:526+`) | The TUI has no in-process session switch or attach view |
-| Shell commands | `shell_running` is one bool (`lib.rs:142`); output lives in transcript `ShellBlock`s (`lib.rs:175`, `crates/intron-ui/src/shell_block.rs:39-67`) | No shell list/registry to populate a Shell tab |
+| Shell commands | `shell_running` is one bool (`lib.rs:142`); output lives in transcript `ShellBlock`s (`lib.rs:175`, `crates/intron-ui/src/shell_block.rs:39-67`) | No shell list/registry; this is why there is no Shell tab |
 | Terminals | Nothing | No PTY or terminal subsystem exists |
 
 The prior plan said to use promptui's `AgentOverview` (`docs/plans/rate-limits-and-subagents.md:83`, `:1084-1104`). That was a reasonable sketch, but the implemented async subagent contract changed:
@@ -79,6 +94,11 @@ The prior plan said to use promptui's `AgentOverview` (`docs/plans/rate-limits-a
   the child session file, not streamed into the widget;
 - there is still no session list or job service, which the old plan already
   noted (`docs/plans/rate-limits-and-subagents.md:768-772`).
+
+The maintainer's decision is a minimal single list, not the old plan's
+tabbed/full-screen `AgentOverview` surface. `Shell` and `Terminals` tabs are
+explicitly out of scope: intron has no shell registry or PTY terminal
+subsystem, so those tabs would import infrastructure that does not exist.
 
 ### 1.2 Proposed data model
 
@@ -216,8 +236,9 @@ from `run_end` or the event tracker is enough for v1.
 ### 1.3 Panel layout and rows
 
 Use a purpose-built `SubagentPanel` in `intron-ui`, replacing the composer
-panel while open. Keep the below-status row (spinner, path, session, context)
-and the plugin slots; only the editable input and its statusline disappear.
+panel while open. It is one list: no tab strip, no `Shell`, no `Terminals`.
+Keep the below-status row (spinner, path, session, context) and the plugin
+slots; only the editable input and its statusline disappear.
 
 ```text
 ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
@@ -247,6 +268,12 @@ and the plugin slots; only the editable input and its statusline disappear.
   `state_json["subagentsRunning"]`, which includes queued children.
 - **Selection:** one highlighted row using `theme.element_bg`, accent text for
   the selected row. Mouse selection is optional; keyboard first.
+- **Actions:** `^D` interrupt, `Enter` preview, `^A` show inactive. Full
+  session switch is a second-stage action inside the preview (`s`), not a
+  separate list key, so the preview path is exercised first.
+- **Broken historical children are left untouched.** A row whose session file
+  is missing or unreadable is shown as `Unknown`; preview and switch are
+  disabled. Do not repair, rewrite, or synthesize a missing transcript.
 - **No tokens or current tool in v1.** Both need data plumbing described
   above.
 
@@ -319,13 +346,14 @@ Key routing while open:
 
 | Key | Action |
 |---|---|
-| `Esc` | Close the panel, restore the composer with its draft intact |
+| `Esc` | In the list, close the panel and restore the composer draft. In the preview, return to the list |
 | `Up` / `Down` | Move selection; wrap or stop at ends (pick one; OpenCode wraps Down, closes on Up at first) |
 | `Enter` | Open the selected child transcript preview (see 1.6) |
+| `s` (preview) | Full-switch the TUI to the idle child session (second stage; see 1.7) |
 | `^D` | Cancel selected child, or its subtree (see 1.6) |
 | `^A` | Toggle active/inactive filter |
-| `PgUp` / `PgDn` | Scroll the list when it exceeds five rows |
-| `^C` | Close the panel, do not abort the parent (OpenCode binds Ctrl+C to close its composer) |
+| `PgUp` / `PgDn` | Scroll the list or preview when it exceeds the panel |
+| `^C` | Close the panel or return from preview, do not abort the parent (OpenCode binds Ctrl+C to close its composer) |
 | printable text | Close the panel and swallow the key; do not type into a hidden buffer |
 | `q` | Optional close shortcut; do not add if it conflicts with future search |
 
@@ -377,7 +405,7 @@ and reuse `MessageList`/`ScrollBox` only for the preview. Revisit
 `AgentOverview` if a future above-transcript tree view is wanted; it is a
 reasonable widget for that different surface.
 
-### 1.6 Actions: interrupt, preview, focus/attach
+### 1.6 Actions: interrupt and preview
 
 **Interrupt:** `^D` cancels the selected child when it is `Queued` or
 `Running`. A child may have its own children; the parent abort path already
@@ -386,49 +414,216 @@ cancels a whole tree (`Worker::abort` -> `cancel_tree`,
 `SubagentManager::cancel_subtree(session_id)` that marks the selected child and
 then its descendants, and expose it as `Worker::cancel_subagent`. A plain
 `cancel(id)` only marks one handle (`subagent.rs:640-650`). Report a failed
-cancel as a note, not a panic.
+cancel as a note, not a panic. Whether the list key cancels only the selected
+child or its subtree remains a maintainer question.
 
-**Preview (recommended v1 "open"):** load
-`Session::open(SessionIndex::path_for(&child_id))` and render the child's
-`context_messages()` in a `MessageList` inside the panel, with
-`ScrollBox` for scrolling. This is read-only and does not create a second
-`Worker`. `Session::open` reads the append-only file
-(`crates/intron-core/src/session.rs:234-260`); while the child is writing, a
-partially flushed last line can make the open fail. Catch that and show
-`transcript is being written; press r to retry` rather than losing the panel.
+**Preview (first stage):** load the child session read-only and render its
+messages in a `MessageList` inside the panel, with `ScrollBox` for scrolling.
+This does not create a second `Worker` and must not open the append writer.
 
-The preview depends on the child-message fix: today `child_prompt` puts the
-task in the system prompt and `child_messages` is empty
-(`subagent.rs:432-436`, `:745-769`), so a freshly spawned child transcript has
-no user message. The separate fix should land first if preview is in the same
-release.
+There is a trap in the current API: `Session::open` opens the JSONL file in
+append mode (`crates/intron-core/src/session.rs:234-260`), so using it for a
+preview would create a second writer. Add `Session::open_read_only` (or a
+reader that returns entries/header without a `writer`) and use that for
+preview. `Session::open` remains the attach path, where replacing the current
+session is deliberate.
 
-**Full attach/switch:** not in v1. The TUI owns one `Worker` and one session at
-a time; there is no in-process session switch. `session_focus`
-(`crates/intron-tools/src/runtime.rs:334-360`) only changes the runtime's
-project/session focus used by tools; it does not change what the TUI renders.
-Starting a second `Worker` for a child would conflict with the parent manager's
-open `Session` handle and the process-wide Scheme host. A future attach feature
-is a separate design: read-only view first, then a single-writer handoff.
+`Session::open` skips malformed body lines with a `tracing::warn`
+(`session.rs:257-269`), so a partially flushed last line does not fail the
+whole read. A header parse failure still fails. Show a broken/missing
+transcript as unavailable; do not repair it. While a child is writing, the
+preview is a snapshot; a note such as `transcript is being written; press r to retry` is enough.
 
-**Tabs:** do not add `Shell`/`Terminals` tabs in the first slice. Intron has no
-shell registry (only a `shell_running` bool and transcript `ShellBlock`s) and no
-PTY terminal subsystem. A Shell tab would be a list of past `!` blocks, not
-live shells; a Terminals tab has no data source at all. OpenCode's
-`Subagents | Shell | Scripts | Terminals` strip (`composer/index.tsx:83-117`,
-`composer/tabs.ts:7`) imports infrastructure intron does not have. Reserve a
-tab strip only if a real Shell tab is added later; with one tab, show just
-`Subagents` like OpenCode's fallback header.
+The preview depends on the child-message fix. AGENTS.md now specifies the task
+is the child's first user message, because a provider rejects a context with no
+user or assistant message; the worktree's current `17e6bdd` code still has the
+old `child_prompt`/empty `child_messages` path. Verify the fix is merged before
+relying on a fresh child preview.
 
-### 1.7 What must be built
+**Full switch (second stage)** is designed separately in 1.7. It is not part of
+the preview release; preview is implemented and tested first, then switch is
+added and tested successively.
+
+### 1.7 Full session switch
+
+This is the minimal in-place design for switching the TUI to an idle child
+session and back. It is deliberately narrower than "open any session".
+`WorkerOptions.session_id` selects the session at boot
+(`crates/intron-server/src/lib.rs:45-53`); `attach_session` changes it without
+constructing a second `Worker`.
+
+#### What can be replaced in place
+
+`Worker` is a handle over `Arc<Inner>`. The root session is
+`Inner.session: Arc<Mutex<Session>>` (`crates/intron-server/src/lib.rs:75`);
+clones of that `Arc` exist in the running agent's `on_message`/`on_run_end`
+closures (`lib.rs:554-572`). Replacing the `Session` *contents* through the
+existing `Arc` is therefore safe only when no run is active. Replacing the
+`Arc` itself would leave old closures writing to the old session, and a second
+`Session::open` would create a second append writer.
+
+The handoff is:
+
+```rust
+impl Worker {
+    /// Replace the current session with an idle child, in place.
+    pub fn attach_session(&self, session_id: &str) -> Result<()>;
+}
+```
+
+Preconditions, checked before touching anything:
+
+1. `!self.is_busy()`; no run owns the session.
+1. No child is running, queued, or still finishing delivery. A running child
+   has its own writer; a sibling completion could also try to deliver a
+   background result while the TUI is elsewhere. This is the single-writer
+   rule. The selected child may be completed/idle. Note that
+   `SubagentManager::running()` is not sufficient by itself: the manager
+   removes the handle at `subagent.rs:542` *before* it clears scopes, emits the
+   terminal event, and delivers the background result (`:542-615`). Add a
+   quiescence check (or keep a task guard/counter until the task returns) and
+   wait for it before swapping.
+1. The selected session exists in `SessionIndex` and its file opens with a
+   clean tail. `Session::open` skips malformed body lines and then opens an
+   append writer at EOF (`session.rs:254-267`), so a truncated last line could
+   be concatenated by the next append. Attach should use an append-open that
+   refuses a malformed tail; preview uses `open_read_only` and may skip it.
+   Broken historical children are left untouched, not repaired.
+1. The session's `cwd` and `project_id` equal the current worker's. Child
+   sessions inherit both, so this is true for this feature; arbitrary
+   cross-project attachment is out of scope because `Inner.cwd` and
+   `Inner.project_id` are immutable (`lib.rs:78-79`).
+1. No steering/follow-up messages are queued; the abort flags are reset.
+1. `App` additionally requires `!shell_running`; the worker does not own the
+   UI's shell flag. The switch action is refused while a `!` command runs.
+
+The swap:
+
+```rust
+let mut next = Session::open(SessionIndex::path_for(session_id))?; // append writer
+// Validate header cwd/project and leaf.
+let mut current = self.inner.session.lock()?;
+*current = next;
+// Update the process-wide context that reads the session identity:
+// - HostState.session_id, cwd, project_id (new setter)
+// - RuntimeState.focus.session_id (project stays)
+// - prompt project_context (or build it dynamically)
+// - Inner.project_id / cwd stay, because they must match.
+```
+
+`App` should call `attach_session` off the event loop (a `spawn_blocking` or a
+small mpsc request/response task) because `Session::open` reads and parses the
+whole JSONL file. Only reset the UI after the worker reports success.
+
+`Worker::session_id`, `session_file`, `state_json`, and the tool context all
+read the current session dynamically, so they follow the swap. `Inner.prompt`
+currently bakes `session: {session_id}` in at boot (`lib.rs:206-213`); move that
+section into `build_prompt` or update it during attach. `HostState` has no
+setter for `session_id`, `cwd`, or `project_id` (`crates/intron-scheme/src/host.rs:43-48`);
+add one and hold the Scheme lock only for the writes. Do not clear `Agent`
+scopes on switch: registrations are process-wide and a switch is not an
+isolation boundary. A child's `Agent(child)` scope was already cleared when its
+run ended; the parent's registrations must survive a round trip.
+
+`session_focus` is not a substitute. It only changes the runtime focus used by
+tools (`crates/intron-tools/src/runtime.rs:334-360`); it does not replace the
+`Session`, the Scheme host session id, or the rendered transcript.
+
+#### What `App` must reset
+
+After `attach_session` succeeds, the TUI must not keep any block or pointer
+addressed to the old session. `App` owns one `MessageList`, activity map,
+markdown masks, activity click areas, shell blocks, selection/snapshot, and
+status values. Reset:
+
+| State | Action |
+|---|---|
+| `messages` | New empty `MessageList`, then replay the new session's entries |
+| `activities`, `markdown_masks`, `activity_areas`, `shell_blocks` | Clear |
+| `history_blocks` (new, see 3) | Clear, then replay |
+| `current_activity`, `thought_block`, `turn_prose`, `thought_text`, `thought_started`, `tool_items` | Reset to idle |
+| `assistant_index`, `assistant_text`, `assistant_width`, `assistant_dirty` | Reset |
+| `scroll`, `scroll_accumulator` | Reset to bottom/follow |
+| `selection`, `transcript_snapshot`, `last_click` | Cancel/clear |
+| `input` | Clear the draft; keep user history/kill ring unless per-session drafts are added |
+| `input_state.history` | Keep: it is user-level, not session-level |
+| `busy`, `shell_running`, `shell_mode` | Must already be idle/false; set `busy=false`, `activity="ready"` |
+| `spinner_started` | Reset only when a run starts |
+| `model_picker`, `effort_picker`, `agent_picker`, `argument_completion`, `command_popup`, `overview` | Close |
+| `session_id`, `cwd`, `context_tokens`, `context_window` | Read from the new `Worker`/session; reset tokens to 0 |
+| `model`, `effort`, `agent` | Refresh from `Worker`; these are global settings, not per-session |
+| `scheme_generation`, `scheme_status`, `footer_lines`, `composer_lines` | Let the next sampler refresh them |
+| `flash`, `pending_title`, `quit_modal` | Clear |
+| `clear_screen` | Set true to repaint from scratch |
+
+`App.events` stays subscribed. The broadcast sender is process-wide; after an
+idle-only switch there should be no old run events, but drain `try_recv` before
+the reset and ignore subagent events whose `parent_session_id` is not the new
+current session. Do not resubscribe: that would lose events for the new session.
+
+The composer draft is the one user-visible state that needs a decision. The
+minimal choice is to clear it (the draft belonged to the old session), keep the
+global input history, and note that per-session drafts are future work. The
+overview closes on switch so it cannot point at the old root.
+
+#### Switching back
+
+Keep a small `session_stack: Vec<String>` in `App`. Attaching to a child pushes
+the current session id; attaching to the parent pops. Add a way back that does
+not overload typing:
+
+- `Alt+Left` / `/parent`: pop and attach the previous session when idle.
+- In the child, the overview lists the child's own children, not the parent;
+  the back action is the stack, not `session_focus`.
+
+The parent session is reopened with `Session::open`; its append writer is
+recreated. The parent transcript is replayed from its JSONL. A run started in
+the child must finish before switching back (precondition 1).
+
+#### Model, provider, and effort
+
+`Settings.model`, `provider`, and effort are global, not per-session
+(`crates/intron-core/src/settings.rs`; `Inner.settings`). The child inherited
+the parent's model at spawn, but a full switch does not restore a historical
+model. The minimal design therefore says: after switching, the next turn uses
+the TUI's current model/provider/effort. Persisting a per-session model and
+switching it on attach is separate work; if the overview shows model/effort,
+mark it as historical metadata, not a promise that the next turn uses it.
+
+#### Why not start a second `Worker`
+
+A second `Worker` for the child would boot a second Scheme kernel, but the
+Scheme host is process-wide (`SchemeKernel::boot` calls `install` and rejects a
+second host, `crates/intron-scheme/src/kernel.rs:82-101`), and the child's
+`Session` already has a writer in the parent manager. A second `Worker` is not
+a safe or cheap attach mechanism.
+
+#### Tests for the staged switch
+
+1. Preview only: open, scroll, Esc back; no session id change.
+1. Switch to an idle completed child; assert `Worker::session_id` and
+   `state_json()["sessionId"]` change; the child file is appended by the next
+   prompt, not the parent file.
+1. Switch back; assert the parent file is appended and the child file is not.
+1. Reject a switch while the selected child is running.
+1. Reject a switch while a sibling child is running (single writer).
+1. Reject a different cwd/project session.
+1. Assert `(host/session-id)` changes and returns after switching back.
+1. Assert popups, activities, selection, and old transcript blocks are gone
+   after the reset, and the replayed transcript is in JSONL order.
+1. Run 1-3 successively in one test binary; do not test full switch before
+   preview is green.
+
+### 1.8 What must be built
 
 | Layer | Change | Why |
 |---|---|---|
-| `intron-server` | `SubagentInfo` snapshot; metadata/state/start time in `ChildHandle`; `cancel_subtree`; `Worker::{subagent_snapshot, session_children, cancel_subagent}` | Overview needs live state and history; no public list today |
-| `intron-core` | Optional `model`/`effort` on `SessionInfo` and `SessionHeader`; shared status mapping helper | Historical rows and consistent `Limit` handling |
-| `intron-ui` | `SubagentPanel` state and renderer; Down predicate; overlay routing; preview loader | The actual UI |
-| `intron-server/tests` | A new `subagents_overview.rs` binary (one Worker per binary) | Prove queued/running/terminal snapshots and cancel |
-| `intron-ui` tests | Pure tests for the Down predicate, filtering, formatting, and row rendering | No second `Worker::new` in the UI test binary |
+| `intron-server` | `SubagentInfo` snapshot; metadata/state/start time in `ChildHandle`; `cancel_subtree`; `Worker::{subagent_snapshot, session_children, cancel_subagent}`; `Worker::attach_session` | Overview and full switch need live state and a safe session handoff; no public list or attach today |
+| `intron-core` | `Session::open_read_only`; optional `model`/`effort` on `SessionInfo` and `SessionHeader`; shared status mapping helper; generic `note` entry constructor | Preview must not open an append writer; historical rows and consistent `Limit` handling; history persistence |
+| `intron-scheme` | `set_session_context`/host session-id setter; generic `history/append!` bridge; docs | Full switch updates `(host/session-id)` and `host/cwd`; plugins append history generically |
+| `intron-ui` | `SubagentPanel` state and renderer; Down predicate; overlay routing; preview loader; full-switch reset; generic `HistoryBlock` and transcript replay | The actual UI and history surface |
+| `intron-server/tests` | A new `subagents_overview.rs` binary (one Worker per binary) for snapshot/attach; history bridge tests | Prove queued/running/terminal snapshots, attach preconditions, JSONL append |
+| `intron-ui` tests | Pure tests for the Down predicate, filtering, formatting, row rendering, history wrapping, replay | No second `Worker::new` in the UI test binary |
 
 ## 2. ACP assessment
 
@@ -476,10 +671,13 @@ protocol.
 
 ### 2.2 Does it fit intron?
 
+The maintainer's decision: keep the in-process `SubagentHost`. ACP is not a
+replacement for it.
+
 | Use | Fit | Reasoning |
 |---|---|---|
-| (a) In-process child agents (`SubagentHost`) | **No** | `SubagentHost` is a local spawn/cancel contract returning an intron session id (`crates/intron-core/src/subagent.rs:33-64`). ACP runs are remote HTTP resources with their own run ids, sessions, and auth. Mapping `spawn` to `POST /runs` would create a local child session with no local agent, no inherited tool registry, and no child transcript; the result would need a poller or webhook to call `deliver_background`. `cancel` maps to a remote cancel request, not an atomic the in-process agent loop checks. Depth/concurrency and permissions would be local fiction. |
-| (b) External/remote agents | **Adapter only** | ACP is the right shape for delegating a whole task to another vendor's agent. But it should be a `remote_agent` tool (or a separate delegation feature), not a `SubagentHost`. It must surface that the remote agent has its own tools, no intron permission policy, no local transcript, and only text/artifact output. |
+| (a) In-process child agents (`SubagentHost`) | **No; keep the local host** | `SubagentHost` is a local spawn/cancel contract returning an intron session id (`crates/intron-core/src/subagent.rs:33-64`). ACP runs are remote HTTP resources with their own run ids, sessions, and auth. Mapping `spawn` to `POST /runs` would create a local child session with no local agent, no inherited tool registry, and no child transcript; the result would need a poller or webhook to call `deliver_background`. `cancel` maps to a remote cancel request, not an atomic the in-process agent loop checks. Depth/concurrency and permissions would be local fiction. |
+| (b) External/remote agents | **Only if it becomes a goal** | ACP is the right shape for delegating a whole task to another vendor's agent. If this becomes a product goal, it should be a `remote_agent` tool (or a separate delegation feature), not a `SubagentHost`. It must surface that the remote agent has its own tools, no intron permission policy, no local transcript, and only text/artifact output. |
 | (c) Cross-intron-instance communication | **No, overkill** | intron already speaks JSONL over a Unix socket: `intron serve` and `intron attach` (`crates/intron-server/src/serve.rs:85-175`, `crates/intron/src/main.rs:526+`). It supports `ping`, `get_state`, `get_messages`, `get_entries`, `get_models`, `list_sessions`, `prompt`, `steer`, `follow_up`, `abort`, `set_model`, and `eval`. A local socket plus filesystem permissions is cheaper and preserves local session semantics. ACP would add HTTP, auth, and a second session model for no local benefit. |
 
 A concrete mismatch: ACP's `RunCreateRequest` has no standard fields for
@@ -505,18 +703,18 @@ format.
 
 ### 2.4 Recommendation
 
-Do **not** implement ACP in intron now.
+Do **not** implement ACP in intron now. Keep the in-process `SubagentHost`;
+there is no "replace it with ACP" option.
 
 - It does not fit the in-process `SubagentHost`.
-- It is archived and merged into A2A; new code should target A2A if external
-  interoperability is the goal.
+- It is archived and merged into A2A; new code should target A2A only if
+  external or cross-host agents become a goal.
 - Cross-intron communication already has a cheaper transport in the Unix
   socket.
 - The UI problem in this plan (seeing and interrupting local children) is
   solved entirely by the local manager/session index; ACP adds nothing to it.
 
-If the maintainer wants to "test ACP" for learning or evaluation, keep it
-outside product code:
+If learning ACP still has value, keep it outside product code:
 
 1. Run the official Python echo agent with `uv`/`acp-sdk` from the quickstart.
 1. Exercise `GET /agents`, `POST /runs` in `sync`, `async`, and `stream` modes,
@@ -524,15 +722,15 @@ outside product code:
 1. Record what maps cleanly and what does not. Do not add an ACP dependency to
    intron.
 
-If external agents become a product goal, evaluate A2A v1.0 first and design a
-`remote_agent` tool with explicit auth, cancellation, artifact handling, and a
-clear warning that the remote agent does not use intron's tools or permission
-policy. A future `SubagentHost` adapter could be considered only if the child
-session remains a faithful mirror of the remote run; do not fake a local agent.
+If external or cross-host agents become a product goal, evaluate A2A v1.0
+first and design a separate `remote_agent` tool with explicit auth,
+cancellation, artifact handling, and a clear warning that the remote agent does
+not use intron's tools or permission policy. Do not replace `SubagentHost` with
+a remote protocol or fake a local child from a remote run.
 
-## 3. Brief footer layout
+## 3. Brief as transcript history
 
-### 3.1 Current behaviour
+### 3.1 Current behaviour and the missing replay path
 
 `turn-brief.scm` registers the `footer` slot and returns one long line:
 
@@ -542,203 +740,252 @@ session remains a faithful mirror of the remote run; do not fake a local agent.
 
 The plugin caps the text at 400 characters and flattens newlines/tabs to spaces
 (`brief-line` and `single-line` in
-`~/.config/intron/plugins/turn-brief.scm`). The UI then:
+`~/.config/intron/plugins/turn-brief.scm`). The UI flattens every footer slot
+into one `Vec<String>` in the sampler (`crates/intron-ui/src/lib.rs:593-606`),
+computes height as `lines.len().min(6)` (`:837-839`), and renders one truncated
+row per line (`:841-856`). The Brief is therefore one clipped row below the
+composer.
 
-- flattens every footer slot into one `Vec<String>` in the sampler
-  (`crates/intron-ui/src/lib.rs:593-606`);
-- computes height as `lines.len().min(6)` (`:837-839`);
-- renders one row per line, prefixed with a space and truncated to the area
-  width (`:841-856`).
+The maintainer's decision changes the target: the Brief is not a footer. It is
+a persisted history element in the transcript, so it scrolls out of view with
+the messages and comes back on resume.
 
-So the brief is one row below the composer, clipped. This is independent of the
-plugin's 400-character cap.
+There is a second, larger finding. **The TUI does not replay a session at all
+today.** `App::new` creates an empty `MessageList`
+(`crates/intron-ui/src/lib.rs:295`), and `Worker::messages()` is used only by
+the `/recap` command (`:2493-2512`). `Session::context_messages` filters to
+`kind == "message"` for the model (`crates/intron-core/src/session.rs:346-352`),
+but nothing maps `Session::path_entries()` into TUI blocks. A note-only replay
+would therefore look like a floating Brief without the conversation it
+summarizes. The history feature needs a generic transcript replay path, or at
+minimum replay of all message and note entries in JSONL order, not just the
+new note kind.
 
-Current vertical order (`lib.rs:731-742`):
+### 3.2 Target design
 
-```text
-transcript
-panes
-composer panel (input + statusline)
-below status row (spinner/path/session/context)
-footer slots          <-- Brief is here, one clipped row
-composer slots
-```
-
-There is also a documentation drift: `docs/plugins.md:63` says `footer` is
-"below the transcript" and `composer` is "above the prompt", and line 84 caps
-both at six lines. In the implementation both are below the composer panel.
-`examples/plugins/session-location.scm` even says "above the composer" while
-registering `composer`. Fixing that drift is separate from the Brief, but it
-affects the naming decision.
-
-### 3.2 Options
-
-**Option A: move the `footer` region above the composer panel.**
+Add a generic **history note** entry and a generic **history block** in the
+transcript. The app has no knowledge of `turn-brief`; any plugin can append a
+title/body object.
 
 ```text
-transcript
-panes
-footer slots          <-- moved; Brief wraps here
-composer panel
-below status row
-composer slots
+User  ...
+Assistant  ...
+Brief  The parser test now covers the empty-input case...   (up to 3 rows)
+Assistant  ...
 ```
 
-- Pros: no plugin change; all footer plugins benefit; the Brief is directly
-  above the input; the `footer` name still means "below the transcript"; the
-  total fixed height is unchanged, only the order moves.
-- Cons: `sessions-overview` (five rows) and any other footer plugin also move
-  and can push the composer down; popups anchored at the panel top will cover
-  the footer; the region name is now slightly misleading.
+The entry is append-only in the session JSONL. It is not a `Message`, so it
+never enters `Session::context_messages` or the provider context. It is an
+ordered transcript object, not a slot and not a status item.
 
-**Option B: add a new region (`above` or `brief`) and keep `footer` where it
-is.**
+### 3.3 Session entry shape
 
-- Pros: only the Brief moves; `sessions-overview` keeps its current place; the
-  three-line cap can be specific to the new region; no semantic change to
-  `footer`.
-- Cons: requires a one-line change to `turn-brief.scm` (from `"footer"` to
-  `"above"`), which this research task deliberately does not make; adds a third
-  slot region to document and test; the user's config must change once.
-
-**Option C: put the Brief inside the composer panel, immediately above the
-input.**
-
-- Pros: visually part of the composer; no new region; works with the existing
-  footer registration if the app special-cases it.
-- Cons: changes `composer_panel_height` and the input area; a variable-height
-  brief makes the panel jump; popups anchored at the panel top cover it; it
-  mixes a transcript summary into the editable surface. Not recommended.
-
-### 3.3 Recommendation
-
-- If the maintainer is willing to move all footer slots: **Option A**. It is
-  layout-safe and requires no plugin edit. Keep the `footer` name for
-  compatibility, and document that it is now "above the composer" rather than
-  "below the composer". If a rename is wanted, accept `above-composer` as an
-  alias while keeping `footer`.
-- If only `turn-brief` should move: **Option B**. Add an `above` region with a
-  three-row cap and change only the Brief registration. This avoids surprising
-  `sessions-overview` users.
-
-A hybrid is possible but not recommended: move `footer` above the panel and
-add a separate capped `brief` region later. That creates two nearly identical
-regions.
-
-### 3.4 Exact layout and wrapping
-
-For Option A, the change is a reorder in `draw` and a width-aware height:
+Reuse the existing flexible `Entry` fields rather than adding a large new
+schema. `Entry` already has `kind`, `summary`, `detail`, `key`, and an `extra`
+map (`crates/intron-core/src/session.rs:72-101`). Add a constructor:
 
 ```rust
-let footer_rows = slot_rows(&self.footer_lines, area.width, SLOT_ROWS_PER_SLOT);
-let footer_height = u16::try_from(footer_rows.len()).unwrap_or(u16::MAX).min(6);
-let chunks = Layout::vertical([
-    Constraint::Min(3),                 // transcript
-    Constraint::Length(pane_height),    // Scheme panes
-    Constraint::Length(footer_height),  // moved footer
-    Constraint::Length(panel_height),   // composer
-    Constraint::Length(1),              // below status
-    Constraint::Length(composer_height),// composer slots
-])
-.split(area);
-```
-
-Render `footer_rows` into `chunks[2]`, the panel into `chunks[3]`, the below
-status into `chunks[4]`, and the composer slots into `chunks[5]`. The panel's
-`input_area`, `composer_status_area`, and `composer_gap_area` are derived from
-`chunks[3]` exactly as today (`lib.rs:744-762`).
-
-Wrapping helper (pure, so height and render cannot disagree):
-
-```rust
-const SLOT_ROWS_PER_SLOT: usize = 3;
-const SLOT_ROWS_TOTAL: usize = 6;
-
-/// Wrap each registered slot to the region width and cap it. A clipped final
-/// row always ends in an ellipsis. The caller renders each row with one
-/// leading space.
-fn slot_rows(slots: &[(String, Vec<String>)], width: u16, cap: usize) -> Vec<String> {
-    let inner = width.saturating_sub(2).max(1);
-    let mut rows = Vec::new();
-    for (_, lines) in slots {
-        let mut wrapped_rows = Vec::new();
-        for line in lines {
-            for wrapped in wrap_line_strs(line, inner) {
-                wrapped_rows.push(wrapped.to_string());
-            }
-        }
-        let total = wrapped_rows.len();
-        let keep = total.min(cap);
-        for (index, mut row) in wrapped_rows.into_iter().take(keep).enumerate() {
-            if index + 1 == keep && keep < total {
-                // Reserve one cell for the ellipsis; truncate_width only adds
-                // one when the row itself is wider than the budget.
-                row = truncate_width(&row, inner.saturating_sub(1) as usize);
-                if !row.ends_with('…') {
-                    row.push('…');
-                }
-            }
-            rows.push(row);
-        }
-    }
-    rows.truncate(SLOT_ROWS_TOTAL);
-    rows
+impl Entry {
+    pub fn note(
+        id: impl Into<String>,
+        parent_id: Option<String>,
+        title: impl Into<String>,
+        text: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self;
 }
 ```
 
-The current `SchemeSnapshot.footer` is a flat `Vec<String>` (`lib.rs:3600`),
-so this signature requires keeping each slot's `(name, lines)` pair. If that
-change is too large for the first slice, use a whole-region variant that takes
-`&[String]` and caps the flattened rows instead.
+The persisted line is:
 
-Use promptui's `wrap_line_strs` (already used by `activity.rs` and
-`shell_block.rs`) so CJK/emoji width is handled by the same algorithm as the
-rest of the UI. Render each row with `Paragraph` at `x + 1` and
-`width - 2`; do not call `truncate_width` again on the row.
+```json
+{
+  "id": "intr_...",
+  "parentId": "intr_previous_leaf",
+  "timestamp": "2026-12-07T09:41:00Z",
+  "type": "note",
+  "summary": "The parser test now covers the empty-input case.",
+  "detail": {
+    "title": "Brief",
+    "source": "plugin:turn-brief",
+    "format": "text/plain"
+  }
+}
+```
 
-Cap semantics:
+- `kind` is the generic `note`; `summary` is the body; `detail.title` is the
+  optional label; `detail.source` records the plugin/owner; `detail.format` is
+  `text/plain` in v1.
+- `message` is absent. `parent_id` is the current leaf at append time, so the
+  note participates in the append-only tree and sits at the right point in the
+  path.
+- Old readers are unaffected: `context_messages` filters `kind == "message"`,
+  `RecapFacts` skips entries without a message
+  (`crates/intron-core/src/recap.rs:20-52`), and unknown `kind`/`detail` values
+  are preserved. This is the forward-compatibility rule already documented for
+  `Entry` (`session.rs:72-75`).
+- Do not store the full text only in `detail`; `summary` is the established
+  display field, and it keeps the entry readable by existing tooling.
 
-- **Per-slot (recommended if Option A):** three wrapped rows per registered
-  slot, total still six. This requires keeping `(name, lines)` per slot instead
-  of flattening in `SchemeSnapshot.footer` (`lib.rs:605`). `slot_rows` then
-  takes `&[(String, Vec<String>)]`.
-- **Whole region (simplest):** three wrapped rows total for the moved footer.
-  The Brief works; `sessions-overview` loses two of its five rows.
-- **No cap change:** wrap but keep the existing six-row region cap. The Brief
-  can occupy up to six lines, not the requested three.
+The bridge/API should reject an empty body and sanitize control characters
+before appending. The renderer caps display, but the JSONL should not contain
+terminal escape sequences.
 
-The requirement says "at most 3 lines"; that is a per-Brief cap, so per-slot is
-the faithful reading. Confirm whether other footer slots share it.
+### 3.4 Generic plugin bridge and live append
 
-### 3.5 Risks and edge cases
+Add a Scheme bridge in `(intron host)`:
 
-- **Popups cover the Brief.** Model/effort/agent pickers and command popups
-  grow upward from `panel_area.y` (`lib.rs:803-823`). With the footer above the
-  panel, they will cover the Brief. Acceptable; do not re-anchor popups unless
-  the Brief must stay visible during selection.
-- **Narrow terminals.** Three wrapped rows at 60 columns can show only a few
-  words; still more than today's one clipped row. Use display-width wrapping,
-  not character count.
-- **Wide glyphs.** The existing `truncate_width` is display-width aware
-  (`lib.rs:3340-3359`); use it for the ellipsis row instead of slicing bytes.
-- **Dynamic height.** The composer shifts down when the brief appears at
-  `run-end` and back up when it clears on `run-start`. This is already true of
-  the footer's existence; wrapping makes it up to three rows. Do not reserve
-  empty rows permanently.
-- **Region cap.** The existing six-row cap is for the whole flattened region.
-  Per-slot caps need the slot boundaries preserved. Do not silently cap
-  `sessions-overview` to three unless the maintainer chooses whole-region.
-- **Documentation drift.** If only `footer` moves, `composer` slots remain
-  below the panel while `docs/plugins.md` says they are above. Either move
-  `composer` too (a larger visual change) or fix the docs in the same change.
-- **Plugin contract.** `register-slot!` accepts only `"footer"` and
-  `"composer"` (`crates/intron-scheme/src/plugin.rs:476-500`). A new region
-  needs a bridge change, docs, and a test; an alias needs a compatibility
-  rule.
+```scheme
+(history/append! title text)
+```
+
+- `title` may be `""` for an untitled note.
+- The bridge records `host.current_plugin_name()` and `host.current_scope()` as
+  `source`; it does not know about `turn-brief`.
+- It must not write the session file from the Scheme task. The Scheme host is
+  process-wide and the `Worker` owns the single writer.
+
+Proposed path:
+
+1. The bridge pushes a `HistoryNote { title, text, source, session_id }` onto a
+   `HostState.pending_history: Mutex<Vec<HistoryNote>>` queue. Capture
+   `session_id` at append time so a note cannot silently land in a different
+   session after a switch.
+1. A `Worker` task (or the next `Worker::flush_history()` call) drains the
+   queue. It drops a note whose captured `session_id` is not the current
+   session, with a warning, rather than writing it into the wrong transcript.
+1. `Worker::append_note` locks the current `Session`, calls
+   `session.append(Entry::note(...))`, touches the session index, and
+   broadcasts a new `AgentEvent::History { entry }` variant.
+1. The TUI handles `AgentEvent::History` by pushing a placeholder block and a
+   `HistoryBlock` (see 3.5). The RPC/JSONL clients see the same event; this is a
+   protocol addition and needs a version note/bump.
+
+Why a queue and a worker task rather than the existing `SchemeSnapshot.notes`
+path? `notes` are transient UI lines drained by the sampler
+(`crates/intron-ui/src/lib.rs:584-620`, `:616`). A history note must persist in
+headless/RPC runs too, and must be appended exactly once. The queue-plus-worker
+path gives one writer and one event, with no UI dependency.
+
+The `session_id` tag is a safeguard, not a lock. Full switch is idle-only
+(1.7), so a concurrent switch and append should be rare; dropping a late note is
+preferable to writing it into the wrong JSONL.
+
+### 3.5 Rendering: placeholder plus a generic history block
+
+Use the same ordering pattern as activities and shell blocks, not a new
+promptui `ContentBlock` variant.
+
+- `App` gains `history_blocks: RefCell<HashMap<usize, HistoryBlock>>`.
+- On replay or a live `History` event, push an empty system placeholder:
+  `self.messages.push(UiMessage::plain(Role::System, String::new()))`, then
+  insert the `HistoryBlock` at that block index. This is exactly what
+  `push_activity` and `push_shell_block` do (`crates/intron-ui/src/lib.rs:2782-2806`),
+  and the transcript already dispatches custom blocks by index before matching
+  the promptui `ContentBlock` (`crates/intron-ui/src/transcript.rs:666-674`,
+  `:796-834`).
+- `Transcript::new` gains a `history_blocks` argument and checks it in both
+  `block_height` and `render_scrolled`, before the `ContentBlock` match.
+- `HistoryBlock { title: String, text: String }` has `height(width)` and
+  `render(...)`. Format `title: text` when the title is non-empty, otherwise
+  the text alone; wrap the whole string with promptui `wrap_line_strs` and cap
+  the block at three visual rows. Store the full text; the cap is
+  display-only.
+- Style it as a muted system note with an accent title, not a bordered panel.
+  It should read like history, not like a tool result or the composer. Mark its
+  rows selectable in the selection mask, and do not hand-draw wide glyphs.
+
+Why not use a plain `ContentBlock::Message { role: Role::System, ... }`?
+`MessageList` has `Role::System` and wraps text
+(`~/.cargo/git/checkouts/promptui-*/e9741b1/crates/promptui-core/src/widgets/message_list.rs:47-77`),
+but it has no width-aware three-row cap; pre-truncating at append time would
+use the wrong width after a resize. The placeholder + custom block gives a
+width-aware cap and keeps the generic block type out of promptui.
+
+Why not add `ContentBlock::Note` to promptui? It would require an upstream
+widget change and a pinned-revision bump, and the existing activity/shell-block
+pattern already solves ordering and custom height. Keep promptui generic.
+
+Why not the old footer slot? Slots are sampled display strings, not ordered
+session entries; they cannot replay, scroll, or survive resume. Keep the
+`footer`/`composer` slot registries for other plugins; do not route history
+through them.
+
+### 3.6 Replay on resume
+
+Add `Worker::transcript_entries() -> Vec<Entry>` (or expose `path_entries` from
+the locked session) and replay it in `App::new` before the first draw.
+
+A minimal generic replay:
+
+- `kind == "message"`: push a `UiMessage` with the matching role. Plain text is
+  enough for v1; assistant Markdown can reuse the existing markdown renderer,
+  and tool-call/tool-result blocks can be rendered as compact system/activity
+  items. Do not invent content that is not in the JSONL.
+- `kind == "note"`: push a placeholder and a `HistoryBlock` from `summary` +
+  `detail.title`; this is the Brief.
+- `kind == "run_end"` / `"recap"`: skip for transcript display; they are model
+  bookkeeping. A future recap view can use them.
+- Unknown/malformed kinds: skip and log. Broken historical children are left
+  untouched (maintainer decision); do not repair old files.
+
+If full message replay is considered too large for the first slice, it is still
+the honest prerequisite for "the Brief scrolls with the rest of the messages".
+A note-only replay is a fallback that should be labelled as incomplete; it does
+not meet the stated ordering requirement.
+
+Replay must not duplicate a live event. The app reads the file once at startup;
+`AgentEvent::History` is only for appends after that point. If the UI is
+restarted while a plugin task is appending, the queue/session lock decides the
+ordering; the next replay reads whatever was durably appended.
+
+### 3.7 `turn-brief` migration
+
+Do not edit `~/.config/intron/plugins/turn-brief.scm` in this work. The user's
+plugin keeps its footer until they choose to migrate.
+
+Repository migration (`examples/plugins/turn-brief.scm` in a later
+implementation change):
+
+- Replace the `register-slot! "footer"` registration with a
+  `history/append!` at the end of `run-end`, when the generated reply is ready.
+- Store the full reply (or keep the existing 400-character bound); the history
+  block caps display at three rows. Do not pre-wrap to a terminal width in
+  Scheme; the UI knows the current width.
+- The `/brief` command appends a history note for the session summary instead
+  of returning a transient system string.
+- Keep the existing model-selection options and error handling; only the
+  delivery surface changes.
+
+The generic bridge means a future plugin can append any note (for example a
+review summary or a migration warning) without a new UI feature. `turn-brief`
+is the first caller, not a special case.
+
+### 3.8 Risks and edge cases
+
+- **Writer ownership.** The queue must append through `Worker`, never directly
+  from Scheme. A second `Session::open` is a second writer.
+- **Session switch.** Tag notes with the session id captured at append time;
+  drop a late note for another session rather than writing it into the wrong
+  JSONL.
+- **Replay scope.** The current TUI has no replay; adding it is a prerequisite
+  for the ordering promise. Replay must be ordered by `Entry::path`, not by
+  file order after a fork.
+- **Width changes.** Compute the three-row cap at draw time; never persist a
+  width-dependent truncation.
+- **Wide glyphs and control characters.** Use `wrap_line_strs`/display width;
+  strip terminal escapes and reject control characters at the bridge.
+- **Protocol surface.** `AgentEvent::History` is a new serialized variant; RPC
+  clients and tests need the version note. Do not reuse `MessageUpdate::Unknown`.
+- **Long notes.** Store the full body; cap display. If storage becomes a
+  concern, the plugin can bound the body, but the UI must still cap.
+- **User config.** Leaving the footer plugin untouched means the old footer
+  still appears below the composer until the user migrates. That is expected;
+  do not silently rewrite their config.
 
 ## 4. Phased implementation plan
 
-### Phase 0: data plumbing (no visible UI)
+### Phase 0: overview data plumbing (no visible UI)
 
 - Add `SubagentInfo`/`SubagentState` and the manager snapshot; store
   description, agent, model, effort, depth, state, and start time in
@@ -749,19 +996,21 @@ the faithful reading. Confirm whether other footer slots share it.
   historical columns are in scope; otherwise document the `—` fallback.
 - Add `SessionIndex::children(parent_id)` and a shared depth helper (the
   manager's `depth_of` at `subagent.rs:326-340` is private).
+- Add `Session::open_read_only` for preview. Do not use `Session::open` for a
+  read-only view; it opens the append writer.
 - Tests: a new `intron-server/tests/subagents_overview.rs` (one Worker per
   binary) proves queued, running, completed, failed, cancelled, metadata, and
   nested parent ids. `intron-core/tests/session_index.rs` proves the child
   filter and old-index compatibility.
 
-### Phase 1: panel and Down gesture
+### Phase 1: minimal single-list panel and Down gesture
 
 - Add `SubagentPanel` state (`rows`, `selected`, `filter_active`,
   `preview: Option<...>`) to `App`.
 - Add the open-panel branch before `handle_overlay_key` and the Down-to-open
   predicate after it, as described in 1.4.
 - Replace the composer panel chunk with the overview chunk; draw header, rows,
-  hints, and empty state.
+  hints, and empty state. No tab strip.
 - Add `^A`, `^D`, `Esc`, `Enter` handling (Enter can be a stub until Phase 2).
 - Close all other overlays when opening; close the overview when opening one.
 - Tests: pure `down_opens_overview` predicate for end/mid-text/wrapped/
@@ -769,45 +1018,65 @@ the faithful reading. Confirm whether other footer slots share it.
   height clamp; key routing with a fake panel state. Do not boot a second
   `Worker` in the UI test binary.
 
-### Phase 2: preview
+### Phase 2: preview (first staging step)
 
-- Load the selected child with `Session::open` on Enter; render in a
+- Load the selected child with `Session::open_read_only` on Enter; render in a
   `MessageList`/`ScrollBox`; `Esc` returns to the list; `r` retries a
   partially-written file.
 - Gate the feature on the child-message fix. If the fix is not in the same
   release, show the preview but label it "transcript may not include the task".
 - Tests: a fixture child session with user/assistant/tool messages; a
-  malformed/partial last line returns the retry state, not a panic; preview
-  scrolls without touching the parent transcript.
+  malformed/partial last line is skipped, not a panic; preview scrolls without
+  touching or opening an append writer; no session id changes.
 
-### Phase 3: inactive/history
+### Phase 3: full switch (second staging step)
+
+- Implement `Worker::attach_session` with the preconditions in 1.7.
+- Add `Worker::transcript_entries` and basic `App::replay_entries` for
+  messages (and notes if Phase 4 is already in). A switch that shows a blank
+  transcript is not acceptable.
+- Add `App::session_stack`, the reset table, and `Alt+Left`/`/parent`.
+- Stage the tests successively: preview only, then switch to an idle child,
+  then switch back, then a prompt in the child and a prompt after returning.
+- Reject running children, finishing children (quiescence), running siblings,
+  queued steering/follow-up, and different cwd/project sessions.
+- Assert `(host/session-id)`, `state_json()["sessionId"]`, `session_file`, and
+  the tool context all follow the swap; assert the Scheme host does not create
+  a second kernel.
+
+### Phase 4: inactive rows and generic history
+
+Inactive rows:
 
 - Merge index-only children into the panel; compute depth from the parent
   chain; read the last `run_end` entry for status.
 - Default to active only; `^A` shows inactive. Sort active first, then
   `updated_at` descending.
 - Cap the tracker (e.g. 64 rows) and trim oldest inactive rows.
-- Tests: restart with only an index, an unfinished child (`Unknown`), a
-  completed child (`run_end: done`), an aborted child (`run_end: aborted`),
-  and a `limit` child (see the status inconsistency above).
+- Leave broken historical children untouched: no repair, no synthesized
+  transcript; disable preview/switch for unreadable rows.
 
-### Phase 4: optional tabs/Shell
+Generic history (independent track, can land before or after Phase 3):
 
-Only if the maintainer wants them:
-
-- Add a shell registry (command, status, duration, block index) because
-  `ShellBlock` fields are private and not indexed today
-  (`crates/intron-ui/src/shell_block.rs:39-67`).
-- A Shell tab lists `!` commands; `Enter` scrolls the transcript to the block.
-- Do not add a Terminals tab until a PTY subsystem exists. Do not claim the
-  OpenCode tab set is portable.
+- Add `Entry::note`, `Session::append_note`, and the `history/append!` bridge.
+- Add the `HostState.pending_history` queue, worker drain, and
+  `AgentEvent::History`.
+- Add `HistoryBlock`, the placeholder map, and `Transcript` dispatch.
+- Extend `App::replay_entries` with notes; replay messages and notes in
+  `Entry::path` order.
+- Migrate `examples/plugins/turn-brief.scm` only. Do not edit the user's
+  `~/.config/intron/plugins/turn-brief.scm`.
+- Tests: note append is exactly once and persisted; replay order matches the
+  path; a 3-row cap holds at 120/80/60 columns; control characters are
+  rejected; a late note for another session is dropped; the old footer still
+  works until migration.
 
 ### Phase 5: ACP/A2A decision (no product code)
 
-- If learning ACP: run the Python echo-agent spike described in 2.4 and write
-  a short note with the observed mappings.
-- If external agents are a goal: evaluate A2A v1.0 and the Rust SDK, then
-  design a `remote_agent` tool. Do not start from `SubagentHost`.
+- ACP is resolved: keep the in-process `SubagentHost`; do not implement ACP.
+- If external or cross-host agents become a goal later, evaluate A2A v1.0 and
+  the Rust SDK, then design a separate `remote_agent` tool. Do not replace
+  `SubagentHost`.
 
 ### Test matrix
 
@@ -818,10 +1087,13 @@ Only if the maintainer wants them:
 | Cancel | `^D` on selected running child; subtree; queued child | `intron-server/tests/subagents_cancel.rs` extension |
 | Index history | old index loads; children filter; model/effort defaults | `intron-core/tests/session_index.rs` |
 | Down gesture | end, mid-text, wrapped, multi-line, history, selection, shell | `intron-ui` unit |
-| Panel keys | Esc, Up/Down, Enter, ^D, ^A, ^C, printable | `intron-ui` unit |
-| Layout | panel height clamp; footer ordering; wrap/ellipsis/wide glyph | `intron-ui` unit |
-| Preview | fixture session; partial line; scroll | `intron-ui` unit |
-| Visual | open panel at 120x40, 80x24, 60x20 | `just shot` / `just capture` |
+| Panel keys | Esc, Up/Down, Enter, s, ^D, ^A, ^C, printable | `intron-ui` unit |
+| Layout | panel height clamp; wrap/ellipsis/wide glyph | `intron-ui` unit |
+| Preview | fixture session; partial line; read-only open; scroll | `intron-ui` unit |
+| Full switch | idle child, running child, running sibling, cwd/project, back stack | new server test + `intron-ui` unit |
+| History entry | note JSON shape; append once; late note dropped; replay order | `intron-server` + `intron-core` + `intron-ui` |
+| History render | 3-row cap at 120/80/60; wide glyph; control chars | `intron-ui` unit |
+| Visual | panel and history at 120x40, 80x24, 60x20 | `just shot` / `just capture` |
 
 ### Visual checks
 
@@ -835,7 +1107,10 @@ PNGs and inspect:
 - a long description truncates with `…`, not a clipped wide glyph;
 - the selected row is distinguishable without relying on colour alone;
 - the hint row is not clipped at 60 columns;
-- the footer/Brief sits above the panel and does not overlap the top edge;
+- the history brief appears in transcript order, scrolls out of view, and
+  shows at most three rows with an ellipsis when clipped, not as a footer;
+- after a full switch, the composer and transcript belong to the new session;
+  the old transcript, activities, selection, and popups are gone;
 - the cursor is not drawn in a hidden composer.
 
 Do not rely on a behaviour test alone; AGENTS.md is explicit that a passing
@@ -843,30 +1118,51 @@ behaviour test can coexist with a broken screen.
 
 ## 5. Questions for the maintainer
 
-1. **Scope of the tree:** direct children only, or the full descendant tree
-   (default `subagentDepth` is 1)? Should the current session appear as the
-   root row?
-1. **Tabs:** is a single Subagents panel enough for v1, or do you want a
-   `Shell` tab now? A `Terminals` tab has no PTY backend to list.
-1. **Enter:** is a read-only child-transcript preview enough, or do you expect
-   a real attach/session switch? Full attach needs a session-switching design
-   the TUI does not have.
-1. **Down boundary:** should Down open on an empty composer and on a composer
-   with no children (empty state), or only when there is text and at least one
+### Resolved
+
+- **Tabs:** resolved. Minimal single Subagents list; no `Shell`, no
+  `Terminals`.
+- **Actions:** resolved. Interrupt, preview, full session switch, show
+  inactive. Preview lands first; full switch is staged second and tested
+  successively.
+- **Broken historical children:** resolved. Leave them untouched; do not
+  repair or synthesize a transcript.
+- **ACP:** resolved. Keep the in-process `SubagentHost`; do not implement ACP.
+  Evaluate A2A only if external or cross-host agents become a goal.
+- **Brief:** resolved. It is not a footer above the composer. It is a
+  persisted transcript history entry with generic plugin append wiring; do not
+  specialize the app to `turn-brief`; do not edit the user's config.
+
+### Open
+
+1. **Tree scope:** direct children only, or the full descendant tree (default
+   `subagentDepth` is 1)? Should the current session appear as the root row?
+   "Minimal single list" does not settle this.
+1. **Down boundary:** should Down open on an empty composer and when there are
+   no children (empty state), or only when there is text and at least one
    child?
-1. **Interrupt:** should `^D` cancel only the selected child or its whole
+1. **Interrupt scope:** should `^D` cancel only the selected child or its whole
    subtree (matching parent abort)?
-1. **History:** is the session index plus `run_end` enough for inactive rows,
-   or may we persist `status`/`model`/`effort` on `SessionInfo`? Do you want
-   pre-restart children shown at all?
-1. **Brief scope:** move all `footer` slots above the composer, or only
-   `turn-brief`? Rename the region or keep `footer` as an alias? Is the
-   three-line cap per slot or for the whole region, and does it apply to
-   `sessions-overview` too?
-1. **ACP goal:** what does "test ACP" mean here: learn the protocol, consume an
-   external ACP agent, expose intron as an agent, or cross-intron messaging?
-   Given ACP is archived and merged into A2A, is an A2A v1.0 spike acceptable
-   instead?
+1. **Full switch scope:** is same-cwd/same-project sufficient for the first
+   stage? The minimal design rejects cross-project attachment because
+   `Inner.cwd`/`project_id` are immutable. Should the next turn use the TUI's
+   current global model, or should the child's historical model be restored
+   (which needs per-session model persistence)?
+1. **Replay scope:** the TUI currently replays nothing. Should the history
+   work add full message replay (user/assistant/tool blocks) in the same
+   change, or is a message-plus-note replay sufficient for the first slice?
+   A notes-only replay does not satisfy "scrolls with the rest of the
+   messages".
+1. **History API shape:** is `(history/append! title text)` the right generic
+   bridge, and may a model `eval` append history, or only plugins/init? Should
+   `detail.format` stay `text/plain` in v1, or allow structured notes?
+1. **History visual:** is a muted system note with an accent title and a
+   three-row total cap right, or should a history block have a bordered panel
+   like `ShellBlock`? The cap is currently display-only; confirm the stored
+   body may be longer than three rows.
+1. **Persist status/model/effort:** for inactive rows and full switch, do we
+   add optional fields to `SessionInfo`/`SessionHeader`, or keep them live-only
+   and show `—` after restart?
 
 ## Appendix: sources read
 
@@ -875,22 +1171,34 @@ behaviour test can coexist with a broken screen.
 - `crates/intron-core/src/subagent.rs:33-64` — `SubagentHost` contract.
 - `crates/intron-core/src/session_index.rs:10-32`, `:77-103`, `:121-127` —
   `SessionInfo`, `create_child`, `list`.
-- `crates/intron-core/src/session.rs:14-33`, `:55-69`, `:234-260`,
-  `:346-360` — header/child fields, `Session::open`, context entries.
+- `crates/intron-core/src/session.rs:14-33`, `:55-69`, `:72-157`,
+  `:234-307`, `:346-360` — header/child fields, `Entry` fields and
+  constructors, `Session::open`/append, context entries.
 - `crates/intron-core/src/event.rs:89-98` — `AgentEvent::Subagent`.
 - `crates/intron-core/src/agent.rs:5-42` — `RunEndReason`.
+- `crates/intron-core/src/recap.rs:20-52` — recap skips entries with no
+  message.
 - `crates/intron-server/src/subagent.rs:38-46`, `:94-102`, `:124-158`,
   `:326-340`, `:354-638`, `:640-650`, `:725-779` — manager, handles,
   spawn/cancel, depth, model/effort, child prompt, envelope.
-- `crates/intron-server/src/lib.rs:76`, `:302-312`, `:326-333`,
-  `:997-1050` — session index lock, subscribe, abort tree, `state_json`.
+- `crates/intron-server/src/lib.rs:62-104`, `:121-238`, `:302-312`,
+  `:326-333`, `:554-572`, `:997-1050` — `Inner` ownership, worker boot,
+  session/index locks, subscribe/abort, run closures, `state_json`.
 - `crates/intron-server/src/serve.rs:85-175` — JSONL command surface.
 - `crates/intron-tools/src/runtime.rs:21-63`, `:334-360` — runtime focus.
-- `crates/intron-ui/src/lib.rs:91-111`, `:705-856`, `:1318-1475`,
-  `:1602-1655`, `:2344-2375`, `:2705-2718`, `:3340-3359`,
-  `:3371-3486` — notes, layout, keys, overlays, shell, subagent events,
-  truncation, panes/status.
+- `crates/intron-ui/src/lib.rs:91-111`, `:124-252`, `:705-856`,
+  `:1318-1475`, `:1602-1655`, `:2344-2375`, `:2493-2512`,
+  `:2705-2718`, `:2782-2806`, `:3340-3359`, `:3371-3486` — notes, app
+  ownership, layout, keys, overlays, shell, recap use, subagent events,
+  activity/shell placeholders, truncation, panes/status.
+- `crates/intron-ui/src/transcript.rs:620-674`, `:749-834` — custom block
+  dispatch and placeholder rendering.
 - `crates/intron-ui/src/shell_block.rs:39-67` — shell block storage.
+- `crates/intron-scheme/src/host.rs:43-48`, `:95`, `:326-360`, `:432-440` —
+  session/cwd/project fields, notes queue, session id getter (no setter yet).
+- `crates/intron-scheme/src/kernel.rs:82-101` — process-wide host install.
+- `crates/intron-scheme/src/plugin.rs:476-500` — slot registration (the
+  history bridge is a new, separate registration).
 - `crates/intron/src/main.rs:49-51`, `:526+` — session selection and attach.
 - `crates/intron-scheme/src/plugin.rs:326-354`, `:476-500` — slot sampling and
   registration.
@@ -912,6 +1220,9 @@ behaviour test can coexist with a broken screen.
   `Input::Unknown`).
 - `widgets/popup.rs:64-84`, `:515+` — popup placement/rendering (list-only, not
   a panel).
+- `widgets/message_list.rs:39-77`, `:164-175`, `:337-370` — `Message`,
+  `Role`, `ContentBlock`, `push`/`push_block`, and height dispatch. The
+  history block uses the placeholder pattern rather than a new variant.
 
 ### OpenCode checkout
 
