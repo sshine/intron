@@ -36,6 +36,7 @@ use intron_core::config;
 use intron_core::error::Result as CoreResult;
 use intron_core::event::AgentEvent;
 use intron_core::plugin::{ComposerAction, PluginInfo, SpinnerSpec};
+use intron_core::session::History;
 
 use crate::host::{EventEntry, HostState, SlotEntry, require_host};
 use crate::kernel::SchemeKernel;
@@ -272,6 +273,12 @@ impl SchemeKernel {
 
     /// Call every procedure subscribed to `event` with its JSON payload.
     pub async fn dispatch_event(&self, event: &AgentEvent) {
+        // A history note is a UI notification. Dispatching it back to plugins
+        // would let an `"*"` subscriber append another note from its own
+        // history handler, forever.
+        if matches!(event, AgentEvent::History { .. }) {
+            return;
+        }
         let (name, payload) = intron_core::plugin::agent_event(event);
         let entries: Vec<(String, Procedure)> = self
             .host
@@ -410,11 +417,22 @@ fn values_to_lines(values: &[Value]) -> Vec<String> {
 
 /// Observe agent events on a task of its own. Event procedures can call the
 /// model and take their time; ordering is preserved and the UI never waits.
-pub fn run_event_loop(kernel: Arc<SchemeKernel>, mut events: broadcast::Receiver<AgentEvent>) {
+///
+/// `after_dispatch` is the worker's history flush: `(history/append! ...)`
+/// only queues, and this is where a note produced by a slow `run-end` handler
+/// is appended to the session exactly once.
+pub fn run_event_loop(
+    kernel: Arc<SchemeKernel>,
+    mut events: broadcast::Receiver<AgentEvent>,
+    after_dispatch: Arc<dyn Fn() + Send + Sync>,
+) {
     tokio::spawn(async move {
         loop {
             match events.recv().await {
-                Ok(event) => kernel.dispatch_event(&event).await,
+                Ok(event) => {
+                    kernel.dispatch_event(&event).await;
+                    after_dispatch();
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -822,6 +840,48 @@ pub fn host_notify(text: Value) -> Result<Value, Exception> {
     if let Ok(mut notes) = host.notes.lock() {
         notes.push(text);
     }
+    Ok(Value::null())
+}
+
+/// Append a persisted note to the transcript. The host has no session handle,
+/// so the note is queued and the worker appends it after an event dispatch, a
+/// run, or an eval. The whole body is stored; the TUI caps the drawn block at
+/// three rows and it is never part of the provider context.
+///
+/// Only `init.scm` and plugin code may append. The model's `eval` tool is
+/// rejected even with `persist: true`, so a note is always an extension
+/// decision rather than something the model wrote into the transcript.
+///
+/// ```scheme
+/// (history/append! "Brief" "The parser and its tests changed")
+/// ```
+#[bridge(name = "history/append!", lib = "(intron host)")]
+pub fn history_append(title: Value, text: Value) -> Result<Value, Exception> {
+    let host = require_host()?;
+    if host.eval_tool_active() {
+        return Err(Exception::error(
+            "history/append!: the model's eval tool cannot append history",
+        ));
+    }
+    let scope = host.current_scope();
+    if !(scope.is_init() || scope.is_plugin()) {
+        return Err(Exception::error(
+            "history/append!: only init.scm and plugins may append history",
+        ));
+    }
+    let title = value_to_string(&title)?.trim().to_string();
+    if title.is_empty() {
+        return Err(Exception::error("history/append!: title is empty"));
+    }
+    let text = value_to_string(&text)?.trim().to_string();
+    if text.is_empty() {
+        return Err(Exception::error("history/append!: text is empty"));
+    }
+    let mut history = History::new(title, text);
+    if let Some(plugin) = scope.plugin_id() {
+        history = history.with_source(plugin);
+    }
+    host.push_history(history);
     Ok(Value::null())
 }
 
