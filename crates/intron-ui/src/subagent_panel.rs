@@ -56,6 +56,8 @@ pub(crate) const MAX_LIST_ROWS: usize = 5;
 const MAX_PREVIEW_ROWS: u16 = 12;
 /// One top and one bottom half-block edge.
 const PANEL_EDGE_ROWS: u16 = 2;
+/// The top edge only. Offsets inside the panel start after this row.
+const PANEL_TOP_EDGE_ROWS: u16 = 1;
 const PANEL_HEADER_ROWS: u16 = 1;
 const PANEL_HINT_ROWS: u16 = 1;
 const PANEL_CHROME: u16 = PANEL_EDGE_ROWS + PANEL_HEADER_ROWS + PANEL_HINT_ROWS;
@@ -301,7 +303,7 @@ impl SubagentPanel {
             depth: 0,
             state,
             started_at: None,
-            elapsed: Some(Duration::ZERO),
+            elapsed: None,
             created_at: None,
             terminal: true,
         });
@@ -506,7 +508,9 @@ impl SubagentPanel {
         fill_panel(area, buf, theme);
         render_edge(area, Edge::Top, buf, theme);
         render_edge(area, Edge::Bottom, buf, theme);
-        render_rail(area, buf, theme);
+        if self.preview.is_none() {
+            render_rail(area, buf, theme);
+        }
         if area.height >= 3 {
             let header = if let Some(preview) = &self.preview {
                 preview.header(area.width as usize, theme)
@@ -517,7 +521,7 @@ impl SubagentPanel {
                 .style(Style::default().bg(theme.element_bg))
                 .render(
                     Rect {
-                        y: area.y + PANEL_EDGE_ROWS,
+                        y: area.y + PANEL_TOP_EDGE_ROWS,
                         height: 1,
                         ..area
                     },
@@ -547,7 +551,7 @@ impl SubagentPanel {
         }
         let content = Rect {
             x: area.x + 1,
-            y: area.y + PANEL_EDGE_ROWS + PANEL_HEADER_ROWS,
+            y: area.y + PANEL_TOP_EDGE_ROWS + PANEL_HEADER_ROWS,
             width: area.width.saturating_sub(2),
             height: area.height.saturating_sub(PANEL_CHROME),
         };
@@ -1014,7 +1018,7 @@ fn render_rail(area: Rect, buf: &mut Buffer, theme: Theme) {
         return;
     }
     let style = Style::default().fg(theme.primary).bg(theme.element_bg);
-    for y in area.y + PANEL_EDGE_ROWS..area.y + area.height - 1 {
+    for y in area.y + PANEL_TOP_EDGE_ROWS..area.y + area.height - 1 {
         if let Some(cell) = buf.cell_mut((area.x, y)) {
             cell.set_char('┃');
             cell.set_style(style);
@@ -1127,7 +1131,7 @@ mod tests {
         assert_eq!(row.depth, 2);
         assert_eq!(row.agent, "general");
         assert_eq!(row.model, None);
-        assert_eq!(row.elapsed, Some(Duration::ZERO));
+        assert_eq!(row.elapsed, None);
     }
 
     #[test]
@@ -1230,6 +1234,121 @@ mod tests {
         );
         panel.toggle_filter();
         assert_eq!(panel.visible_rows().len(), 1);
+    }
+
+    #[test]
+    fn the_rendered_panel_shows_every_state_and_the_selected_marker() {
+        let mut panel = SubagentPanel::default();
+        panel.open();
+        panel.refresh_live(&[
+            info("running", "review parser", SubagentState::Running),
+            info("queued", "write tests", SubagentState::Queued),
+        ]);
+        panel.note_terminal(
+            "done",
+            "root",
+            "fix clippy",
+            SubagentState::Completed,
+            Instant::now(),
+        );
+        panel.note_terminal(
+            "failed",
+            "root",
+            "failing child",
+            SubagentState::Failed,
+            Instant::now(),
+        );
+        panel.note_terminal(
+            "cancelled",
+            "root",
+            "cancelled child",
+            SubagentState::Cancelled,
+            Instant::now(),
+        );
+        let (depth, info, _) = history("old", "old child", 1);
+        panel.merge_history(
+            vec![(depth, info, SubagentState::Unknown)],
+            &HashSet::new(),
+            Instant::now(),
+        );
+        panel.toggle_filter();
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer, Theme::default());
+        let text = buffer_text(&buffer, area);
+        for glyph in ["●", "◐", "✓", "✗", "⊘", "?"] {
+            assert!(text.contains(glyph), "missing {glyph} in {text:?}");
+        }
+        assert!(text.contains("Subagents"), "{text:?}");
+        assert!(text.contains("review parser"), "{text:?}");
+        assert!(text.contains("›"), "no selected marker in {text:?}");
+        assert!(text.contains("active only"), "{text:?}");
+        assert!(text.contains("Esc close"), "{text:?}");
+
+        // The panel keeps its edges, header, one hint row and no cursor even
+        // when the terminal is narrow.
+        let area = Rect::new(0, 0, 60, 8);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer, Theme::default());
+        let text = buffer_text(&buffer, area);
+        assert!(text.contains("Subagents"), "{text:?}");
+        assert!(text.contains("Esc"), "{text:?}");
+    }
+
+    fn buffer_text(buffer: &Buffer, area: Rect) -> String {
+        let mut text = String::new();
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn a_preview_renders_its_messages_and_the_back_hint() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("child.jsonl");
+        let mut session = intron_core::session::Session::create(
+            &path,
+            "child",
+            directory.path().display().to_string(),
+        )
+        .expect("session");
+        session
+            .append_message(SessionMessage::user("Task: review parser"))
+            .expect("user");
+        session
+            .append_message(SessionMessage::assistant("child answer"))
+            .expect("assistant");
+        let mut panel = SubagentPanel::default();
+        panel.open();
+        let row = SubagentRow {
+            session_id: "child".to_string(),
+            parent_session_id: "root".to_string(),
+            description: "review parser".to_string(),
+            agent: "general".to_string(),
+            model: Some("mock/scripted".to_string()),
+            effort: Some("high".to_string()),
+            depth: 1,
+            state: SubagentState::Running,
+            started_at: None,
+            elapsed: None,
+            created_at: None,
+            terminal: false,
+        };
+        panel.preview = Some(load_for_test(&path, "child"));
+        panel.preview.as_mut().expect("preview").row = row;
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer, Theme::default());
+        let text = buffer_text(&buffer, area);
+        assert!(text.contains("review parser"), "{text:?}");
+        assert!(text.contains("child answer"), "{text:?}");
+        assert!(text.contains("Esc back"), "{text:?}");
     }
 
     #[test]
