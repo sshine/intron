@@ -37,10 +37,11 @@ const HEIGHT: u16 = 4;
 /// One blank column between letters, one more between the two words.
 const GAP: usize = 1;
 
-/// The captions under each run. They extend past the "in" run to the left,
-/// which is why the whole art is centred, not just the letters.
-const IN_LABEL: &str = "└── in ──┘";
-const TRON_LABEL: &str = "└──── tron ───┘";
+/// The captions under each run. Each label is exactly as wide as its run, so
+/// the "in" bracket never reaches under the `t` and the "tron" bracket ends
+/// under the final `n`.
+const IN_LABEL: &str = "└ in ┘";
+const TRON_LABEL: &str = "└───── tron ──────┘";
 const LABEL_HEIGHT: u16 = 1;
 const MASCOT_GAP: u16 = 1;
 
@@ -100,14 +101,14 @@ impl Art {
     fn new(area: Rect) -> Self {
         let in_width = run_width(&IN) as i32;
         let tron_width = run_width(&TRON) as i32;
-        let in_label_width = IN_LABEL.chars().count() as i32;
         let tron_label_width = TRON_LABEL.chars().count() as i32;
         let mark_width = in_width + GAP as i32 + tron_width;
 
         let in_caption_left = 0;
-        // The caption row starts at the same left edge as the wordmark, not
-        // two columns to its left. Two blanks separate the two groups.
-        let tron_caption_left = in_label_width + 2;
+        // Each caption sits under its own run: the "in" label at the mark's
+        // left edge and the "tron" label after the one-column gap between the
+        // runs, so the caption row is exactly as wide as the wordmark.
+        let tron_caption_left = (run_width(&IN) + GAP) as i32;
         // The mascot is centred on the wordmark and can be wider than it; the
         // art's bounds have to include whichever is widest.
         let mascot_width = i32::from(mascot::WIDTH);
@@ -271,6 +272,13 @@ mod tests {
             .collect()
     }
 
+    /// `str::find` returns a byte offset; the caption assertions are in cells.
+    fn char_position(haystack: &str, needle: &str) -> Option<usize> {
+        haystack
+            .find(needle)
+            .map(|byte| haystack[..byte].chars().count())
+    }
+
     #[test]
     fn every_glyph_row_is_the_same_width() {
         for glyph in [&I, &N, &T, &R, &O] {
@@ -282,8 +290,12 @@ mod tests {
         }
         assert_eq!(mark_width(), 26);
         assert_eq!(HEIGHT, 4);
-        assert_eq!(IN_LABEL.chars().count(), 10);
-        assert_eq!(TRON_LABEL.chars().count(), 15);
+        assert_eq!(IN_LABEL.chars().count(), run_width(&IN));
+        assert_eq!(TRON_LABEL.chars().count(), run_width(&TRON));
+        assert_eq!(
+            run_width(&IN) + GAP + run_width(&TRON),
+            usize::from(mark_width())
+        );
     }
 
     #[test]
@@ -317,12 +329,26 @@ mod tests {
         let caption_y = mark_top + HEIGHT;
         let captions = row_text(&buf, area, caption_y);
         assert!(
-            captions.contains(&format!("{IN_LABEL}  {TRON_LABEL}")),
+            captions.contains(&format!("{IN_LABEL} {TRON_LABEL}")),
             "{captions:?}"
         );
+        let in_left = usize::from(art.mark_left - area.x);
+        let tron_left = in_left + run_width(&IN) + GAP;
+        assert_eq!(char_position(&captions, IN_LABEL), Some(in_left));
         assert_eq!(
-            captions.find(IN_LABEL),
-            Some(usize::from(art.mark_left - area.x))
+            char_position(&captions, TRON_LABEL),
+            Some(tron_left),
+            "the tron bracket starts under its own run"
+        );
+        assert_eq!(
+            in_left + IN_LABEL.chars().count() + GAP,
+            tron_left,
+            "the in bracket ends before the gap"
+        );
+        assert_eq!(
+            tron_left + TRON_LABEL.chars().count(),
+            in_left + usize::from(mark_width()),
+            "the tron bracket ends under the final n"
         );
         assert_eq!(
             buf.cell((art.mark_left, caption_y)).map(|cell| cell.fg),
