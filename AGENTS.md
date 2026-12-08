@@ -207,6 +207,23 @@ editing a dispatcher.
   blocks but keeps the seen set so a stale event cannot resurrect a note.
 - `history` is a UI notification and is not dispatched back to plugins; an
   `"*"` subscriber appending from its own history handler would loop.
+- A harness tag is a `History` note with `tags`: append-only, path-scoped,
+  and never a message. `Session::context_messages` keeps only message entries,
+  so a tag cannot reach `ProviderRequest`. `History.tags` is additive and an
+  old note without it still loads and draws.
+- `(history/tag! kind body options)` is the Scheme bridge. It has the same
+  `Init`/`Plugin` gate as `history/append!`; the model's `eval` tool and an
+  `Agent` REPL form are rejected. The options alist maps `title`, `scope`,
+  `visibility` and `target`; unknown keys stay in `Tags.extra`. A tag defaults
+  to `hidden`, so a bodyful note must opt into `visibility: transcript`.
+- Each queued note records the session id it was queued for. `flush_history`
+  drops a note whose session id is no longer current; do not append the bare
+  queue to whatever session happens to be focused.
+- `TagIndex::from_path` indexes only the current leaf path. Forking removes a
+  note from the index; `since` with an off-path cursor returns the current
+  path. The index owns copies, so the UI can sample it without the session lock.
+- `draws_in_transcript` is the only visibility rule for history blocks. A
+  `hidden`, `panel` or `unknown` tag must not leave a blank placeholder.
 
 ## Plugin rules
 

@@ -28,12 +28,13 @@ use intron_core::recap::RecapFacts;
 use intron_core::selection::{
     FALLBACK_EFFORTS, ModelChoice, ModelSelection, choice_effort, effort_is_advertised,
 };
-use intron_core::session::{History, Session};
+use intron_core::session::{History, Session, Tags};
 use intron_core::session_index::SessionIndex;
 use intron_core::settings::Settings;
 use intron_core::skill::SkillSet;
 use intron_core::subagent::{SubagentHost, SubagentInfo, SubagentState};
 use intron_core::table::TableBorderStyle;
+use intron_core::tags::TagIndex;
 use intron_core::tool::{ToolContext, ToolRegistry, ToolResult};
 use intron_provider::{MockProvider, OpenCodeProvider, ProviderRegistry};
 use intron_scheme::hooks::SchemeHooks;
@@ -1432,14 +1433,39 @@ impl Worker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pending = self.inner.scheme.host.take_pending_history();
+        let current = self.session_id();
         let mut appended = 0;
-        for history in pending {
-            match self.append_history_unlocked(history) {
+        for pending in pending {
+            if pending.session_id != current {
+                tracing::warn!(
+                    queued = %pending.session_id,
+                    current = %current,
+                    "dropping a history note queued for another session"
+                );
+                continue;
+            }
+            match self.append_history_unlocked(pending.history) {
                 Ok(_) => appended += 1,
                 Err(error) => tracing::warn!(%error, "could not append a history note"),
             }
         }
         appended
+    }
+
+    /// Append a harness-only tag. It uses the same append-only history path as
+    /// a plugin note, so it is persisted once and never enters the provider
+    /// context.
+    pub fn append_tag(&self, tags: Tags) -> Result<intron_core::session::Entry> {
+        self.append_history(History::tag(tags))
+    }
+
+    /// A path-ordered snapshot of the session's tags. The index owns its
+    /// copies, so callers can inspect it without holding the session lock.
+    pub fn tag_index(&self) -> TagIndex {
+        self.session_handle()
+            .lock()
+            .map(|session| session.tag_index())
+            .unwrap_or_default()
     }
 
     /// Append one note and announce it live. The public entry point serializes

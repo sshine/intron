@@ -1,5 +1,5 @@
 use intron_core::message::Message;
-use intron_core::session::{History, Session, SessionHeader};
+use intron_core::session::{History, Session, SessionHeader, Tags, Visibility};
 
 #[test]
 fn append_fork_and_reopen_a_session_tree() {
@@ -132,6 +132,72 @@ fn history_entries_round_trip_and_stay_out_of_the_provider_context() {
         "The turn changed the parser and its tests"
     );
     assert!(value.get("message").is_none());
+}
+
+#[test]
+fn tagged_history_persists_and_stays_out_of_the_provider_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tags.jsonl");
+    let mut session = Session::create(&path, "s1", "/tmp").expect("create");
+    session
+        .append_message(Message::user("hello"))
+        .expect("append user");
+    let entry = session
+        .append_history(
+            History::new("Progress", "Parser split")
+                .with_source("progress-brief")
+                .with_tags(
+                    Tags::new("progress")
+                        .with_visibility(Visibility::Transcript)
+                        .with_scope("session:s1")
+                        .with_extra("files", serde_json::json!(["a.rs"])),
+                ),
+        )
+        .expect("append tagged history");
+    assert_eq!(session.tagged_entries().len(), 1);
+    assert_eq!(session.tag_index().len(), 1);
+    assert_eq!(session.context_messages().len(), 1);
+
+    let reopened = Session::open(&path).expect("reopen");
+    let tagged = reopened.tagged_entries();
+    assert_eq!(tagged.len(), 1);
+    assert_eq!(tagged[0].id, entry.id);
+    let history = tagged[0].history.as_ref().expect("history payload");
+    let tags = history.tags.as_ref().expect("tags");
+    assert_eq!(tags.kind.as_deref(), Some("progress"));
+    assert_eq!(tags.scope.as_deref(), Some("session:s1"));
+    assert_eq!(tags.visibility, Visibility::Transcript);
+    assert_eq!(tags.extra.get("files"), Some(&serde_json::json!(["a.rs"])));
+    assert_eq!(reopened.context_messages().len(), 1);
+
+    let line = std::fs::read_to_string(&path)
+        .expect("session file")
+        .lines()
+        .last()
+        .expect("a tag line")
+        .to_string();
+    let value: serde_json::Value = serde_json::from_str(&line).expect("tag json");
+    assert_eq!(value["type"], "history");
+    assert_eq!(value["history"]["tags"]["kind"], "progress");
+    assert!(value.get("message").is_none());
+}
+
+#[test]
+fn old_history_without_tags_still_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("old-history.jsonl");
+    let mut session = Session::create(&path, "s1", "/tmp").expect("create");
+    session
+        .append_history(History::new("Brief", "old note"))
+        .expect("append history");
+    let reopened = Session::open(&path).expect("reopen");
+    let history = reopened.history_entries()[0]
+        .history
+        .as_ref()
+        .expect("history payload");
+    assert!(history.tags.is_none());
+    assert!(reopened.tagged_entries().is_empty());
+    assert_eq!(reopened.tag_index().len(), 0);
 }
 
 #[test]

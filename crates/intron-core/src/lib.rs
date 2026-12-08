@@ -26,6 +26,7 @@ pub mod settings;
 pub mod skill;
 pub mod subagent;
 pub mod table;
+pub mod tags;
 pub mod tool;
 pub mod util;
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -96,6 +96,103 @@ impl SessionHeader {
     }
 }
 
+/// Harness-only metadata on a persisted history note.
+///
+/// A tag never becomes a [`Message`]. It describes the session for the
+/// harness: progress, a turn brief, a cumulative summary, an agent identity or
+/// cache metrics. [`Session::context_messages`] ignores every history entry, so
+/// a tag cannot reach a provider request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tags {
+    /// Tag schema version. A reader must not interpret a newer version.
+    #[serde(default = "default_tag_schema")]
+    pub schema: u16,
+    /// `progress`, `turn_brief`, `cumulative`, `agent`, `cache`, ...
+    /// Kept as a string so a newer kind still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The entry this tag annotates, or the range it covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TagTarget>,
+    /// `session:<id>`, `agent:<id>`, `project:<id>` or `root:<id>`.
+    /// `source` on [`History`] names the writer; `scope` names the subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Where the tag may surface. Never a provider context.
+    #[serde(default)]
+    pub visibility: Visibility,
+    /// Unknown keys from a newer writer, preserved verbatim.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn default_tag_schema() -> u16 {
+    1
+}
+
+/// All fields optional so an unknown future shape still parses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TagTarget {
+    /// A single annotated entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// An inclusive range of entries, in path order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// Draw as a history block and replay it. The default preserves the
+    /// behaviour of an untagged note.
+    #[default]
+    Transcript,
+    /// Available to the overview / `/whatsup`, not drawn inline.
+    Panel,
+    /// Harness bookkeeping only.
+    Hidden,
+    /// A visibility a newer writer invented. Treat as hidden; never draw and
+    /// never forward.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Tags {
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            schema: default_tag_schema(),
+            kind: Some(kind.into()),
+            target: None,
+            scope: None,
+            visibility: Visibility::Hidden,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_visibility(mut self, visibility: Visibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    pub fn with_target(mut self, target: TagTarget) -> Self {
+        self.target = Some(target);
+        self
+    }
+
+    pub fn with_extra(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extra.insert(key.into(), value);
+        self
+    }
+}
+
 /// A persisted transcript note. It is part of the session history and scrolls
 /// with it, but it is never sent to the model: [`Session::context_messages`]
 /// keeps only message entries.
@@ -112,6 +209,10 @@ pub struct History {
     /// source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Harness-only metadata. A note without tags is an ordinary transcript
+    /// note and keeps the old behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Tags>,
 }
 
 impl History {
@@ -120,11 +221,28 @@ impl History {
             title: title.into(),
             text: text.into(),
             source: None,
+            tags: None,
+        }
+    }
+
+    /// A bodyless harness tag. It is hidden unless the caller opts into a
+    /// transcript or panel visibility.
+    pub fn tag(tags: Tags) -> Self {
+        Self {
+            title: String::new(),
+            text: String::new(),
+            source: None,
+            tags: Some(tags),
         }
     }
 
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self
+    }
+
+    pub fn with_tags(mut self, tags: Tags) -> Self {
+        self.tags = Some(tags);
         self
     }
 }
@@ -468,6 +586,27 @@ impl Session {
             .into_iter()
             .filter(|entry| entry.kind == "history")
             .collect()
+    }
+
+    /// Persisted notes on the current path that carry harness tags.
+    pub fn tagged_entries(&self) -> Vec<&Entry> {
+        self.path()
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == "history"
+                    && entry
+                        .history
+                        .as_ref()
+                        .and_then(|history| history.tags.as_ref())
+                        .is_some()
+            })
+            .collect()
+    }
+
+    /// A snapshot of the tags on the current path. The index owns copies, so
+    /// it can outlive a lock on the session.
+    pub fn tag_index(&self) -> crate::tags::TagIndex {
+        crate::tags::TagIndex::from_path(&self.path())
     }
 
     pub fn entries(&self) -> &[Entry] {

@@ -36,7 +36,7 @@ use intron_core::config;
 use intron_core::error::Result as CoreResult;
 use intron_core::event::AgentEvent;
 use intron_core::plugin::{ComposerAction, PluginInfo, SpinnerSpec};
-use intron_core::session::History;
+use intron_core::session::{History, TagTarget, Tags, Visibility};
 
 use crate::host::{EventEntry, HostState, SlotEntry, require_host};
 use crate::kernel::SchemeKernel;
@@ -877,12 +877,147 @@ pub fn history_append(title: Value, text: Value) -> Result<Value, Exception> {
     if text.is_empty() {
         return Err(Exception::error("history/append!: text is empty"));
     }
-    let mut history = History::new(title, text);
+    let mut history = History::new(title, cap_history_text(sanitize_history_text(&text)));
     if let Some(plugin) = scope.plugin_id() {
         history = history.with_source(plugin);
     }
     host.push_history(history);
     Ok(Value::null())
+}
+
+/// Append a harness-only tag to the transcript. The first argument is the
+/// machine kind, the second is an optional body, and the third is an alist of
+/// options. Only `init.scm` and plugins may append, for the same reasons as
+/// `(history/append! ...)`. A tag is hidden unless it explicitly asks for
+/// transcript or panel visibility.
+///
+/// ```scheme
+/// (history/tag! "progress"
+///   "Parser split; 12 tests pass"
+///   '(("title" . "Progress")
+///     ("scope" . "session:intr_root")
+///     ("visibility" . "transcript")
+///     ("target" . (("entry" . "intr_run_end_id")))))
+/// ```
+#[bridge(name = "history/tag!", lib = "(intron host)")]
+pub fn history_tag(kind: Value, text: Value, options: Value) -> Result<Value, Exception> {
+    let host = require_host()?;
+    if host.eval_tool_active() {
+        return Err(Exception::error(
+            "history/tag!: the model's eval tool cannot append tags",
+        ));
+    }
+    let scope = host.current_scope();
+    if !(scope.is_init() || scope.is_plugin()) {
+        return Err(Exception::error(
+            "history/tag!: only init.scm and plugins may append tags",
+        ));
+    }
+
+    let kind = value_to_string(&kind)?.trim().to_string();
+    if kind.is_empty() {
+        return Err(Exception::error("history/tag!: kind is empty"));
+    }
+    let text = cap_history_text(sanitize_history_text(&value_to_string(&text)?));
+    let options = value_to_json(&options);
+    let options = match options {
+        Json::Null => Json::Object(Default::default()),
+        Json::Object(object) => Json::Object(object),
+        _ => {
+            return Err(Exception::error(
+                "history/tag!: options must be an alist or an object",
+            ));
+        }
+    };
+
+    let title = options
+        .get("title")
+        .and_then(Json::as_str)
+        .map(sanitize_history_text)
+        .unwrap_or_default();
+    let visibility = visibility_from(options.get("visibility"));
+    let scope_name = options
+        .get("scope")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let target = match options.get("target") {
+        Some(value) => Some(tag_target_from(value)?),
+        None => None,
+    };
+
+    let mut tags = Tags {
+        schema: 1,
+        kind: Some(kind),
+        target,
+        scope: scope_name,
+        visibility,
+        extra: Default::default(),
+    };
+    for (key, value) in options.as_object().into_iter().flatten() {
+        if matches!(
+            key.as_str(),
+            "title" | "scope" | "visibility" | "target" | "kind"
+        ) {
+            continue;
+        }
+        tags.extra.insert(key.clone(), value.clone());
+    }
+
+    let history = History {
+        title,
+        text,
+        source: scope.plugin_id().map(str::to_string),
+        tags: Some(tags),
+    };
+    host.push_history(history);
+    Ok(Value::null())
+}
+
+fn visibility_from(value: Option<&Json>) -> Visibility {
+    match value.and_then(Json::as_str) {
+        None => Visibility::Hidden,
+        Some("transcript") => Visibility::Transcript,
+        Some("panel") => Visibility::Panel,
+        Some("hidden") => Visibility::Hidden,
+        Some(_) => Visibility::Unknown,
+    }
+}
+
+fn tag_target_from(value: &Json) -> Result<TagTarget, Exception> {
+    let Some(object) = value.as_object() else {
+        return Err(Exception::error(
+            "history/tag!: target must be an alist or an object",
+        ));
+    };
+    let field = |name: &str| object.get(name).and_then(Json::as_str).map(str::to_string);
+    let target = TagTarget {
+        entry: field("entry"),
+        from: field("from"),
+        to: field("to"),
+    };
+    if target.entry.is_none() && target.from.is_none() && target.to.is_none() {
+        return Err(Exception::error(
+            "history/tag!: target needs entry, from or to",
+        ));
+    }
+    Ok(target)
+}
+
+const HISTORY_TEXT_MAX: usize = 16 * 1024;
+
+fn sanitize_history_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn cap_history_text(text: String) -> String {
+    if text.chars().count() <= HISTORY_TEXT_MAX {
+        return text;
+    }
+    text.chars().take(HISTORY_TEXT_MAX).collect()
 }
 
 #[bridge(name = "host/terminal-title!", lib = "(intron host)")]

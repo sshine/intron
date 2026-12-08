@@ -171,8 +171,8 @@ async fn every_example_plugin_loads_and_contributes() {
     );
     let pending = kernel.host.take_pending_history();
     assert_eq!(pending.len(), 1, "{pending:?}");
-    assert_eq!(pending[0].title, "Run");
-    assert_eq!(pending[0].source.as_deref(), Some("history-notes"));
+    assert_eq!(pending[0].history.title, "Run");
+    assert_eq!(pending[0].history.source.as_deref(), Some("history-notes"));
 
     // The cut-paste keys queue controller actions.
     kernel

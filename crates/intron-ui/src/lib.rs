@@ -48,7 +48,7 @@ use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
 use intron_core::selection::{ModelChoice, best_model_match, model_match_score};
-use intron_core::session::History;
+use intron_core::session::{History, Visibility};
 use intron_core::subagent::SubagentState;
 use intron_core::table::TableBorderStyle;
 use intron_core::tool::ToolResult;
@@ -543,8 +543,13 @@ impl App {
     }
 
     /// Put a persisted note in transcript order. The placeholder keeps it in
-    /// the message list; the side table supplies the history renderer.
+    /// the message list; the side table supplies the history renderer. A
+    /// harness-only or panel tag has no transcript block, so it must not leave
+    /// a blank gap.
     fn push_history(&mut self, entry_id: &str, history: History) {
+        if !draws_in_transcript(&history) {
+            return;
+        }
         if !self.history_seen.insert(entry_id.to_string()) {
             return;
         }
@@ -4540,9 +4545,32 @@ fn mirrors_clipboard(input: Input) -> bool {
     )
 }
 
+/// Only an ordinary note or an explicitly transcript-visible tag gets a
+/// transcript block. Hidden, panel and unknown visibilities are sampled by
+/// other surfaces or not at all.
+fn draws_in_transcript(history: &History) -> bool {
+    match history.tags.as_ref().map(|tags| tags.visibility) {
+        None | Some(Visibility::Transcript) => true,
+        Some(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use intron_core::session::Tags;
+
+    #[test]
+    fn hidden_and_panel_tags_do_not_draw_transcript_blocks() {
+        assert!(draws_in_transcript(&History::new("Brief", "note")));
+        assert!(draws_in_transcript(&History::tag(
+            Tags::new("progress").with_visibility(Visibility::Transcript)
+        )));
+        assert!(!draws_in_transcript(&History::tag(Tags::new("progress"))));
+        assert!(!draws_in_transcript(&History::tag(
+            Tags::new("progress").with_visibility(Visibility::Panel)
+        )));
+    }
 
     fn typed_input(text: &str) -> TextField {
         let mut input = TextField::new(Theme::default());

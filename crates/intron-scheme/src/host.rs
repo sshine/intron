@@ -19,6 +19,15 @@ use crate::registry::{CommandEntry, KeyEntry, PaneEntry, PromptEntry, StatusEntr
 use crate::runtime::SchemeRuntime;
 use crate::scope::Scope;
 
+/// A history note queued for a particular session. The host outlives a session
+/// switch, so the session id is captured at queue time and the worker drops a
+/// note that belongs to another transcript instead of appending it late.
+#[derive(Debug, Clone)]
+pub struct PendingHistory {
+    pub session_id: String,
+    pub history: History,
+}
+
 /// A Scheme procedure subscribed to an agent event.
 pub struct EventEntry {
     pub plugin: String,
@@ -100,8 +109,9 @@ pub struct HostState {
     pub notes: Mutex<Vec<String>>,
     /// Persisted transcript notes queued by `(history/append! ...)`. The host
     /// has no session handle; the worker drains this and appends to the
-    /// session after an event dispatch, a run, or an eval.
-    pub pending_history: Mutex<Vec<History>>,
+    /// session after an event dispatch, a run, or an eval. Each note keeps the
+    /// session id it was queued for so a late note cannot land elsewhere.
+    pub pending_history: Mutex<Vec<PendingHistory>>,
     /// Scheme `display`, `write` and `newline` write here instead of the
     /// process stdout, which would corrupt the TUI frame. An active eval takes
     /// the buffer as `ReplResult.output`; output outside an eval becomes a
@@ -381,15 +391,25 @@ impl HostState {
         }
     }
 
-    /// Queue a persisted transcript note. The worker owns the session and
-    /// takes the whole batch, so every queued note is appended exactly once.
+    /// Queue a persisted transcript note for the current session. The worker
+    /// owns the session and takes the whole batch, so every queued note is
+    /// appended exactly once.
     pub fn push_history(&self, history: History) {
+        self.push_history_for(self.session_id(), history);
+    }
+
+    /// Queue a note for an explicit session. A caller that captured a session
+    /// id before an await uses this to keep the note attached to that session.
+    pub fn push_history_for(&self, session_id: impl Into<String>, history: History) {
         if let Ok(mut pending) = self.pending_history.lock() {
-            pending.push(history);
+            pending.push(PendingHistory {
+                session_id: session_id.into(),
+                history,
+            });
         }
     }
 
-    pub fn take_pending_history(&self) -> Vec<History> {
+    pub fn take_pending_history(&self) -> Vec<PendingHistory> {
         self.pending_history
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))

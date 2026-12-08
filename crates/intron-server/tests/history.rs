@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use intron_core::event::AgentEvent;
-use intron_core::session::Session;
+use intron_core::session::{Session, Tags, Visibility};
 
 #[tokio::test]
 async fn plugin_history_is_persisted_once_and_announced_live() {
@@ -90,4 +90,42 @@ async fn plugin_history_is_persisted_once_and_announced_live() {
     assert_eq!(last.title, "Note");
     assert_eq!(last.text, "from a command");
     assert_eq!(last.source.as_deref(), Some("notes"));
+
+    // A harness tag uses the same append-only path, is indexed, and never
+    // joins the provider context.
+    assert_eq!(worker.tag_index().len(), 0);
+    let tag = worker
+        .append_tag(
+            Tags::new("progress")
+                .with_visibility(Visibility::Transcript)
+                .with_scope("session:test"),
+        )
+        .expect("append tag");
+    let index = worker.tag_index();
+    assert_eq!(index.len(), 1);
+    assert_eq!(
+        index.latest("progress").and_then(|note| note.kind()),
+        Some("progress")
+    );
+    assert_eq!(
+        index.latest("progress").map(|note| note.entry_id.as_str()),
+        Some(tag.id.as_str())
+    );
+
+    let history = tag.history.as_ref().expect("history payload");
+    assert!(history.text.is_empty());
+    assert_eq!(
+        history.tags.as_ref().map(|tags| tags.visibility),
+        Some(Visibility::Transcript)
+    );
+
+    let path = worker.session_file().expect("session file");
+    let reopened = Session::open(&path).expect("reopen the session");
+    assert_eq!(reopened.tagged_entries().len(), 1);
+    assert_eq!(reopened.tag_index().len(), 1);
+    assert_eq!(
+        reopened.context_messages().len(),
+        2,
+        "a tag is never provider context"
+    );
 }
