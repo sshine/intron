@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="A recorded intron session: three subagents survey the Rust kernel, the Scheme extension layer and the terminal UI, then shell results return as Markdown tables.">
+  <title>Three subagents describe intron</title>
+  <link rel="stylesheet" href="vendor/asciinema-player.css">
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #0c0b0b;
+      --panel: #171615;
+      --panel-deep: #111010;
+      --ink: #f4efea;
+      --muted: #9b948e;
+      --faint: #68625e;
+      --faint-2: #49433f;
+      --line: rgba(250, 178, 131, 0.17);
+      --line-soft: rgba(255, 255, 255, 0.075);
+      --orange: #fab283;
+      --green: #7fd88f;
+      --blue: #5c9cf5;
+      --purple: #9d7cd8;
+      --mono: ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      min-height: 100%;
+      background: var(--page);
+    }
+
+    body {
+      min-height: 100vh;
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(820px 500px at 8% -8%, rgba(250, 178, 131, 0.11), transparent 68%),
+        radial-gradient(760px 520px at 96% 2%, rgba(157, 124, 216, 0.09), transparent 66%),
+        radial-gradient(900px 650px at 55% 108%, rgba(92, 156, 245, 0.045), transparent 70%),
+        var(--page);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      opacity: 0.28;
+      background-image:
+        linear-gradient(rgba(255, 255, 255, 0.027) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.027) 1px, transparent 1px);
+      background-size: 44px 44px;
+      mask-image: linear-gradient(to bottom, black, transparent 74%);
+      -webkit-mask-image: linear-gradient(to bottom, black, transparent 74%);
+    }
+
+    ::selection {
+      color: #111010;
+      background: var(--orange);
+    }
+
+    a {
+      color: var(--orange);
+      text-decoration-thickness: 1px;
+      text-underline-offset: 0.18em;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+      color: #ddd5ce;
+      background: rgba(255, 255, 255, 0.055);
+      border: 1px solid rgba(255, 255, 255, 0.055);
+      border-radius: 5px;
+      padding: 0.12em 0.36em;
+      white-space: nowrap;
+    }
+
+    .page {
+      position: relative;
+      z-index: 1;
+      width: min(1240px, calc(100% - 40px));
+      margin: 0 auto;
+      padding: 0 0 36px;
+    }
+
+    .site-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      padding: 22px 0 18px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 11px;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: lowercase;
+    }
+
+    .brand-mark {
+      color: var(--orange);
+      font-size: 18px;
+      line-height: 1;
+      letter-spacing: -0.15em;
+    }
+
+    .brand-dim {
+      color: var(--faint);
+      font-weight: 500;
+      letter-spacing: 0.04em;
+    }
+
+    .site-note {
+      color: var(--faint);
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-align: right;
+      text-transform: uppercase;
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(230px, 0.75fr);
+      align-items: end;
+      gap: clamp(32px, 7vw, 104px);
+      padding: clamp(52px, 8vw, 92px) 0 clamp(34px, 5vw, 54px);
+    }
+
+    .eyebrow {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin-bottom: 18px;
+      color: var(--orange);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .eyebrow::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--orange);
+      box-shadow: 0 0 0 4px rgba(250, 178, 131, 0.10);
+    }
+
+    h1 {
+      max-width: 15ch;
+      margin: 0;
+      font-size: clamp(2.45rem, 5.6vw, 5.1rem);
+      font-weight: 680;
+      letter-spacing: -0.055em;
+      line-height: 0.98;
+      text-wrap: balance;
+    }
+
+    h1 span {
+      color: var(--orange);
+    }
+
+    .lede {
+      max-width: 56ch;
+      margin: 24px 0 0;
+      color: #b8afa8;
+      font-size: clamp(1rem, 1.3vw, 1.16rem);
+      line-height: 1.65;
+      text-wrap: pretty;
+    }
+
+    .lede strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .hero-aside {
+      padding-left: 22px;
+      border-left: 1px solid var(--line);
+    }
+
+    .hero-aside p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+      line-height: 1.62;
+    }
+
+    .hero-aside .rule {
+      display: block;
+      width: 42px;
+      height: 1px;
+      margin: 0 0 16px;
+      background: var(--orange);
+      opacity: 0.7;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 26px;
+    }
+
+    .meta-strip span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 27px;
+      padding: 5px 9px;
+      color: var(--muted);
+      border: 1px solid var(--line-soft);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.022);
+      font-family: var(--mono);
+      font-size: 10px;
+      letter-spacing: 0.045em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .meta-strip span::before {
+      content: "";
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--faint);
+    }
+
+    .meta-strip span:first-child::before {
+      background: var(--green);
+    }
+
+    .stage-card {
+      overflow: hidden;
+      border: 1px solid var(--line-soft);
+      border-radius: 18px;
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.032), transparent 120px),
+        var(--panel-deep);
+      box-shadow:
+        0 30px 80px rgba(0, 0, 0, 0.45),
+        0 0 0 1px rgba(250, 178, 131, 0.025) inset;
+    }
+
+    .stage-chrome {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-height: 49px;
+      padding: 9px 15px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.03), transparent),
+        rgba(18, 17, 16, 0.95);
+    }
+
+    .window-dots {
+      display: flex;
+      flex: 0 0 auto;
+      gap: 6px;
+    }
+
+    .window-dots i {
+      display: block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #3b3734;
+    }
+
+    .window-dots i:first-child {
+      background: rgba(250, 178, 131, 0.85);
+    }
+
+    .window-dots i:nth-child(2) {
+      background: rgba(157, 124, 216, 0.72);
+    }
+
+    .window-dots i:nth-child(3) {
+      background: rgba(127, 216, 143, 0.65);
+    }
+
+    .filename {
+      min-width: 0;
+      overflow: hidden;
+      color: #bcb4ad;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.02em;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .stage-badges {
+      display: flex;
+      flex: 0 0 auto;
+      gap: 6px;
+      margin-left: auto;
+    }
+
+    .stage-badges span {
+      padding: 4px 7px;
+      color: var(--faint);
+      border: 1px solid var(--line-soft);
+      border-radius: 5px;
+      font-family: var(--mono);
+      font-size: 9px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    .player-wrap {
+      padding: clamp(8px, 1.3vw, 16px);
+      background:
+        radial-gradient(760px 360px at 50% 0%, rgba(250, 178, 131, 0.035), transparent 76%),
+        #111010;
+    }
+
+    #player {
+      width: 100%;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 10px;
+      background: #1e1e1e;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.24);
+    }
+
+    #player .ap-wrapper {
+      width: 100%;
+    }
+
+    .stage-foot {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 18px;
+      padding: 12px 17px 14px;
+      color: var(--faint);
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.5;
+    }
+
+    .stage-foot a {
+      color: #bcb4ad;
+      text-decoration-color: rgba(188, 180, 173, 0.35);
+    }
+
+    .stage-foot a:hover {
+      color: var(--orange);
+    }
+
+    .stage-foot span:last-child {
+      text-align: right;
+    }
+
+    .notes {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      margin-top: 30px;
+      overflow: hidden;
+      border: 1px solid var(--line-soft);
+      border-radius: 14px;
+      background: var(--line-soft);
+    }
+
+    .note {
+      padding: 22px 22px 24px;
+      background: var(--panel);
+    }
+
+    .note-number {
+      display: block;
+      margin-bottom: 16px;
+      color: var(--orange);
+      font-family: var(--mono);
+      font-size: 10px;
+      letter-spacing: 0.11em;
+    }
+
+    .note h2 {
+      margin: 0 0 8px;
+      font-size: 0.98rem;
+      font-weight: 620;
+      letter-spacing: -0.01em;
+    }
+
+    .note p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.86rem;
+      line-height: 1.58;
+    }
+
+    .note code {
+      font-size: 0.83em;
+    }
+
+    .page-foot {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 38px;
+      margin-top: 34px;
+      padding-top: 20px;
+      color: var(--faint);
+      border-top: 1px solid var(--line-soft);
+      font-size: 0.8rem;
+      line-height: 1.6;
+    }
+
+    .page-foot p {
+      max-width: 68ch;
+      margin: 0;
+    }
+
+    .page-foot .stamp {
+      flex: 0 0 auto;
+      color: var(--faint-2);
+      font-family: var(--mono);
+      font-size: 10px;
+      letter-spacing: 0.06em;
+      text-align: right;
+      text-transform: uppercase;
+    }
+
+    .noscript {
+      margin-top: 24px;
+      padding: 14px 16px;
+      color: var(--muted);
+      border: 1px solid rgba(250, 178, 131, 0.2);
+      border-radius: 8px;
+      background: rgba(250, 178, 131, 0.04);
+      font-size: 0.88rem;
+    }
+
+    @media (max-width: 900px) {
+      .hero {
+        grid-template-columns: 1fr;
+        gap: 28px;
+        align-items: start;
+      }
+
+      .hero-aside {
+        max-width: 58ch;
+        padding: 0;
+        border: 0;
+      }
+
+      h1 {
+        max-width: 14ch;
+      }
+
+      .notes {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .page {
+        width: min(100% - 24px, 1240px);
+      }
+
+      .site-head {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 8px;
+        padding-top: 18px;
+      }
+
+      .site-note {
+        text-align: left;
+      }
+
+      .hero {
+        padding-top: 42px;
+      }
+
+      h1 {
+        font-size: clamp(2.3rem, 13vw, 3.7rem);
+      }
+
+      .stage-chrome {
+        gap: 10px;
+        padding-inline: 11px;
+      }
+
+      .window-dots {
+        display: none;
+      }
+
+      .player-wrap {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+
+      #player {
+        min-width: 820px;
+      }
+
+      .stage-badges span:nth-child(n + 3) {
+        display: none;
+      }
+
+      .stage-foot,
+      .page-foot {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .stage-foot span:last-child,
+      .page-foot .stamp {
+        text-align: left;
+      }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .note,
+      .stage-card {
+        transition: border-color 180ms ease, transform 180ms ease;
+      }
+
+      .note:hover {
+        background: #1c1a19;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="site-head">
+      <div class="brand" aria-label="intron">
+        <span class="brand-mark" aria-hidden="true">▚</span>
+        <span>intron</span>
+        <span class="brand-dim">/ recorded</span>
+      </div>
+      <div class="site-note">subagents · tables · one session</div>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="title">
+        <div>
+          <div class="eyebrow">asciicast · 1:02 playback</div>
+          <h1 id="title">Three subagents describe <span>intron.</span></h1>
+          <p class="lede">
+            One prompt sends three read-only surveys out in parallel: the
+            <strong>Rust kernel</strong>, the <strong>Scheme extension layer</strong>
+            and the <strong>terminal UI</strong>. Their answers arrive in the
+            subagent overview, and three shell commands come back as Markdown tables.
+          </p>
+          <div class="meta-strip" aria-label="Recording facts">
+            <span>120 × 40</span>
+            <span>3 subagents</span>
+            <span>1:02 playback</span>
+            <span>idle gaps capped at 2s</span>
+          </div>
+        </div>
+        <aside class="hero-aside">
+          <span class="rule" aria-hidden="true"></span>
+          <p>
+            A recording of the harness doing its own reconnaissance. No files
+            were modified. The value is in the loop: spawn, survey, report,
+            summarise, and turn raw output into tables.
+          </p>
+        </aside>
+      </section>
+
+      <section class="stage-card" aria-label="Asciinema recording">
+        <div class="stage-chrome">
+          <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="filename">intron-subagents.cast</span>
+          <span class="stage-badges">
+            <span>asciicast v2</span>
+            <span>120 cols</span>
+            <span>3 surveys</span>
+            <span>3 shell tables</span>
+          </span>
+        </div>
+        <div class="player-wrap">
+          <div id="player">
+            <noscript>
+              <div class="noscript">
+                This recording needs JavaScript for playback. The original cast
+                is available as <a href="intron-subagents.cast">intron-subagents.cast</a>.
+              </div>
+            </noscript>
+          </div>
+        </div>
+        <div class="stage-foot">
+          <span>Playback by the official asciinema player <strong>3.19.0</strong>, bundled locally.</span>
+          <span><a href="intron-subagents.cast">download the cast</a> · click the terminal to play</span>
+        </div>
+      </section>
+
+      <section class="notes" aria-label="What to watch for">
+        <article class="note">
+          <span class="note-number">01 / parallel</span>
+          <h2>Three surveys at once</h2>
+          <p>
+            The parent calls <code>subagent</code> three times without waiting.
+            Each child gets its own session and task; the parent keeps the turn.
+          </p>
+        </article>
+        <article class="note">
+          <span class="note-number">02 / overview</span>
+          <h2>The work becomes visible</h2>
+          <p>
+            The subagent panel shows active and finished children. Opening one
+            switches the transcript to that child; <code>Alt+Left</code> returns.
+          </p>
+        </article>
+        <article class="note">
+          <span class="note-number">03 / output</span>
+          <h2>Shell output as tables</h2>
+          <p>
+            Three shell commands produce the final tables: package names, recent
+            commits, and the largest source files by line count.
+          </p>
+        </article>
+      </section>
+    </main>
+
+    <footer class="page-foot">
+      <p>
+        The cast, the player stylesheet and the player script all travel with this
+        page. Nothing is fetched from a CDN. The player is distributed under the
+        Apache License 2.0; its license sits in <code>vendor/</code>.
+      </p>
+      <div class="stamp">intron / intron-rs<br>recorded demo</div>
+    </footer>
+  </div>
+
+  <script src="vendor/asciinema-player.min.js"></script>
+  <script>
+    (() => {
+      if (!window.AsciinemaPlayer) return;
+
+      AsciinemaPlayer.create("intron-subagents.cast", document.getElementById("player"), {
+        autoPlay: false,
+        preload: true,
+        fit: "width",
+        controls: true,
+        terminalLineHeight: 1.22,
+        poster: "npt:62.5"
+      });
+    })();
+  </script>
+</body>
+</html>
