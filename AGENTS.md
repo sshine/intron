@@ -237,6 +237,16 @@ editing a dispatcher.
 
 - promptui is a widget kit, not an app framework. The event loop lives in
   `intron-ui`.
+- intron opens on the splash scene (`Scene::Splash`), not an empty transcript.
+  It centres the pixel mascot (`intron-ui/src/mascot.rs`), the two-tone block
+  wordmark and its bracket caption (`intron-ui/src/splash.rs`), and a narrow
+  two-thirds composer as one group; the normal scene pins the composer to the
+  bottom. The first prompt, shell command, Scheme eval, note or activity moves
+  to `Scene::Chat`, and `/clear` returns home. The mascot blinks for 180 ms
+  every 5 s. Its 30×20 logical pixels render with half blocks so they are
+  square; a 20-row terminal drops the caption and its blank row, and a narrow
+  one falls back to the one-line mark. The mark's `█▀▄` cells are single-width
+  by design; `text_muted` and `success` supply the two inks, never hex.
 - Use `TextField` for editing, `ScrollBox` + `MessageList` for the transcript,
   `TruncatedBlock` for tool output, and the promptui theme. Do not hand-draw
   cell-by-cell text: wide glyphs break.

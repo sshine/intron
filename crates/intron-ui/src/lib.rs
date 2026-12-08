@@ -8,8 +8,10 @@ mod history_block;
 mod labels;
 mod log;
 mod markdown;
+mod mascot;
 mod scroll;
 mod shell_block;
+mod splash;
 mod statusline;
 mod subagent_panel;
 mod syntax;
@@ -91,6 +93,16 @@ enum ArgumentKind {
     Efforts,
 }
 
+/// The two screens the app can be on. The splash is the home scene; the chat
+/// scene is the normal transcript. This is a layout decision, not a transcript
+/// decoration: while the splash is showing, the transcript and plugin panes
+/// are not drawn at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scene {
+    Splash,
+    Chat,
+}
+
 /// Compact lifecycle notes for background children. A replayed event for the
 /// same child and state must not add a second transcript line.
 #[derive(Default)]
@@ -161,6 +173,16 @@ pub struct App {
     /// `,set colorOrange` (or any other base colour) from the sampler.
     palette: Palette,
     messages: MessageList,
+    /// Whether the home splash or the transcript owns the space above the
+    /// composer. A fresh session starts on the splash; anything that writes a
+    /// message moves to the chat scene.
+    scene: Scene,
+    /// When the current splash scene began, for the mascot's blink. It is reset
+    /// whenever the splash is (re)entered, never while it stays on screen.
+    splash_started: Instant,
+    /// Whether the mascot's eyes are currently closed. The UI redraws on the
+    /// transition, not on every tick.
+    mascot_blink: bool,
     scroll: ScrollBox,
     /// Wheel notches gathered during one loop iteration. A burst is applied
     /// once, not once per SGR event.
@@ -353,6 +375,9 @@ impl App {
             theme,
             palette,
             messages,
+            scene: Scene::Splash,
+            splash_started: std::time::Instant::now(),
+            mascot_blink: false,
             scroll: ScrollBox::new(),
             scroll_accumulator: ScrollAccumulator::new(),
             input,
@@ -487,6 +512,34 @@ impl App {
         }
         // A replayed session opens on the newest message, not the first.
         self.scroll.scroll_to_bottom();
+        self.sync_scene();
+    }
+
+    /// The chat scene owns the space above the composer as soon as there is
+    /// something to show. Commands that only change the model, agent or
+    /// palette deliberately leave the splash in place.
+    fn enter_chat(&mut self) {
+        self.scene = Scene::Chat;
+        self.mascot_blink = false;
+    }
+
+    /// An empty transcript is the home scene. Replay, a session switch and
+    /// `/clear` all end here, so the splash is not a once-per-process cover.
+    fn sync_scene(&mut self) {
+        if self.messages.is_empty() {
+            self.show_splash();
+        } else {
+            self.scene = Scene::Chat;
+            self.mascot_blink = false;
+        }
+    }
+
+    /// Restart the mascot's five-second blink clock when the home scene is
+    /// entered, not on every frame.
+    fn show_splash(&mut self) {
+        self.scene = Scene::Splash;
+        self.splash_started = Instant::now();
+        self.mascot_blink = false;
     }
 
     /// Put a persisted note in transcript order. The placeholder keeps it in
@@ -495,6 +548,7 @@ impl App {
         if !self.history_seen.insert(entry_id.to_string()) {
             return;
         }
+        self.enter_chat();
         self.messages
             .push(UiMessage::plain(Role::System, String::new()));
         let index = self.messages.len().saturating_sub(1);
@@ -636,6 +690,15 @@ impl App {
                     // status flash needs one more frame to disappear.
                     if self.busy || self.flash.is_some() {
                         changed = true;
+                    }
+                    // The mascot blinks on a wall-clock cycle. Only a change
+                    // in the open/closed state asks for a frame.
+                    if self.scene == Scene::Splash {
+                        let blink = mascot::blink(self.splash_started.elapsed());
+                        if blink != self.mascot_blink {
+                            self.mascot_blink = blink;
+                            changed = true;
+                        }
                     }
                     // An open overview shows queued -> running transitions and
                     // a ticking elapsed column. The manager snapshot is a lock
@@ -911,6 +974,7 @@ impl App {
         self.input
             .set_content(&saved.input_text, saved.input_cursor);
         self.input_state.clear_undo();
+        self.sync_scene();
         self.sync_command_popup();
         self.refresh_input_color();
         self.sync_composer_snapshot();
@@ -1188,40 +1252,114 @@ impl App {
                 horizontal: margin,
             });
             let input_height = self.input.required_height(area.width);
-            let pane_height = self.pane_height();
+            let splash = self.scene == Scene::Splash;
+            let subagent_open = !splash && self.subagent_panel.is_open();
             let footer_height = self.slot_height(&self.footer_lines);
             let composer_height = self.slot_height(&self.composer_lines);
-            let subagent_open = self.subagent_panel.is_open();
-            let desired_panel = if subagent_open {
-                self.subagent_panel.desired_height(area.width)
+
+            let transcript_area;
+            let pane_area;
+            let panel_area;
+            let below_status_area;
+            let footer_area;
+            let composer_slot_area;
+
+            if splash {
+                // The home scene is a block of its own: mascot, wordmark,
+                // caption and a narrow composer, centred as one group. The
+                // normal screen pins the composer to the bottom; the splash
+                // deliberately does not.
+                let panel_height = composer_panel_height(input_height);
+                let slots_height = footer_height.saturating_add(composer_height);
+                let usable = area.height.saturating_sub(slots_height);
+                // A growing multi-line draft must not push the composer off
+                // the screen. Prefer the full art, then the mascot and mark
+                // without the caption, then the one-line fallback.
+                let below_status = 1;
+                let max_content = usable
+                    .saturating_sub(panel_height)
+                    .saturating_sub(below_status);
+                let (content_height, art_gap) =
+                    if splash::content_height() <= max_content.saturating_sub(1) {
+                        (splash::content_height(), 1)
+                    } else if splash::short_content_height() <= max_content {
+                        (splash::short_content_height(), 0)
+                    } else {
+                        (splash::content_height().min(max_content), 1)
+                    };
+                let group_height = content_height
+                    .saturating_add(art_gap)
+                    .saturating_add(panel_height)
+                    .saturating_add(below_status);
+                let top = usable.saturating_sub(group_height) / 2;
+                let bottom = usable.saturating_sub(top).saturating_sub(group_height);
+                let chunks = Layout::vertical([
+                    Constraint::Length(top),
+                    Constraint::Length(content_height),
+                    Constraint::Length(art_gap),
+                    Constraint::Length(panel_height),
+                    Constraint::Length(below_status),
+                    Constraint::Length(bottom),
+                    Constraint::Length(footer_height),
+                    Constraint::Length(composer_height),
+                ])
+                .split(area);
+                transcript_area = chunks[1];
+                pane_area = Rect::default();
+                let width = splash_panel_width(area.width);
+                let x = area.x + area.width.saturating_sub(width) / 2;
+                panel_area = Rect {
+                    x,
+                    width,
+                    ..chunks[3]
+                };
+                below_status_area = Rect {
+                    x: panel_area.x,
+                    width: panel_area.width,
+                    ..chunks[4]
+                };
+                footer_area = chunks[6];
+                composer_slot_area = chunks[7];
             } else {
-                composer_panel_height(input_height)
-            };
-            // The panel, panes, below status and plugin slots are fixed; the
-            // transcript keeps at least three rows. The overview pushes the
-            // transcript up instead of covering it.
-            let other_fixed = pane_height
-                .saturating_add(1)
-                .saturating_add(footer_height)
-                .saturating_add(composer_height);
-            let panel_height = if subagent_open {
-                clamp_panel_height(desired_panel, area.height, other_fixed)
-            } else {
-                desired_panel
-            };
-            let chunks = Layout::vertical([
-                Constraint::Min(3),
-                Constraint::Length(pane_height),
-                // The composer panel, or the subagent overview in its place.
-                Constraint::Length(panel_height),
-                // Everything else the old status rows carried lives below the
-                // composer, led by the spinner.
-                Constraint::Length(1),
-                Constraint::Length(footer_height),
-                Constraint::Length(composer_height),
-            ])
-            .split(area);
-            let panel_area = chunks[2];
+                let pane_height = self.pane_height();
+                let desired_panel = if subagent_open {
+                    self.subagent_panel.desired_height(area.width)
+                } else {
+                    composer_panel_height(input_height)
+                };
+                // The panel, panes, below status and plugin slots are fixed;
+                // the transcript keeps at least three rows. The overview
+                // pushes the transcript up instead of covering it.
+                let other_fixed = pane_height
+                    .saturating_add(1)
+                    .saturating_add(footer_height)
+                    .saturating_add(composer_height);
+                let panel_height = if subagent_open {
+                    clamp_panel_height(desired_panel, area.height, other_fixed)
+                } else {
+                    desired_panel
+                };
+                let chunks = Layout::vertical([
+                    Constraint::Min(3),
+                    Constraint::Length(pane_height),
+                    // The composer panel, or the subagent overview in its
+                    // place.
+                    Constraint::Length(panel_height),
+                    // Everything else the old status rows carried lives below
+                    // the composer, led by the spinner.
+                    Constraint::Length(1),
+                    Constraint::Length(footer_height),
+                    Constraint::Length(composer_height),
+                ])
+                .split(area);
+                transcript_area = chunks[0];
+                pane_area = chunks[1];
+                panel_area = chunks[2];
+                below_status_area = chunks[3];
+                footer_area = chunks[4];
+                composer_slot_area = chunks[5];
+            }
+
             let input_area = Rect {
                 y: panel_area.y.saturating_add(COMPOSER_EDGE_ROWS / 2),
                 height: input_height,
@@ -1240,7 +1378,6 @@ impl App {
                 height: COMPOSER_GAP_ROWS,
                 ..panel_area
             };
-            let below_status_area = chunks[3];
             if !subagent_open {
                 self.input_area = input_area;
             }
@@ -1251,22 +1388,35 @@ impl App {
                     screen_area,
                 );
             }
-            let transcript = Transcript::new(
-                &self.messages,
-                &self.activities,
-                &self.shell_blocks,
-                &self.history_blocks,
-                &self.markdown_masks,
-                &self.activity_areas,
-                &self.transcript_snapshot,
-                self.theme,
-                self.theme.secondary,
-            );
-            self.scroll
-                .render(chunks[0], frame.buffer_mut(), &transcript);
-            self.paint_selection(frame.buffer_mut());
-            if pane_height > 0 {
-                self.render_panes(chunks[1], frame.buffer_mut());
+            if splash {
+                // The splash replaces the transcript rather than decorating
+                // its empty state: no transcript blocks, no selection
+                // snapshot behind the mascot and wordmark.
+                *self.transcript_snapshot.borrow_mut() = TranscriptSnapshot::default();
+                splash::render(
+                    transcript_area,
+                    frame.buffer_mut(),
+                    self.theme,
+                    self.mascot_blink,
+                );
+            } else {
+                let transcript = Transcript::new(
+                    &self.messages,
+                    &self.activities,
+                    &self.shell_blocks,
+                    &self.history_blocks,
+                    &self.markdown_masks,
+                    &self.activity_areas,
+                    &self.transcript_snapshot,
+                    self.theme,
+                    self.theme.secondary,
+                );
+                self.scroll
+                    .render(transcript_area, frame.buffer_mut(), &transcript);
+                self.paint_selection(frame.buffer_mut());
+            }
+            if pane_area.height > 0 {
+                self.render_panes(pane_area, frame.buffer_mut());
             }
             if subagent_open {
                 self.subagent_panel
@@ -1278,12 +1428,20 @@ impl App {
                 self.render_composer_status(composer_status_area, frame.buffer_mut());
                 self.render_composer_edge(panel_area, Edge::Bottom, frame.buffer_mut());
             }
-            self.render_below_status(below_status_area, frame.buffer_mut());
+            if splash {
+                self.render_splash_footer(below_status_area, frame.buffer_mut());
+            } else {
+                self.render_below_status(below_status_area, frame.buffer_mut());
+            }
             if footer_height > 0 {
-                self.render_slot_lines(chunks[4], frame.buffer_mut(), &self.footer_lines);
+                self.render_slot_lines(footer_area, frame.buffer_mut(), &self.footer_lines);
             }
             if composer_height > 0 {
-                self.render_slot_lines(chunks[5], frame.buffer_mut(), &self.composer_lines);
+                self.render_slot_lines(
+                    composer_slot_area,
+                    frame.buffer_mut(),
+                    &self.composer_lines,
+                );
             }
             if self.quit_modal {
                 self.render_quit_modal(screen_area, frame.buffer_mut());
@@ -1492,6 +1650,22 @@ impl App {
             ..area
         };
         Paragraph::new(line).style(background).render(row, buf);
+    }
+
+    /// The splash's below-composer row is the focused path, centred under the
+    /// narrow composer, rather than the normal right-aligned status items.
+    fn render_splash_footer(&self, area: Rect, buf: &mut Buffer) {
+        if area.height == 0 {
+            return;
+        }
+        let line = Line::from(Span::styled(
+            shorten_home(&self.cwd),
+            Style::default().fg(self.theme.text_muted),
+        ));
+        Paragraph::new(line)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(self.theme.bg))
+            .render(area, buf);
     }
 
     /// The row below the composer: the spinner keeps the left edge, and every
@@ -2821,6 +2995,7 @@ impl App {
             self.eval_scheme(text);
             return;
         }
+        self.enter_chat();
         self.messages
             .push(UiMessage::plain(Role::User, text.clone()));
         self.selection.cancel();
@@ -2867,6 +3042,7 @@ impl App {
             }
             let _ = tx.send(text);
         });
+        self.enter_chat();
         self.messages.push(UiMessage::plain(Role::System, shown));
     }
 
@@ -2967,6 +3143,8 @@ impl App {
                 self.assistant_index = None;
                 self.assistant_text.clear();
                 self.assistant_dirty = false;
+                self.selection.cancel();
+                self.sync_scene();
             }
             "model" if rest.is_empty() => self.open_model_picker(),
             "model" => {
@@ -3062,6 +3240,7 @@ impl App {
     }
 
     fn note(&mut self, text: impl Into<String>) {
+        self.enter_chat();
         self.messages
             .push(UiMessage::plain(Role::System, text.into()));
         self.follow_if_following();
@@ -3356,6 +3535,7 @@ impl App {
     /// Push a shell-output placeholder into the block order and create its
     /// compact panel.
     fn push_shell_block(&mut self, command: String) -> usize {
+        self.enter_chat();
         self.messages
             .push(UiMessage::plain(Role::System, String::new()));
         let index = self.messages.len().saturating_sub(1);
@@ -3370,6 +3550,7 @@ impl App {
     /// The transcript renders the placeholder index as the `TurnActivity`, so
     /// prose, activity and the next prose stay in one scrollable sequence.
     fn push_activity(&mut self) -> usize {
+        self.enter_chat();
         self.messages
             .push(UiMessage::plain(Role::System, String::new()));
         let index = self.messages.len().saturating_sub(1);
@@ -3468,6 +3649,7 @@ impl App {
         if self.assistant_index.is_some() {
             return;
         }
+        self.enter_chat();
         self.assistant_text.clear();
         self.messages
             .push(UiMessage::plain(Role::Assistant, String::new()));
@@ -4144,6 +4326,13 @@ fn composer_panel_height(input_height: u16) -> u16 {
         .saturating_add(COMPOSER_GAP_ROWS)
         .saturating_add(COMPOSER_STATUS_ROWS)
         .saturating_add(COMPOSER_EDGE_ROWS)
+}
+
+/// The splash composer is about two-thirds of the screen, with a readable
+/// floor on narrow terminals. The draw path centres it.
+fn splash_panel_width(width: u16) -> u16 {
+    let target = (u32::from(width) * 2 / 3).max(36) as u16;
+    target.min(width)
 }
 
 fn darken(color: Color) -> Color {
@@ -5141,10 +5330,20 @@ mod tests {
 
         // Reasoning then prose in one turn: activity above the answer.
         let mut app = App::new(worker.clone());
+        assert_eq!(
+            app.scene,
+            Scene::Splash,
+            "a fresh session opens on the splash"
+        );
         app.on_agent_event(AgentEvent::TurnStart { turn: 1 });
         app.on_update(MessageUpdate::ThinkingDelta {
             text: "I should check the file.".to_string(),
         });
+        assert_eq!(
+            app.scene,
+            Scene::Chat,
+            "transcript content leaves the splash"
+        );
         app.on_update(MessageUpdate::Delta {
             text: "Here is the answer.".to_string(),
         });
@@ -5251,11 +5450,18 @@ mod tests {
         });
         assert_eq!(live.history_blocks.borrow().len(), 1);
         assert_eq!(block_kinds(&live), vec!["history"]);
+        assert_eq!(live.scene, Scene::Chat, "a live note leaves the splash");
         {
             let blocks = live.history_blocks.borrow();
             let shown = blocks.values().next().expect("one history block");
             assert_eq!(shown.title, "Brief");
         }
+        live.command("clear");
+        assert_eq!(
+            live.scene,
+            Scene::Splash,
+            "/clear returns to the home scene"
+        );
 
         let mut replay = App::new(worker.clone());
         assert_eq!(replay.history_blocks.borrow().len(), 1);
