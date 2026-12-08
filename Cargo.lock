@@ -4024,7 +4024,7 @@ dependencies = [
 [[package]]
 name = "promptui-core"
 version = "0.4.0"
-source = "git+https://github.com/sshine/promptui.git?rev=e9741b1fb1ab97516bc882f7be0c2c82fc60a441#e9741b1fb1ab97516bc882f7be0c2c82fc60a441"
+source = "git+https://github.com/sshine/promptui.git?rev=4b6d178d8578dfa2e2730b559fb67970fcbc6854#4b6d178d8578dfa2e2730b559fb67970fcbc6854"
 dependencies = [
  "crossterm",
  "ratatui",

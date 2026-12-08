@@ -910,6 +910,7 @@ impl App {
         self.activity = saved.activity;
         self.input
             .set_content(&saved.input_text, saved.input_cursor);
+        self.input_state.clear_undo();
         self.sync_command_popup();
         self.refresh_input_color();
         self.sync_composer_snapshot();
@@ -947,6 +948,7 @@ impl App {
         self.replay_session();
         self.scroll.scroll_to_bottom();
         self.input.set_content("", Position::new(0, 0));
+        self.input_state.clear_undo();
         self.sync_command_popup();
         self.refresh_input_color();
         self.sync_composer_snapshot();
@@ -2016,8 +2018,7 @@ impl App {
                     let _ = self.input_state.insert_str(&mut self.input, &text);
                 }
                 ComposerAction::SetText(text) => {
-                    let cursor = Position::new(0, text.chars().count());
-                    self.input.set_content(&text, cursor);
+                    let _ = self.input_state.set_text(&mut self.input, &text);
                 }
                 ComposerAction::KillToLineStart => {
                     self.apply_composer_input(Input::KillToLineStart)
@@ -2162,14 +2163,19 @@ impl App {
             return self.handle_argument_completion_key(input);
         }
         if self.command_popup.is_visible() {
-            return match handle_command_popup_input(&mut self.input, &mut self.command_popup, input)
-            {
+            return match handle_command_popup_input(
+                &mut self.input,
+                &mut self.input_state,
+                &mut self.command_popup,
+                input,
+            ) {
                 CommandPopupResponse::Ignored => false,
                 CommandPopupResponse::Consumed => true,
                 CommandPopupResponse::Submit(text) => {
                     // Enter ran the completed command, so the composer returns
                     // to empty instead of leaving `/model ` in limbo.
                     self.input.set_content("", Position::new(0, 0));
+                    self.input_state.clear_undo();
                     self.sync_command_popup();
                     self.refresh_input_color();
                     self.sync_composer_snapshot();
@@ -2741,8 +2747,7 @@ impl App {
                         format!("/model {model} {label}")
                     }
                 };
-                let cursor = Position::new(0, text.chars().count());
-                self.input.set_content(&text, cursor);
+                let _ = self.input_state.set_text(&mut self.input, &text);
                 self.argument_completion = None;
                 self.sync_command_popup();
                 self.refresh_input_color();
@@ -2767,6 +2772,7 @@ impl App {
                     }
                     self.argument_completion = None;
                     self.input.set_content("", Position::new(0, 0));
+                    self.input_state.clear_undo();
                     self.sync_command_popup();
                     self.refresh_input_color();
                     self.sync_composer_snapshot();
@@ -3600,6 +3606,7 @@ enum CommandPopupResponse {
 /// the text field.
 fn handle_command_popup_input(
     input: &mut TextField,
+    state: &mut TextInputState,
     popup: &mut CommandPopup,
     key: Input,
 ) -> CommandPopupResponse {
@@ -3621,7 +3628,7 @@ fn handle_command_popup_input(
             let text = match &completion {
                 CommandCompletion::Insert(text) => text.clone(),
             };
-            apply_command_completion(input, popup, completion);
+            apply_command_completion(input, state, popup, completion);
             if key == Input::Enter {
                 CommandPopupResponse::Submit(text)
             } else {
@@ -3638,13 +3645,13 @@ fn handle_command_popup_input(
 
 fn apply_command_completion(
     input: &mut TextField,
+    state: &mut TextInputState,
     popup: &mut CommandPopup,
     completion: CommandCompletion,
 ) {
     match completion {
         CommandCompletion::Insert(text) => {
-            let cursor = Position::new(0, text.chars().count());
-            input.set_content(&text, cursor);
+            let _ = state.set_text(input, &text);
             popup.sync_from_input(&text);
         }
     }
@@ -4401,26 +4408,34 @@ mod tests {
     #[test]
     fn tab_acceptance_inserts_the_command_once_and_closes_the_popup() {
         let mut input = typed_input("/mo");
+        let mut state = TextInputState::new();
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
 
         assert_eq!(
-            handle_command_popup_input(&mut input, &mut popup, Input::Tab),
+            handle_command_popup_input(&mut input, &mut state, &mut popup, Input::Tab),
             CommandPopupResponse::Consumed
         );
         assert_eq!(input.content(), "/model ");
         assert_eq!(input.content().matches('/').count(), 1);
         assert!(!popup.is_visible());
+
+        // Completion is one undoable replacement, not an untracked reset.
+        assert!(state.undo(&mut input));
+        assert_eq!(input.content(), "/mo");
+        assert!(state.redo(&mut input));
+        assert_eq!(input.content(), "/model ");
     }
 
     #[test]
     fn enter_acceptance_completes_and_submits_the_command() {
         let mut input = typed_input("/mo");
+        let mut state = TextInputState::new();
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
 
         assert_eq!(
-            handle_command_popup_input(&mut input, &mut popup, Input::Enter),
+            handle_command_popup_input(&mut input, &mut state, &mut popup, Input::Enter),
             CommandPopupResponse::Submit("/model ".to_string())
         );
         assert_eq!(input.content(), "/model ");
@@ -4430,11 +4445,12 @@ mod tests {
     #[test]
     fn enter_on_the_exact_command_still_submits() {
         let mut input = typed_input("/model");
+        let mut state = TextInputState::new();
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
 
         assert_eq!(
-            handle_command_popup_input(&mut input, &mut popup, Input::Enter),
+            handle_command_popup_input(&mut input, &mut state, &mut popup, Input::Enter),
             CommandPopupResponse::Submit("/model ".to_string())
         );
         assert_eq!(input.content(), "/model ");
@@ -4444,19 +4460,20 @@ mod tests {
     #[test]
     fn navigation_keys_are_consumed_by_the_popup() {
         let mut input = typed_input("/");
+        let mut state = TextInputState::new();
         let mut popup = command_popup();
         assert!(popup.sync_from_input(&input.content()));
         let before = popup.popup().selected_index();
 
         assert_eq!(
-            handle_command_popup_input(&mut input, &mut popup, Input::Down),
+            handle_command_popup_input(&mut input, &mut state, &mut popup, Input::Down),
             CommandPopupResponse::Consumed
         );
         assert_ne!(popup.popup().selected_index(), before);
         assert_eq!(input.content(), "/");
 
         assert_eq!(
-            handle_command_popup_input(&mut input, &mut popup, Input::Esc),
+            handle_command_popup_input(&mut input, &mut state, &mut popup, Input::Esc),
             CommandPopupResponse::Consumed
         );
         assert!(!popup.is_visible());

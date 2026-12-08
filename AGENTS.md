@@ -275,6 +275,11 @@ editing a dispatcher.
   required for the paste branch to exist at all.
 - Only whole-buffer/line kills mirror to the OS clipboard. Word deletion must
   not initialize arboard; a compositor warning in the terminal corrupts the TUI.
+- Undo lives in promptui's `TextInputState`: contiguous typing and deletion
+  runs coalesce, cursor or selection motion splits them, and paste/yank or
+  `^U` is its own chunk. Route programmatic replacements through
+  `TextInputState::set_text`; a raw `TextField::set_content` is a hard reset,
+  so call `clear_undo` when switching a saved view.
 - Before the TUI takes the screen, tracing goes to stderr so a slow boot is
   visible. `TuiLog::begin_tui()` runs immediately before `ratatui::init()`;
   after that, lines go to the bounded in-memory buffer (mirrored to the state
