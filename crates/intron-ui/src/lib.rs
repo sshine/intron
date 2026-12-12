@@ -1256,8 +1256,14 @@ impl App {
                 vertical: 0,
                 horizontal: margin,
             });
-            let input_height = self.input.required_height(area.width);
+            // The splash composer is narrower than the screen, so the input
+            // must be measured at the width it is actually rendered into.
+            // Measuring at the screen width lets a draft run past the panel
+            // edge and be clipped for the first third of the overflow before
+            // the field decides to wrap and grow.
             let splash = self.scene == Scene::Splash;
+            let input_width = composer_input_width(area.width, splash);
+            let input_height = self.input.required_height(input_width);
             let subagent_open = !splash && self.subagent_panel.is_open();
             let footer_height = self.slot_height(&self.footer_lines);
             let composer_height = self.slot_height(&self.composer_lines);
@@ -1311,7 +1317,7 @@ impl App {
                 .split(area);
                 transcript_area = chunks[1];
                 pane_area = Rect::default();
-                let width = splash_panel_width(area.width);
+                let width = input_width;
                 let x = area.x + area.width.saturating_sub(width) / 2;
                 panel_area = Rect {
                     x,
@@ -4340,6 +4346,18 @@ fn splash_panel_width(width: u16) -> u16 {
     target.min(width)
 }
 
+/// The width an input line is actually rendered into. On the splash the
+/// composer is narrower than the screen, and the text field derives its word
+/// wrapping from this width, so the draw path must measure it here rather
+/// than at the full terminal width.
+fn composer_input_width(width: u16, splash: bool) -> u16 {
+    if splash {
+        splash_panel_width(width)
+    } else {
+        width
+    }
+}
+
 fn darken(color: Color) -> Color {
     match color {
         Color::Rgb(red, green, blue) => Color::Rgb(red / 2, green / 2, blue / 2),
@@ -5124,6 +5142,35 @@ mod tests {
     fn status_segments_use_single_space_separators() {
         assert_eq!(STATUS_SEPARATOR, " · ");
         assert!(!STATUS_SEPARATOR.contains("  ·  "));
+    }
+
+    #[test]
+    fn the_splash_input_wraps_at_the_panel_width_not_the_screen_width() {
+        // The splash composer is two-thirds of the screen, so a draft measured
+        // at the screen width would keep running past the panel edge without
+        // wrapping. The splash input must be measured at the panel's width.
+        let screen = 120;
+        let panel = splash_panel_width(screen);
+        assert!(panel < screen, "the splash composer is narrower");
+        assert_eq!(composer_input_width(screen, true), panel);
+        assert_eq!(composer_input_width(screen, false), screen);
+
+        // A draft that overflows the panel but not the screen grows the input
+        // by one row only when it is measured at the panel width.
+        let draft = "x".repeat(usize::from(panel) + 4);
+        let measured = |width: u16| {
+            let mut input = TextField::new(Theme::default());
+            input.set_padding(promptui_core::widgets::padding::Padding::symmetric(1, 0));
+            input.set_min_height(1);
+            input.set_content(&draft, Position::new(0, draft.chars().count()));
+            input.required_height(width)
+        };
+        let at_panel = measured(panel);
+        let at_screen = measured(screen);
+        assert!(
+            at_panel > at_screen,
+            "the panel-width measurement is the one that wraps: {at_panel} vs {at_screen}"
+        );
     }
 
     /// Tests that boot a worker touch the process-wide Scheme host and XDG
