@@ -95,6 +95,15 @@ in order with the messages after a restart, and is never sent to the model.
 (history/append! "Brief" "The parser and its tests changed")
 ```
 
+An image on disk is shown in the transcript with `(image/preview! path)`. The
+bridge queues the path for the UI and returns immediately; it is not a session
+entry and never reaches the provider. In terminals without the Kitty graphics
+protocol it produces a note instead of a preview.
+
+```scheme
+(image/preview! "docs/screenshot-chat.png")
+```
+
 The title is the short accent label; the text is the full body. The whole body
 is stored, but the TUI draws at most three rows: the title row plus two muted
 body rows, with an ellipsis when the body is longer. A wider terminal can show
@@ -358,6 +367,7 @@ binding, so the plugin can replace it without a config flag.
 | `(host/try-generate-text prompt [model])` | The same request, but returns `((ok . #t) (text . "..."))` or `((ok . #f) (error . "..."))` instead of raising. Use this when a pending state has to be cleared. |
 | `(host/terminal-title! text)` | Set the terminal title on the next frame. Control characters are stripped and the text becomes one line. |
 | `(host/notify text)` | Add a transient system note to the transcript. It is not persisted; use `history/append!` for a note that scrolls and replays. |
+| `(image/preview! path)` | Show a local image inline in Ghostty/Kitty terminals. Relative paths use the focused project root. Presentation only; nothing is persisted or sent to the model. |
 | `(history/append! title text)` | Append a persisted note. Init and plugins only; the TUI caps the drawn block at three rows. |
 | `(session/id)` | The current session id. |
 | `(session/transcript max-chars)` | A compact transcript of the current turn: user prompts, assistant prose and one-line tool calls, truncated in the middle when long. |

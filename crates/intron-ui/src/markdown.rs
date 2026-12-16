@@ -15,6 +15,8 @@
 //! to its tallest cell so the borders stay aligned. Wide graphemes are never
 //! split. There is no background panel behind a table.
 
+use std::path::{Path, PathBuf};
+
 use intron_core::palette::Palette;
 use intron_core::table::TableBorderStyle;
 use promptui_core::theme::Theme;
@@ -24,8 +26,23 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::code_panel;
+use crate::image_preview::{
+    ImageGallery, ImageOutcome, MAX_IMAGE_ROWS, parse_standalone_image, resolve_image_target,
+};
 use crate::theme::{CodeSurface, code_surface, theme_from_palette};
 use crate::transcript::SelectionMask;
+
+/// One inline image preview inside rendered Markdown. `line` is the first
+/// placeholder row in `MarkdownOutput::text`; the transcript uses it to map a
+/// mouse click on the drawn box back to the file for the enlarged viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownImagePlacement {
+    pub line: usize,
+    pub cols: u16,
+    pub rows: u16,
+    pub alt: String,
+    pub path: PathBuf,
+}
 
 /// Rendered Markdown plus the selection mask for its table rules, separators
 /// and code-panel chrome. Mask rows line up one-for-one with `text.lines`.
@@ -33,6 +50,7 @@ use crate::transcript::SelectionMask;
 pub struct MarkdownOutput {
     pub text: Text<'static>,
     pub mask: SelectionMask,
+    pub images: Vec<MarkdownImagePlacement>,
 }
 
 /// Border and spacing options for a table.
@@ -228,10 +246,38 @@ pub fn markdown_text(
     width: u16,
     table_style: TableStyle,
 ) -> MarkdownOutput {
+    render_markdown(text, palette, width, table_style, None, Path::new("."))
+}
+
+/// Render assistant prose with inline image previews for standalone
+/// `![alt](path)` lines. Local images render through `images` when the
+/// terminal supports the Kitty graphics protocol; remote URLs and terminals
+/// without the protocol keep the original Markdown text. A missing or
+/// undecodable local file becomes a visible error line instead of vanishing.
+pub fn markdown_text_with_images(
+    text: &str,
+    palette: Palette,
+    width: u16,
+    table_style: TableStyle,
+    images: &mut ImageGallery,
+    base_dir: &Path,
+) -> MarkdownOutput {
+    render_markdown(text, palette, width, table_style, Some(images), base_dir)
+}
+
+fn render_markdown(
+    text: &str,
+    palette: Palette,
+    width: u16,
+    table_style: TableStyle,
+    mut images: Option<&mut ImageGallery>,
+    base_dir: &Path,
+) -> MarkdownOutput {
     let theme = theme_from_palette(palette);
     let surface = code_surface(palette);
     let mut lines = Vec::new();
     let mut mask = SelectionMask::default();
+    let mut placements = Vec::new();
     let raw: Vec<&str> = text.lines().collect();
     let mut in_code = false;
     let mut code_lines: Vec<String> = Vec::new();
@@ -276,6 +322,53 @@ pub fn markdown_text(
             index = next;
             continue;
         }
+        if let Some(gallery) = images.as_mut()
+            && let Some(image) = parse_standalone_image(line)
+        {
+            let outcome = gallery.render_target(image.target, base_dir, width, MAX_IMAGE_ROWS);
+            match outcome {
+                ImageOutcome::Rendered(render) => {
+                    let line = lines.len();
+                    for placeholder in render.placeholder_lines() {
+                        lines.push(placeholder);
+                        let row = mask.push_row();
+                        mask.exclude_row(row);
+                    }
+                    if !image.alt.trim().is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            image.alt.trim().to_string(),
+                            Style::default().fg(theme.text_muted),
+                        )));
+                        mask.push_row();
+                    }
+                    placements.push(MarkdownImagePlacement {
+                        line,
+                        cols: render.cols,
+                        rows: render.rows,
+                        alt: image.alt.trim().to_string(),
+                        path: resolve_image_target(image.target, base_dir)
+                            .unwrap_or_else(|| PathBuf::from(image.target)),
+                    });
+                    index += 1;
+                    continue;
+                }
+                ImageOutcome::Failed(reason) => {
+                    let label = if image.alt.trim().is_empty() {
+                        "image"
+                    } else {
+                        image.alt.trim()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("[image unavailable: {label} — {reason}]"),
+                        Style::default().fg(theme.error),
+                    )));
+                    mask.push_row();
+                    index += 1;
+                    continue;
+                }
+                ImageOutcome::Unsupported | ImageOutcome::Ignored => {}
+            }
+        }
         if let Some(heading) = trimmed.strip_prefix("### ") {
             lines.push(heading_line(heading, theme));
             mask.push_row();
@@ -316,6 +409,7 @@ pub fn markdown_text(
     MarkdownOutput {
         text: Text::from(lines),
         mask,
+        images: placements,
     }
 }
 
@@ -1522,5 +1616,139 @@ mod tests {
                 .iter()
                 .any(|span| span.content.contains("scheme"))
         );
+    }
+
+    fn write_test_png(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([250, 178, 131, 255]));
+        let path = dir.join(name);
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .expect("write test PNG");
+        path
+    }
+
+    #[test]
+    fn a_standalone_image_renders_placeholder_cells_and_an_alt_caption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_test_png(dir.path(), "toy.png", 20, 20);
+        let mut gallery =
+            ImageGallery::with_protocol(crate::image_preview::ImageProtocol::Kitty, (10, 20));
+        let output = markdown_text_with_images(
+            "before\n\n![toy](toy.png)\n\nafter",
+            palette(),
+            40,
+            TableStyle::default(),
+            &mut gallery,
+            dir.path(),
+        );
+        assert_eq!(output.images.len(), 1);
+        let placement = &output.images[0];
+        assert_eq!(placement.line, 2);
+        assert_eq!((placement.cols, placement.rows), (2, 1));
+        assert_eq!(placement.alt, "toy");
+        assert_eq!(placement.path, path);
+        let placeholder = &output.text.lines[2];
+        assert_eq!(placeholder.spans.len(), 2);
+        assert!(
+            placeholder.spans[0]
+                .content
+                .starts_with(crate::image_preview::PLACEHOLDER)
+        );
+        assert_eq!(
+            placeholder.spans[0].style.fg,
+            Some(ratatui::style::Color::Rgb(0, 0, 1))
+        );
+        assert!(
+            output
+                .mask
+                .exclusions(2)
+                .iter()
+                .any(|range| range.start == 0 && range.end == u16::MAX)
+        );
+        assert!(
+            plain_lines(&output).iter().any(|line| line == "toy"),
+            "alt text becomes a caption"
+        );
+        assert!(
+            !plain_lines(&output)
+                .iter()
+                .any(|line| line.contains("![toy]")),
+            "the Markdown source line is replaced by the preview"
+        );
+        let pending = gallery.take_pending();
+        assert_eq!(pending.len(), 1);
+        let sequence = String::from_utf8(pending[0].clone()).expect("ascii APC");
+        assert!(sequence.contains("a=T,f=100,t=d,q=2,U=1,i=1,c=2,r=1"));
+    }
+
+    #[test]
+    fn a_terminal_without_kitty_graphics_keeps_the_markdown_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_test_png(dir.path(), "toy.png", 20, 20);
+        let mut gallery =
+            ImageGallery::with_protocol(crate::image_preview::ImageProtocol::None, (10, 20));
+        let output = markdown_text_with_images(
+            "![toy](toy.png)",
+            palette(),
+            40,
+            TableStyle::default(),
+            &mut gallery,
+            dir.path(),
+        );
+        assert!(output.images.is_empty());
+        assert!(
+            plain_lines(&output)
+                .iter()
+                .any(|line| line.contains("![toy](toy.png)")),
+            "{:?}",
+            plain_lines(&output)
+        );
+        assert!(gallery.take_pending().is_empty());
+    }
+
+    #[test]
+    fn a_missing_image_renders_a_visible_error_line_and_queues_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut gallery =
+            ImageGallery::with_protocol(crate::image_preview::ImageProtocol::Kitty, (10, 20));
+        let output = markdown_text_with_images(
+            "![ghost](missing.png)",
+            palette(),
+            40,
+            TableStyle::default(),
+            &mut gallery,
+            dir.path(),
+        );
+        assert!(output.images.is_empty());
+        let lines = plain_lines(&output);
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("image unavailable: ghost") && line.contains("no such file")
+            }),
+            "{lines:?}"
+        );
+        assert!(gallery.take_pending().is_empty());
+    }
+
+    #[test]
+    fn a_remote_image_is_left_as_ordinary_markdown_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut gallery =
+            ImageGallery::with_protocol(crate::image_preview::ImageProtocol::Kitty, (10, 20));
+        let output = markdown_text_with_images(
+            "![remote](https://example.com/cat.png)",
+            palette(),
+            40,
+            TableStyle::default(),
+            &mut gallery,
+            dir.path(),
+        );
+        assert!(output.images.is_empty());
+        assert!(
+            plain_lines(&output)
+                .iter()
+                .any(|line| line.contains("https://example.com/cat.png"))
+        );
+        assert!(gallery.take_pending().is_empty());
     }
 }

@@ -112,6 +112,10 @@ pub struct HostState {
     /// session after an event dispatch, a run, or an eval. Each note keeps the
     /// session id it was queued for so a late note cannot land elsewhere.
     pub pending_history: Mutex<Vec<PendingHistory>>,
+    /// Local image paths queued by `(image/preview! ...)`. The TUI drains
+    /// these on the next wake and appends inline preview boxes to the
+    /// transcript. This is presentation only, never session content.
+    pub pending_image_previews: Mutex<Vec<String>>,
     /// Scheme `display`, `write` and `newline` write here instead of the
     /// process stdout, which would corrupt the TUI frame. An active eval takes
     /// the buffer as `ReplResult.output`; output outside an eval becomes a
@@ -176,6 +180,7 @@ impl HostState {
             composer_actions: Mutex::new(Vec::new()),
             notes: Mutex::new(Vec::new()),
             pending_history: Mutex::new(Vec::new()),
+            pending_image_previews: Mutex::new(Vec::new()),
             output: Mutex::new(OutputCapture::default()),
             terminal_title: Mutex::new(None),
             generator: RwLock::new(None),
@@ -411,6 +416,21 @@ impl HostState {
 
     pub fn take_pending_history(&self) -> Vec<PendingHistory> {
         self.pending_history
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default()
+    }
+
+    /// Queue an inline image preview for the TUI. Relative paths are resolved
+    /// by the UI against the focused project root.
+    pub fn push_image_preview(&self, path: impl Into<String>) {
+        if let Ok(mut pending) = self.pending_image_previews.lock() {
+            pending.push(path.into());
+        }
+    }
+
+    pub fn take_image_previews(&self) -> Vec<String> {
+        self.pending_image_previews
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))
             .unwrap_or_default()

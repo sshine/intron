@@ -5,6 +5,7 @@ mod agent;
 mod clipboard;
 mod code_panel;
 mod history_block;
+mod image_preview;
 mod labels;
 mod log;
 mod markdown;
@@ -22,7 +23,8 @@ pub use log::{LogWriter, TuiLog};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,15 +37,17 @@ use crossterm::execute;
 use futures::{FutureExt, StreamExt};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{MissedTickBehavior, interval};
 
 use activity::ActivityHit;
 use agent::AgentCatalog;
+use clipboard::ClipboardImage;
+use image_preview::{ImageGallery, ImageOutcome, MAX_IMAGE_COLS, MAX_PREVIEW_ROWS, save_rgba_png};
 use intron_core::event::{AgentEvent, MessageUpdate};
 use intron_core::palette::Palette;
 use intron_core::plugin::{ComposerAction, ComposerSnapshot, SpinnerSpec};
@@ -55,7 +59,7 @@ use intron_core::tool::ToolResult;
 use intron_scheme::registry::StatusSegment;
 use intron_server::{SessionView, Worker};
 use labels::{model_label, provider_label};
-use markdown::{TableStyle, markdown_text};
+use markdown::{MarkdownImagePlacement, TableStyle, markdown_text, markdown_text_with_images};
 use promptui_core::input::Input;
 use promptui_core::selection::Position;
 use promptui_core::text_input::{ClipboardSink, InputOutcome, TextInputState};
@@ -147,6 +151,7 @@ struct SavedSessionView {
     scroll: ScrollBox,
     activities: HashMap<usize, TurnActivity>,
     markdown_masks: HashMap<usize, SelectionMask>,
+    markdown_images: HashMap<usize, Vec<MarkdownImagePlacement>>,
     shell_blocks: HashMap<usize, ShellBlock>,
     assistant_index: Option<usize>,
     assistant_text: String,
@@ -164,6 +169,19 @@ struct SavedSessionView {
     activity: String,
     input_text: String,
     input_cursor: Position,
+}
+
+/// The enlarged preview opened by clicking an inline image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageViewer {
+    path: PathBuf,
+    alt: String,
+}
+
+/// What the draw pass has ready for the viewer overlay.
+struct PreparedViewer {
+    alt: String,
+    render: Result<image_preview::ImageRender, String>,
 }
 
 pub struct App {
@@ -225,6 +243,15 @@ pub struct App {
     /// Markdown table and code-panel chrome, keyed by assistant block. Stored
     /// beside the rendered `Text` because a `ContentBlock` carries no mask.
     markdown_masks: RefCell<HashMap<usize, SelectionMask>>,
+    /// Inline image previews inside Markdown blocks, keyed by block. Used to
+    /// turn a mouse click on a preview into the enlarged viewer's file path.
+    markdown_images: RefCell<HashMap<usize, Vec<MarkdownImagePlacement>>>,
+    /// Decoded previews and queued Kitty graphics escape sequences. Markdown
+    /// layout adds a preview here and the draw path flushes its transmission
+    /// before painting the placeholder cells.
+    images: RefCell<ImageGallery>,
+    /// The enlarged preview overlay, if the user clicked an inline image.
+    image_viewer: Option<ImageViewer>,
     /// Where each activity was last drawn, for click handling.
     activity_areas: RefCell<HashMap<usize, activity::ActivityArea>>,
     /// Compact `!` output panels, stored beside placeholder blocks in the
@@ -304,6 +331,8 @@ pub struct App {
     clipboard: Arc<dyn clipboard::ClipboardBackend>,
     clipboard_tx: mpsc::UnboundedSender<Option<String>>,
     clipboard_rx: mpsc::UnboundedReceiver<Option<String>>,
+    clipboard_image_tx: mpsc::UnboundedSender<Option<ClipboardImage>>,
+    clipboard_image_rx: mpsc::UnboundedReceiver<Option<ClipboardImage>>,
     /// Outstanding clipboard writes. A yank waits for them so a ^U that was
     /// just issued is visible in the system clipboard before it is read back.
     clipboard_pending: Arc<(Mutex<usize>, Condvar)>,
@@ -315,6 +344,9 @@ pub struct App {
     selection: SelectionState,
     /// The previous left click, for double- and triple-click detection.
     last_click: Option<(Instant, CellPos, u8)>,
+    /// Where the current left button press landed, so an image opens only on
+    /// a matching press/release and not on a stray release event.
+    image_click_press: Option<(u16, u16)>,
     /// A transient status-row confirmation such as `Copied 42 chars`.
     flash: Option<(String, Instant)>,
     /// The last lifecycle state noted per background child.
@@ -363,6 +395,7 @@ impl App {
         let (shell_tx, shell_rx) = mpsc::unbounded_channel();
         let (model_tx, model_rx) = mpsc::unbounded_channel();
         let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
+        let (clipboard_image_tx, clipboard_image_rx) = mpsc::unbounded_channel();
         let scheme_generation = worker.scheme().host.generation();
         let command_popup = CommandPopup::new(
             theme,
@@ -402,6 +435,9 @@ impl App {
             table_style: TableStyle::default(),
             activities: RefCell::new(HashMap::new()),
             markdown_masks: RefCell::new(HashMap::new()),
+            markdown_images: RefCell::new(HashMap::new()),
+            images: RefCell::new(ImageGallery::new()),
+            image_viewer: None,
             activity_areas: RefCell::new(HashMap::new()),
             shell_blocks: RefCell::new(HashMap::new()),
             history_blocks: RefCell::new(HashMap::new()),
@@ -446,10 +482,13 @@ impl App {
             clipboard: Arc::new(clipboard::SystemClipboard::default()),
             clipboard_tx,
             clipboard_rx,
+            clipboard_image_tx,
+            clipboard_image_rx,
             clipboard_pending: Arc::new((Mutex::new(0), Condvar::new())),
             transcript_snapshot: RefCell::new(TranscriptSnapshot::default()),
             selection: SelectionState::default(),
             last_click: None,
+            image_click_press: None,
             flash: None,
             subagent_notes: SubagentNotes::default(),
             subagent_panel: SubagentPanel::default(),
@@ -682,6 +721,10 @@ impl App {
                     self.apply_yank(pasted);
                     changed = true;
                 }
+                Some(image) = self.clipboard_image_rx.recv() => {
+                    self.apply_pasted_image(image);
+                    changed = true;
+                }
                 Some(()) = self.scheme_done_rx.recv() => {
                     // A Scheme key handler may have queued composer edits. Apply
                     // them through the same controller a physical key uses.
@@ -741,6 +784,9 @@ impl App {
             // An event handler may also queue edits; drain them on every
             // wake so a plugin can change the composer without a key press.
             if self.apply_composer_actions() {
+                changed = true;
+            }
+            if self.flush_scheme_image_previews() {
                 changed = true;
             }
             if self.clear_screen {
@@ -932,6 +978,7 @@ impl App {
             scroll: std::mem::replace(&mut self.scroll, ScrollBox::new()),
             activities: std::mem::take(&mut *self.activities.borrow_mut()),
             markdown_masks: std::mem::take(&mut *self.markdown_masks.borrow_mut()),
+            markdown_images: std::mem::take(&mut *self.markdown_images.borrow_mut()),
             shell_blocks: std::mem::take(&mut *self.shell_blocks.borrow_mut()),
             assistant_index: self.assistant_index,
             assistant_text: std::mem::take(&mut self.assistant_text),
@@ -957,7 +1004,9 @@ impl App {
         self.scroll = saved.scroll;
         *self.activities.borrow_mut() = saved.activities;
         *self.markdown_masks.borrow_mut() = saved.markdown_masks;
+        *self.markdown_images.borrow_mut() = saved.markdown_images;
         *self.shell_blocks.borrow_mut() = saved.shell_blocks;
+        self.image_viewer = None;
         self.activity_areas.borrow_mut().clear();
         self.transcript_snapshot = RefCell::new(TranscriptSnapshot::default());
         self.selection = SelectionState::default();
@@ -992,6 +1041,8 @@ impl App {
         self.messages = MessageList::new(self.theme);
         self.activities.borrow_mut().clear();
         self.markdown_masks.borrow_mut().clear();
+        self.markdown_images.borrow_mut().clear();
+        self.image_viewer = None;
         self.shell_blocks.borrow_mut().clear();
         self.activity_areas.borrow_mut().clear();
         self.transcript_snapshot = RefCell::new(TranscriptSnapshot::default());
@@ -1247,6 +1298,8 @@ impl App {
         // laid out here never runs under the scrollbar and wraps at the edge.
         let content_width = screen.width.saturating_sub(margin * 2).saturating_sub(1);
         self.ensure_assistant_layout(content_width);
+        let viewer = self.prepare_image_viewer(screen);
+        self.flush_image_transmissions()?;
         terminal.draw(|frame| {
             let screen_area = frame.area();
             // OpenCode's airy edge: a few columns of terminal background on
@@ -1417,6 +1470,7 @@ impl App {
                     &self.shell_blocks,
                     &self.history_blocks,
                     &self.markdown_masks,
+                    &self.markdown_images,
                     &self.activity_areas,
                     &self.transcript_snapshot,
                     self.theme,
@@ -1478,9 +1532,14 @@ impl App {
                 } else if self.command_popup.is_visible() {
                     self.command_popup.render(anchor, area, frame.buffer_mut());
                 }
-                if let Some(position) = self.input.cursor_position(input_area) {
+                if viewer.is_none()
+                    && let Some(position) = self.input.cursor_position(input_area)
+                {
                     frame.set_cursor_position(position);
                 }
+            }
+            if let Some(viewer) = &viewer {
+                self.render_image_viewer(screen_area, frame.buffer_mut(), viewer);
             }
         })?;
         if let Some(title) = self.pending_title.take() {
@@ -1846,14 +1905,22 @@ impl App {
     /// Wheel events are folded into the accumulator rather than applied here:
     /// one notch still moves `MOUSE_SCROLL_LINES`, but a burst moves once.
     fn on_mouse(&mut self, mouse: MouseEvent) -> TerminalEffect {
+        if self.image_viewer.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+                self.image_viewer = None;
+            }
+            return TerminalEffect::Immediate;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.selection.cancel();
+                self.image_click_press = None;
                 self.scroll_accumulator.wheel(WheelDirection::Up);
                 TerminalEffect::CoalescedScroll
             }
             MouseEventKind::ScrollDown => {
                 self.selection.cancel();
+                self.image_click_press = None;
                 self.scroll_accumulator.wheel(WheelDirection::Down);
                 TerminalEffect::CoalescedScroll
             }
@@ -1880,8 +1947,10 @@ impl App {
         let snapshot = self.transcript_snapshot.borrow();
         let Some(pos) = snapshot.position(mouse.column, mouse.row) else {
             self.selection.cancel();
+            self.image_click_press = None;
             return;
         };
+        self.image_click_press = Some((mouse.column, mouse.row));
         let count = next_click(&mut self.last_click, pos);
         if mouse.modifiers.contains(KeyModifiers::SHIFT)
             && let Some(selection) = self.selection.selection()
@@ -1914,11 +1983,15 @@ impl App {
     /// A real drag copies its selection as soon as the button is released. A
     /// click without movement keeps the existing activity-header toggle.
     fn on_mouse_release(&mut self, mouse: MouseEvent) {
+        let press = self.image_click_press.take();
         if let Some(selection) = self.selection.release() {
             let text = self.transcript_snapshot.borrow().selection_text(selection);
             if !text.is_empty() {
                 self.copy_to_clipboard(&text);
             }
+            return;
+        }
+        if press == Some((mouse.column, mouse.row)) && self.open_image_at(mouse.column, mouse.row) {
             return;
         }
         self.toggle_activity_at(mouse.column, mouse.row);
@@ -1989,6 +2062,14 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        // The enlarged image viewer is a modal: Esc, Enter or q closes it and
+        // other keys are swallowed so the composer cannot change behind it.
+        if self.image_viewer.is_some() {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                self.image_viewer = None;
+            }
+            return;
+        }
         // The quit confirmation owns the keyboard: ^C confirms, anything else
         // dismisses and is consumed without reaching the composer.
         if self.quit_modal {
@@ -2124,6 +2205,13 @@ impl App {
                 // `Input::Yank` from running as well.
                 KeyCode::Char('y') => {
                     self.request_paste();
+                    return;
+                }
+                // ^V pastes an image from the OS clipboard, saves it under the
+                // state images directory and appends an inline preview. Text
+                // paste remains ^Y.
+                KeyCode::Char('v') => {
+                    self.request_image_paste();
                     return;
                 }
                 // ^U, ^K and the word-kill spellings stay with the controller
@@ -3133,6 +3221,7 @@ impl App {
                  /model with no query opens the picker; /model haiku applies the best match; /model haiku high sets both\n\
                  /agent with no name opens the agent picker; /agent Plan selects an agent label\n\
                  /parent returns to the previous session (Alt+Left does the same)\n\
+                 /image PATH previews a local image inline in Ghostty\n\
                  ,expr evaluates Scheme in the worker; ,@expr targets the worker explicitly\n\
                  ! at an empty composer enters shell mode; Enter runs the command in the focused project root\n\
                  Down at the visual end of the composer opens the subagent overview",
@@ -3141,6 +3230,8 @@ impl App {
                 self.messages = MessageList::new(self.theme);
                 self.activities.borrow_mut().clear();
                 self.markdown_masks.borrow_mut().clear();
+                self.markdown_images.borrow_mut().clear();
+                self.image_viewer = None;
                 self.activity_areas.borrow_mut().clear();
                 self.shell_blocks.borrow_mut().clear();
                 self.history_blocks.borrow_mut().clear();
@@ -3233,6 +3324,7 @@ impl App {
                 ));
             }
             "parent" => self.return_to_parent(),
+            "image" => self.push_image_preview(rest),
             "recap" => {
                 let facts = intron_core::recap::RecapFacts::from_path(
                     &self
@@ -3691,16 +3783,38 @@ impl App {
         let Some(index) = self.assistant_index else {
             return;
         };
-        let output = markdown_text(
-            &display_text(text),
-            self.palette,
-            self.assistant_width.max(1),
-            self.table_style,
-        );
+        let width = self.assistant_width.max(1);
+        self.layout_markdown_block(index, text, width);
+    }
+
+    /// Lay out one Markdown message into its block, resolving image previews
+    /// against the focused project root. Shared by streaming prose, replayed
+    /// replies and `/image`.
+    fn layout_markdown_block(&mut self, index: usize, text: &str, width: u16) {
+        let base_dir = self.worker.focus_root();
+        let width = width.max(1);
+        let output = {
+            let mut images = self.images.borrow_mut();
+            if images.is_enabled() {
+                markdown_text_with_images(
+                    &display_text(text),
+                    self.palette,
+                    width,
+                    self.table_style,
+                    &mut images,
+                    &base_dir,
+                )
+            } else {
+                markdown_text(&display_text(text), self.palette, width, self.table_style)
+            }
+        };
         if let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(index) {
             *content = output.text;
         }
         self.markdown_masks.borrow_mut().insert(index, output.mask);
+        self.markdown_images
+            .borrow_mut()
+            .insert(index, output.images);
     }
 
     /// Re-lay out the assistant block when the content width changes. The
@@ -3718,12 +3832,256 @@ impl App {
         // Replayed replies use the same Markdown renderer as a live one. They
         // were pushed before the first draw, when the content width was still
         // unknown; lay them out now and again on a resize.
-        for (index, text) in &self.replayed_assistants {
-            let output = markdown_text(&display_text(text), self.palette, width, self.table_style);
-            if let Some(ContentBlock::Message { content, .. }) = self.messages.block_mut(*index) {
-                *content = output.text;
+        let replayed = self.replayed_assistants.clone();
+        for (index, text) in replayed {
+            self.layout_markdown_block(index, &text, width);
+        }
+    }
+
+    /// Write queued Kitty graphics escape sequences before the frame paints
+    /// the placeholder cells that reference them.
+    fn flush_image_transmissions(&self) -> io::Result<()> {
+        let pending = self.images.borrow_mut().take_pending();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut out = io::stdout().lock();
+        for sequence in pending {
+            out.write_all(&sequence)?;
+        }
+        out.flush()
+    }
+
+    /// `/image PATH` appends a preview block to the UI transcript. It is not
+    /// sent to the model and not persisted in the session file, like a shell
+    /// line or a Scheme note.
+    fn push_image_preview(&mut self, argument: &str) {
+        let argument = argument
+            .trim()
+            .trim_matches(|ch| ch == '"' || ch == '\'')
+            .trim();
+        if argument.is_empty() {
+            self.note("/image PATH, e.g. /image docs/screenshot-chat.png");
+            return;
+        }
+        let base_dir = self.worker.focus_root();
+        let Some(path) = image_preview::resolve_image_target(argument, &base_dir) else {
+            self.note(format!("not a local image path: {argument}"));
+            return;
+        };
+        let alt = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(argument);
+        self.push_image_preview_at(&path, alt);
+    }
+
+    fn push_image_preview_at(&mut self, path: &Path, alt: &str) {
+        if !self.images.borrow().is_enabled() {
+            self.note(format!(
+                "image preview needs Ghostty or another Kitty graphics terminal; cannot show {}",
+                path.display()
+            ));
+            return;
+        }
+        let alt = alt.replace(['[', ']'], " ");
+        let target = path.display().to_string().replace('>', "%3E");
+        let markdown = format!("![{alt}](<{target}>)");
+        self.enter_chat();
+        self.messages
+            .push(UiMessage::plain(Role::Assistant, String::new()));
+        let index = self.messages.len().saturating_sub(1);
+        self.replayed_assistants.push((index, markdown.clone()));
+        let width = self.assistant_width.max(1);
+        self.layout_markdown_block(index, &markdown, width);
+        self.follow_if_following();
+    }
+
+    /// Drain `(image/preview! ...)` calls queued by Scheme. Called on every
+    /// event-loop wake, like composer actions.
+    fn flush_scheme_image_previews(&mut self) -> bool {
+        let paths = self.worker.scheme().host.take_image_previews();
+        if paths.is_empty() {
+            return false;
+        }
+        for path in paths {
+            self.push_image_preview(&path);
+        }
+        true
+    }
+
+    /// Save a clipboard image under the state images directory and show it.
+    fn apply_pasted_image(&mut self, image: Option<ClipboardImage>) {
+        let Some(image) = image else {
+            self.note("clipboard has no image (copy an image, then press ^V)");
+            return;
+        };
+        if !self.images.borrow().is_enabled() {
+            self.note(
+                "image preview needs Ghostty or another Kitty graphics terminal; cannot show pasted image",
+            );
+            return;
+        }
+        let dir = intron_core::config::images_dir();
+        match save_rgba_png(
+            &dir,
+            u32::try_from(image.width).unwrap_or(0),
+            u32::try_from(image.height).unwrap_or(0),
+            &image.rgba,
+        ) {
+            Ok(path) => self.push_image_preview_at(&path, "pasted image"),
+            Err(reason) => self.note(format!("could not save pasted image: {reason}")),
+        }
+    }
+
+    fn request_image_paste(&self) {
+        let backend = Arc::clone(&self.clipboard);
+        let tx = self.clipboard_image_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let image = backend.paste_image();
+            let _ = tx.send(image);
+        });
+    }
+
+    fn open_image_at(&mut self, column: u16, row: u16) -> bool {
+        let image = self
+            .transcript_snapshot
+            .borrow()
+            .image_at(column, row)
+            .cloned();
+        let Some(image) = image else {
+            return false;
+        };
+        self.image_viewer = Some(ImageViewer {
+            path: image.path,
+            alt: image.alt,
+        });
+        true
+    }
+
+    fn prepare_image_viewer(&mut self, screen: Size) -> Option<PreparedViewer> {
+        let viewer = self.image_viewer.as_ref()?.clone();
+        if !self.images.borrow().is_enabled() {
+            return Some(PreparedViewer {
+                alt: viewer.alt,
+                render: Err(
+                    "image preview needs Ghostty or another Kitty graphics terminal".to_string(),
+                ),
+            });
+        }
+        let max_cols = screen.width.saturating_sub(4).clamp(1, MAX_IMAGE_COLS);
+        let max_rows = screen.height.saturating_sub(5).clamp(1, MAX_PREVIEW_ROWS);
+        let target = viewer.path.to_string_lossy();
+        let outcome =
+            self.images
+                .borrow_mut()
+                .render_target(&target, Path::new("."), max_cols, max_rows);
+        let render = match outcome {
+            ImageOutcome::Rendered(render) => Ok(render),
+            ImageOutcome::Failed(reason) => Err(reason),
+            ImageOutcome::Unsupported | ImageOutcome::Ignored => {
+                Err(format!("cannot preview {}", viewer.path.display()))
             }
-            self.markdown_masks.borrow_mut().insert(*index, output.mask);
+        };
+        Some(PreparedViewer {
+            alt: viewer.alt,
+            render,
+        })
+    }
+
+    fn render_image_viewer(&self, screen: Rect, buf: &mut Buffer, viewer: &PreparedViewer) {
+        if screen.width == 0 || screen.height == 0 {
+            return;
+        }
+        let hint = if viewer.alt.is_empty() {
+            "Click or Esc to close".to_string()
+        } else {
+            format!("{} · click or Esc to close", viewer.alt)
+        };
+        let hint_width = u16::try_from(hint.chars().count()).unwrap_or(u16::MAX);
+        let (panel_width, panel_height) = match &viewer.render {
+            Ok(render) => (
+                render
+                    .cols
+                    .saturating_add(2)
+                    .max(hint_width.saturating_add(2))
+                    .min(screen.width)
+                    .max(1),
+                render.rows.saturating_add(3).min(screen.height).max(1),
+            ),
+            Err(_) => (
+                screen
+                    .width
+                    .saturating_sub(4)
+                    .clamp(4, 60)
+                    .min(screen.width),
+                screen
+                    .height
+                    .saturating_sub(4)
+                    .clamp(3, 6)
+                    .min(screen.height),
+            ),
+        };
+        let panel = Rect {
+            x: screen.x + screen.width.saturating_sub(panel_width) / 2,
+            y: screen.y + screen.height.saturating_sub(panel_height) / 2,
+            width: panel_width,
+            height: panel_height,
+        };
+        Clear.render(panel, buf);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(self.theme.border))
+            .style(Style::default().bg(self.theme.element_bg));
+        let inner = block.inner(panel);
+        block.render(panel, buf);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        match &viewer.render {
+            Ok(render) => {
+                let image_height = inner.height.saturating_sub(1);
+                let image_width = inner.width.min(render.cols);
+                let image_x = inner.x + inner.width.saturating_sub(image_width) / 2;
+                if image_height > 0 {
+                    Paragraph::new(Text::from(render.placeholder_lines())).render(
+                        Rect {
+                            x: image_x,
+                            y: inner.y,
+                            width: image_width,
+                            height: image_height.min(render.rows),
+                        },
+                        buf,
+                    );
+                }
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_width(&hint, inner.width as usize),
+                    Style::default()
+                        .fg(self.theme.text_muted)
+                        .bg(self.theme.element_bg),
+                )))
+                .alignment(Alignment::Center)
+                .render(
+                    Rect {
+                        x: inner.x,
+                        y: inner.y + inner.height.saturating_sub(1),
+                        width: inner.width,
+                        height: 1,
+                    },
+                    buf,
+                );
+            }
+            Err(reason) => {
+                Paragraph::new(Line::from(Span::styled(
+                    format!("Cannot preview image: {reason}"),
+                    Style::default()
+                        .fg(self.theme.error)
+                        .bg(self.theme.element_bg),
+                )))
+                .style(Style::default().bg(self.theme.element_bg))
+                .wrap(Wrap { trim: false })
+                .render(inner, buf);
+            }
         }
     }
 }
@@ -3746,6 +4104,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("skills", "List available skills"),
         CommandSpec::new("session", "Show the current session"),
         CommandSpec::new("parent", "Return to the parent session"),
+        CommandSpec::new("image", "Preview a local image inline: /image PATH"),
         CommandSpec::new("recap", "Summarise the session so far"),
     ]
 }
@@ -4617,7 +4976,7 @@ mod tests {
         let names: Vec<&str> = merged.iter().map(|command| command.name.as_str()).collect();
         for expected in [
             "help", "quit", "clear", "model", "effort", "agent", "provider", "abort", "tools",
-            "skills", "session", "recap", "deploy",
+            "skills", "session", "image", "recap", "deploy",
         ] {
             assert!(
                 names.contains(&expected),
@@ -5651,6 +6010,117 @@ mod tests {
         app.submit("/parent".to_string());
         assert_eq!(app.session_id, root_id);
         assert_eq!(app.input.content(), "parent draft");
+
+        // Inline image previews: `/image PATH`, clipboard paste and clicking a
+        // preview to open the enlarged viewer.
+        {
+            let mut app = App::new(worker.clone());
+            *app.images.borrow_mut() =
+                ImageGallery::with_protocol(crate::image_preview::ImageProtocol::Kitty, (10, 20));
+            app.assistant_width = 60;
+
+            let path = directory.path().join("toy.png");
+            image::RgbaImage::from_pixel(30, 20, image::Rgba([250, 178, 131, 255]))
+                .save_with_format(&path, image::ImageFormat::Png)
+                .expect("write test PNG");
+            let image_index = app.messages.blocks().len();
+            app.command(&format!("image {}", path.display()));
+            assert_eq!(app.scene, Scene::Chat);
+            assert_eq!(app.messages.blocks().len(), image_index + 1);
+            let blocks = app.messages.blocks();
+            let ContentBlock::Message { content, .. } = &blocks[image_index] else {
+                panic!("expected a message preview block");
+            };
+            assert!(
+                content
+                    .lines
+                    .iter()
+                    .flat_map(|line| line.spans.iter())
+                    .any(|span| span.content.starts_with(crate::image_preview::PLACEHOLDER)),
+                "the block holds Kitty placeholder cells"
+            );
+            assert_eq!(
+                app.markdown_images.borrow().get(&image_index).map(Vec::len),
+                Some(1)
+            );
+            let pending = app.images.borrow_mut().take_pending();
+            assert_eq!(pending.len(), 1);
+            let sequence = String::from_utf8(pending[0].clone()).expect("ascii APC");
+            assert!(sequence.contains("a=T,f=100,t=d,q=2,U=1"));
+
+            // The clipboard path saves a unique PNG under the state images dir
+            // and lays out another preview block.
+            let image = ClipboardImage {
+                width: 2,
+                height: 2,
+                rgba: [12u8, 34, 56, 255].repeat(4),
+            };
+            app.apply_pasted_image(Some(image));
+            assert_eq!(app.messages.blocks().len(), image_index + 2);
+            let pasted_index = image_index + 1;
+            let pasted = app
+                .markdown_images
+                .borrow()
+                .get(&pasted_index)
+                .and_then(|images| images.first())
+                .map(|image| image.path.clone())
+                .expect("pasted image preview");
+            assert!(pasted.exists());
+            assert!(!app.images.borrow_mut().take_pending().is_empty());
+            assert_eq!(
+                app.markdown_images
+                    .borrow()
+                    .get(&pasted_index)
+                    .map(|images| images[0].alt.as_str()),
+                Some("pasted image")
+            );
+
+            // The Scheme bridge queues a path on the host; the UI drains it
+            // into the same preview block on the next wake.
+            app.worker.scheme().host.push_image_preview("toy.png");
+            assert!(app.flush_scheme_image_previews());
+            assert_eq!(app.messages.blocks().len(), image_index + 3);
+            assert_eq!(
+                app.markdown_images
+                    .borrow()
+                    .get(&(image_index + 2))
+                    .and_then(|images| images.first())
+                    .map(|image| image.path.clone()),
+                Some(path.clone())
+            );
+
+            // Clicking opens an enlarged viewer that renders placeholder cells
+            // and a close hint on the modal panel.
+            app.image_viewer = Some(ImageViewer {
+                path: path.clone(),
+                alt: "toy".to_string(),
+            });
+            let prepared = app
+                .prepare_image_viewer(Size::new(80, 24))
+                .expect("viewer prepared");
+            assert!(prepared.render.is_ok(), "viewer loads the image");
+            let area = Rect::new(0, 0, 80, 24);
+            let mut buf = Buffer::empty(area);
+            app.render_image_viewer(area, &mut buf, &prepared);
+            let mut screen = String::new();
+            for y in 0..24 {
+                for x in 0..80 {
+                    if let Some(cell) = buf.cell((x, y)) {
+                        screen.push_str(cell.symbol());
+                    }
+                }
+                screen.push('\n');
+            }
+            assert!(
+                screen.contains(crate::image_preview::PLACEHOLDER),
+                "viewer draws placeholder cells"
+            );
+            assert!(
+                screen.contains("toy · click or Esc to close"),
+                "viewer shows alt text and close hint: {screen}"
+            );
+            app.image_viewer = None;
+        }
 
         // The model argument popup shares the same worker: its scheme host is
         // process-wide, and a second worker in this test binary would fail.

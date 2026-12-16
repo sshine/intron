@@ -80,6 +80,10 @@ fetches; see the [Tavily privacy policy](https://tavily.com/privacy).
   only for the user message and the composer, streaming text, status rows,
   multi-line input, mouse-wheel scrolling, and per-turn `+ 12 commands, 8 thoughts, 4 reads` activity summaries that expand on click. `/` commands,
   `,` Scheme and `!` shell mode.
+- Inline image previews in Ghostty and other Kitty-graphics terminals:
+  standalone Markdown images, `/image PATH`, `(image/preview! path)`, and `^V`
+  on a copied bitmap. Click a preview to open the enlarged viewer; terminals
+  without the protocol keep the Markdown source and report what `/image` needs.
 - scheme-rs extension kernel with tools, seven hooks, commands, keys, status,
   panes, prompt sections, and Init/Plugin/Agent/Turn registration scopes.
 - Scheme plugins with events, footer/composer slots, composer edits, a custom
@@ -133,8 +137,10 @@ by creation. `demo` above would be `intr_0mxb69f6q0fn7th1t`.
 | `PgUp`/`PgDn` | scroll the transcript; PgUp pauses follow, PgDn at the bottom resumes it |
 | mouse wheel | scroll the transcript; PgUp semantics, so scrolling up pauses follow |
 | click `+ …` | expand or collapse one turn's commands, thoughts and reads; click an item for its details |
+| click an image preview | open the enlarged viewer; click, `Esc` or `Enter` closes it |
 | `^U` | kill the buffer to the kill ring and system clipboard |
 | `^Y` | yank from the system clipboard, falling back to the ring |
+| `^V` | save a copied image from the system clipboard under the state images directory and preview it inline |
 | `^K` | kill to end |
 | `^W`, `Ctrl+Backspace`, `Alt+Backspace`, `^H` | delete word backward |
 | `^C` | abort a running turn; idle, show the quit confirmation |
@@ -153,6 +159,29 @@ Shift+click extends the selection. Wheel and page keys cancel it.
 The composer's border says where the line will go: blue for `/` commands, a
 lighter blue for `,` Scheme, purple in shell mode, and the prompt colour
 otherwise. Slash commands, Scheme and shell commands never reach the model.
+
+### Image previews
+
+Ghostty implements the Kitty graphics protocol with Unicode placeholders, so
+intron renders previews directly in the transcript using ordinary text cells.
+A standalone Markdown image in an assistant reply (`![alt](docs/shot.png)`)
+previews a local PNG, JPEG, GIF or WebP relative to the focused project root.
+`/image PATH` and the Scheme bridge `(image/preview! "PATH")` append the same
+preview block; a comma line can show an image on disk without sending anything
+to the model. `^V` reads a copied bitmap from the system clipboard, saves it
+under the intron state `images/` directory and previews it as `pasted image`.
+Click any preview to open the enlarged viewer in a centred modal; click again
+or press `Esc`/`Enter` to close it.
+
+Previews are transmitted once as a preview-sized PNG with a virtual placement
+(`U=1`) and drawn as `U+10EEEE` placeholder cells whose foreground colour is
+the image id and whose combining diacritics give the cell's row and column.
+Scrolling and clipping therefore move the image with the text. Terminals
+without the protocol (or with `INTRON_IMAGE_PROTOCOL=none`) keep Markdown
+image source as prose, and `/image` explains what it needs. Detection accepts
+Ghostty (`TERM_PROGRAM=ghostty`, `GHOSTTY_RESOURCES_DIR`), Kitty and WezTerm;
+`INTRON_IMAGE_PROTOCOL=kitty|none` overrides it. A missing or undecodable local
+file becomes a visible `[image unavailable: …]` line.
 
 Press `!` at an empty composer to enter shell mode. The `!` is invisible: the
 border changes and the buffer is the command, so type `pwd` and press Enter. An
@@ -207,6 +236,7 @@ over the status row, not a left-hand status item.
 
 (register-command! "clear" "clear the transcript" (lambda (args) #f))
 (register-key! "C-x" (lambda () #f))
+(image/preview! "docs/screenshot-chat.png")
 (register-status-item! "below" "mode" "right" 50 (lambda () (host/mode)))
 (register-pane! "todo" (lambda () '("todo: 0/0")))
 (register-prompt-section! "project" 80 "project facts here")

@@ -178,6 +178,42 @@ editing a dispatcher.
   tool unit tests cover a missing host and the pre-spawn depth check; the UI
   unit test proves one note per state transition.
 
+## Image previews
+
+- `intron-ui/src/image_preview.rs` owns the Kitty graphics protocol. Ghostty,
+  Kitty and WezTerm are detected from `TERM_PROGRAM`, `TERM` and Ghostty/Kitty
+  env vars; `INTRON_IMAGE_PROTOCOL=kitty|none` overrides detection. Other
+  terminals get no escape sequences: Markdown image lines stay literal and
+  `/image` explains what it needs.
+- Previews use Unicode placeholders (`U+10EEEE` with
+  foreground colour = 24-bit image id and row/column combining diacritics from
+  Kitty's `rowcolumn-diacritics.txt`). Pixel data is sent once with
+  `a=T,f=100,t=d,q=2,U=1,i=<id>,c=<cols>,r=<rows>`, chunked at 4096 base64
+  bytes, as a preview-sized PNG. Never use direct cursor placements: scrolling
+  and clipping must remain text operations.
+- The app flushes queued transmissions before `terminal.draw`, so the virtual
+  placement exists before placeholder cells paint. `ImageGallery` caches by
+  canonical path + mtime + len + grid size (max 32) and deletes evicted ids with
+  `a=d,d=I,q=2`. Do not decode on the draw path outside this cache.
+- Standalone `![alt](path)` lines in assistant Markdown render inline through
+  `markdown_text_with_images`; relative paths resolve against the focused
+  project root, `file://` and `%20` work, remote/data URLs stay prose. Failed
+  local files produce `[image unavailable: alt — reason]`. Inline images get an
+  alt caption row; placeholder rows are excluded from selection and recorded as
+  click areas in the transcript snapshot.
+- `/image PATH`, `(image/preview! path)` (queued on `HostState` and drained by
+  the UI) and `^V` (reads an OS clipboard bitmap through arboard's image-data
+  feature, saves a unique PNG under `state_dir()/images`, alt `pasted image`)
+  append the same preview block. They are presentation only, never session
+  content.
+- Clicking an inline preview opens a centred modal viewer (`ImageViewer`)
+  rendered with the same placeholder protocol at larger bounds; click, `Esc`,
+  `Enter` or `q` closes it. A click requires a matching press at the same cell.
+- tmux and VHS do not pass Kitty graphics through, so their captures show the
+  placeholder/text path only. Verify rendering in a real Ghostty window or
+  against the protocol bytes in `image_preview` tests; do not claim tmux shows
+  the image.
+
 ## Persisted history notes
 
 - A `history` session entry (`History { title, text, source }`) is append-only

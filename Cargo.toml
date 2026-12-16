@@ -98,10 +98,20 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 base64 = "0.22"
-# No image-data: the composer only moves text, and the Wayland data-control
-# feature covers Wayland while arboard's X11 path stays pure Rust.
+# Image previews decode PNG/JPEG/GIF/WebP and re-encode a preview-sized PNG
+# for the Kitty graphics protocol. SVG and office formats are deliberately not
+# pulled in; a preview box is a raster image.
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+  "gif",
+  "webp",
+] }
+# Image-data lets ^V read a copied bitmap for inline previews. The Wayland
+# data-control feature covers Wayland while arboard's X11 path stays pure Rust.
 arboard = { version = "3", default-features = false, features = [
   "wayland-data-control",
+  "image-data",
 ] }
 
 # Dev dependencies

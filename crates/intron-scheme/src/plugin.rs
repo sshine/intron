@@ -855,6 +855,26 @@ pub fn host_notify(text: Value) -> Result<Value, Exception> {
 /// ```scheme
 /// (history/append! "Brief" "The parser and its tests changed")
 /// ```
+/// Show a local image inline in the transcript. The UI resolves a relative
+/// path against the focused project root and renders it with the Kitty
+/// graphics protocol in Ghostty; elsewhere it reports that previews need a
+/// Kitty-graphics terminal. This is a presentation call and never persists
+/// session content, so it is available from `,` evals and plugins alike.
+///
+/// ```scheme
+/// (image/preview! "docs/screenshot-chat.png")
+/// ```
+#[bridge(name = "image/preview!", lib = "(intron host)")]
+pub fn image_preview(path: Value) -> Result<Value, Exception> {
+    let host = require_host()?;
+    let path = value_to_string(&path)?.trim().to_string();
+    if path.is_empty() {
+        return Err(Exception::error("image/preview!: path is empty"));
+    }
+    host.push_image_preview(path);
+    Ok(Value::null())
+}
+
 #[bridge(name = "history/append!", lib = "(intron host)")]
 pub fn history_append(title: Value, text: Value) -> Result<Value, Exception> {
     let host = require_host()?;

@@ -12,6 +12,14 @@ use std::io::Write;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
+/// Raw RGBA pixels copied from the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
 /// The OS clipboard operations, behind a trait so the fallback order can be
 /// tested without a display.
 pub trait ClipboardBackend: Send + Sync {
@@ -20,6 +28,12 @@ pub trait ClipboardBackend: Send + Sync {
 
     /// Read the OS clipboard. `None` when it is unavailable or empty.
     fn paste(&self) -> Option<String>;
+
+    /// Read an image from the OS clipboard. The default keeps text-only test
+    /// backends and headless targets compiling without an image path.
+    fn paste_image(&self) -> Option<ClipboardImage> {
+        None
+    }
 }
 
 /// arboard-backed clipboard. One handle lives for the lifetime of the TUI:
@@ -56,6 +70,21 @@ impl ClipboardBackend for SystemClipboard {
         self.with_clipboard(|clipboard| clipboard.get_text().ok())
             .flatten()
             .filter(|text| !text.is_empty())
+    }
+
+    fn paste_image(&self) -> Option<ClipboardImage> {
+        let image = self
+            .with_clipboard(|clipboard| clipboard.get_image().ok())
+            .flatten()?;
+        let expected = image.width.checked_mul(image.height)?.checked_mul(4)?;
+        if image.width == 0 || image.height == 0 || image.bytes.len() != expected {
+            return None;
+        }
+        Some(ClipboardImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.bytes.into_owned(),
+        })
     }
 }
 

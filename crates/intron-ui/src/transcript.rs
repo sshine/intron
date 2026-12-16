@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use intron_core::session::History;
 use promptui_core::widgets::message_list::{ContentBlock, MessageList, Role};
@@ -24,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 use promptui_core::theme::Theme;
 
 use crate::code_panel::{self, TEXT_INSET};
+use crate::markdown::MarkdownImagePlacement;
 
 /// One blank row between blocks, matching the airy OpenCode transcript.
 const BLOCK_GAP: u16 = 1;
@@ -171,6 +173,17 @@ pub struct TranscriptSnapshot {
     /// Rows that belong to a fenced-code panel. Selection uses this to skip the
     /// rail, the language label and the panel padding, which are chrome.
     code_rows: HashMap<usize, CodeRow>,
+    /// Visible preview boxes, in screen cells. A click opens the enlarged
+    /// viewer for the local image underneath.
+    images: Vec<ImageArea>,
+}
+
+/// A clickable inline image preview currently on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageArea {
+    pub rect: Rect,
+    pub path: PathBuf,
+    pub alt: String,
 }
 
 /// A row inside a fenced-code panel. `panel` groups the label row with the code
@@ -232,7 +245,18 @@ impl TranscriptSnapshot {
             mask: SelectionMask::default(),
             blocks: Vec::new(),
             code_rows: HashMap::new(),
+            images: Vec::new(),
         }
+    }
+
+    /// The image preview under a screen cell, if any.
+    pub fn image_at(&self, column: u16, row: u16) -> Option<&ImageArea> {
+        self.images.iter().find(|image| {
+            column >= image.rect.x
+                && column < image.rect.right()
+                && row >= image.rect.y
+                && row < image.rect.bottom()
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -626,6 +650,9 @@ pub struct Transcript<'a> {
     /// Markdown chrome (table rules/separators, code rails and labels), keyed
     /// by the assistant block it was laid out for.
     markdown_masks: &'a RefCell<HashMap<usize, SelectionMask>>,
+    /// Inline image preview positions within each Markdown block, keyed by the
+    /// assistant block. Used to map clicks to the local file.
+    markdown_images: &'a RefCell<HashMap<usize, Vec<MarkdownImagePlacement>>>,
     /// Where each activity block was drawn last; the app uses it for clicks.
     activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
     /// The frame buffer is sampled here after painting, for mouse selection.
@@ -648,6 +675,7 @@ impl<'a> Transcript<'a> {
         shell_blocks: &'a RefCell<HashMap<usize, crate::shell_block::ShellBlock>>,
         history_blocks: &'a RefCell<HashMap<usize, History>>,
         markdown_masks: &'a RefCell<HashMap<usize, SelectionMask>>,
+        markdown_images: &'a RefCell<HashMap<usize, Vec<MarkdownImagePlacement>>>,
         activity_areas: &'a RefCell<HashMap<usize, crate::activity::ActivityArea>>,
         snapshot: &'a RefCell<TranscriptSnapshot>,
         theme: Theme,
@@ -659,6 +687,7 @@ impl<'a> Transcript<'a> {
             shell_blocks,
             history_blocks,
             markdown_masks,
+            markdown_images,
             activity_areas,
             snapshot,
             theme,
@@ -769,6 +798,7 @@ impl Scrollable for Transcript<'_> {
         let mut y = 0u16;
         let mut blocks = Vec::new();
         let mut code_rows: HashMap<usize, CodeRow> = HashMap::new();
+        let mut image_areas = Vec::new();
         let mut mask = SelectionMask::default();
         let mut panel_seq = 0usize;
         for (index, block) in self.messages.blocks().iter().enumerate() {
@@ -852,6 +882,14 @@ impl Scrollable for Transcript<'_> {
                             code_rows.insert(usize::from(row - area.y), kind);
                         }
                     }
+                    if *role == Role::Assistant {
+                        let markdown_images = self.markdown_images.borrow();
+                        if let Some(placements) = markdown_images.get(&index) {
+                            image_areas.extend(image_areas_for_message(
+                                content, placements, area.width, block_top, top, bottom, area,
+                            ));
+                        }
+                    }
                 }
                 ContentBlock::ToolCall { name, content } => {
                     render_tool(buf, rect, name, content, skip, self.theme)
@@ -876,8 +914,66 @@ impl Scrollable for Transcript<'_> {
         snapshot.mask = mask;
         snapshot.blocks = blocks;
         snapshot.code_rows = code_rows;
+        snapshot.images = image_areas;
         *self.snapshot.borrow_mut() = snapshot;
     }
+}
+
+/// Map each inline image's Markdown line onto its visible screen rectangle.
+/// Every other line contributes its wrapped height, so the hit box lands on the
+/// placeholder cells even when prose above wraps.
+fn image_areas_for_message(
+    content: &Text,
+    placements: &[MarkdownImagePlacement],
+    width: u16,
+    block_top: u16,
+    top: u16,
+    bottom: u16,
+    area: Rect,
+) -> Vec<ImageArea> {
+    if placements.is_empty() {
+        return Vec::new();
+    }
+    let width = width.max(1);
+    let mut wrapped = 0u16;
+    let mut next = 0usize;
+    let mut areas = Vec::new();
+    for (line_index, line) in content.lines.iter().enumerate() {
+        while next < placements.len() && placements[next].line == line_index {
+            let placement = &placements[next];
+            let image_top = block_top.saturating_add(wrapped);
+            let image_bottom = image_top.saturating_add(placement.rows);
+            let visible_top = image_top.max(top);
+            let visible_bottom = image_bottom.min(bottom);
+            if visible_bottom > visible_top {
+                let y = area.y.saturating_add(visible_top.saturating_sub(top));
+                let height = visible_bottom.saturating_sub(visible_top);
+                let x = area.x;
+                let width = placement.cols.min(area.width);
+                areas.push(ImageArea {
+                    rect: Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    path: placement.path.clone(),
+                    alt: placement.alt.clone(),
+                });
+            }
+            next += 1;
+        }
+        if next >= placements.len() {
+            break;
+        }
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        wrapped = wrapped.saturating_add(count_wrapped_lines(&text, width));
+    }
+    areas
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1126,6 +1222,7 @@ mod tests {
         let shell_blocks = RefCell::new(HashMap::new());
         let history_blocks = RefCell::new(HashMap::new());
         let markdown_masks = RefCell::new(HashMap::from([(0, content.mask)]));
+        let markdown_images = RefCell::new(HashMap::from([(0, content.images)]));
         let activity_areas = RefCell::new(HashMap::new());
         let snapshot = RefCell::new(TranscriptSnapshot::default());
         let transcript = Transcript::new(
@@ -1134,6 +1231,7 @@ mod tests {
             &shell_blocks,
             &history_blocks,
             &markdown_masks,
+            &markdown_images,
             &activity_areas,
             &snapshot,
             theme,
@@ -1157,6 +1255,7 @@ mod tests {
         height: u16,
     ) -> TranscriptSnapshot {
         let theme = crate::theme::theme_from_palette(Palette::default());
+        let markdown_images = RefCell::new(HashMap::new());
         let activity_areas = RefCell::new(HashMap::new());
         let snapshot = RefCell::new(TranscriptSnapshot::default());
         let transcript = Transcript::new(
@@ -1165,6 +1264,7 @@ mod tests {
             shell_blocks,
             history_blocks,
             markdown_masks,
+            &markdown_images,
             &activity_areas,
             &snapshot,
             theme,
@@ -1685,5 +1785,69 @@ mod tests {
         assert!(state.drag(CellPos::new(1, 5)));
         assert!(state.drag(origin));
         assert_eq!(state.release(), Some(Selection::new(origin, origin)));
+    }
+
+    #[test]
+    fn an_inline_image_box_is_clickable_at_its_drawn_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("toy.png");
+        image::RgbaImage::from_pixel(30, 20, image::Rgba([1, 2, 3, 255]))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .expect("write test PNG");
+        let palette = Palette::default();
+        let theme = crate::theme::theme_from_palette(palette);
+        let mut gallery = crate::image_preview::ImageGallery::with_protocol(
+            crate::image_preview::ImageProtocol::Kitty,
+            (10, 20),
+        );
+        let content = crate::markdown::markdown_text_with_images(
+            "line one\n![toy](toy.png)\nline three",
+            palette,
+            40,
+            crate::markdown::TableStyle::default(),
+            &mut gallery,
+            dir.path(),
+        );
+        assert_eq!(content.images.len(), 1);
+        let mut messages = MessageList::new(theme);
+        messages.push(Message::styled(Role::Assistant, content.text));
+        let activities = RefCell::new(HashMap::new());
+        let shell_blocks = RefCell::new(HashMap::new());
+        let history_blocks = RefCell::new(HashMap::new());
+        let markdown_masks = RefCell::new(HashMap::from([(0, content.mask)]));
+        let markdown_images = RefCell::new(HashMap::from([(0, content.images)]));
+        let activity_areas = RefCell::new(HashMap::new());
+        let snapshot = RefCell::new(TranscriptSnapshot::default());
+        let transcript = Transcript::new(
+            &messages,
+            &activities,
+            &shell_blocks,
+            &history_blocks,
+            &markdown_masks,
+            &markdown_images,
+            &activity_areas,
+            &snapshot,
+            theme,
+            theme.secondary,
+        );
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        transcript.render_scrolled(area, &mut buf, 0);
+        let snapshot = snapshot.into_inner();
+        let image = snapshot
+            .image_at(0, 1)
+            .expect("the placeholder row is clickable");
+        assert_eq!(image.path, path);
+        assert_eq!(image.alt, "toy");
+        assert_eq!(image.rect, Rect::new(0, 1, 3, 1));
+        assert!(snapshot.image_at(0, 0).is_none(), "prose is not an image");
+        assert!(
+            snapshot.image_at(0, 2).is_none(),
+            "the caption is not an image hit box"
+        );
+        assert!(
+            snapshot.word_selection(CellPos::new(1, 0)).is_none(),
+            "placeholder cells are excluded from text selection"
+        );
     }
 }
